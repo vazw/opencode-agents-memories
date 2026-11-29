@@ -1,6 +1,6 @@
 # 174 — user_prompts carries no identity, so the learner cannot select by user
 
-Status: **ready-for-agent** — owner ruled 2026-11-28 (grilling): multi-identity **in scope**; shape
+Status: **done** — landed in `74e1a64` (2026-11-30) with 176. Ruling (2026-11-28, grilling): multi-identity **in scope**; shape
 **A**, a write-time `user_id` column whose value is the **resolved email**; the identity is resolved
 **once at accept** and reused by the prompt row and the memory row. ADR-0034 recorded. See §Rulings.
 Filed: 2026-11-28 from the profile-learner review (this file, 175, 176, 177). No code changed.
@@ -140,3 +140,4 @@ profile keying is unchanged.
 - 2026-11-28 — grilling resolved every branch: multi-identity in scope, shape A with an email-valued
   `user_id`, one resolution at accept reused by both rows. `ready-for-agent`; ADR-0034 recorded. 175
   consumes this column, 176 dispositions the `NULL` rows it leaves behind.
+- 2026-11-30 — shipped in `74e1a64` with 176 (35 files, +1747/−83, pushed `8c955e2..74e1a64`). Schema v5 `user_id`, identity-scoped selects, `distinct_user_ids_for_learning()`, existence-gated v4→v5 backfill, scanner canary; reviewer APPROVED first round. Reaches the live store only on owner restart, when the backfill stamps the 15 resolvable rows.

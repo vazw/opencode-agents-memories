@@ -1,6 +1,6 @@
 # 176 — existing prompt and profile rows cannot be re-attributed after 174/175
 
-Status: **ready-for-agent** — owner ruled 2026-11-28 (grilling) on a measured (read-only copy) store:
+Status: **done** — landed in `74e1a64` (2026-11-30) with 174. Ruling (2026-11-28, grilling) on a measured (read-only copy) store:
 **two** identities, not one, so this does not close as measurement. Disposition: migration v4→v5 adds a
 nullable `user_id`; a Rust backfill resolves each distinct `project_path` and stamps every resolvable
 row with its email; rows resolving to `unknown`/a deleted directory stay `NULL`; delete nothing; touch
@@ -90,3 +90,4 @@ run on fixture/copies only).
   rows in deleted dirs. `ready-for-agent` with the stamp-resolvable/leave-NULL disposition. The
   historical cross-identity profile mixing is recorded, not fixed (re-derivation is a separate
   opt-in).
+- 2026-11-30 — shipped in `74e1a64` with 174. Migration v4→v5 adds the nullable `user_id`; the backfill stamps only rows whose `project_path` resolves, leaving `unknown` and deleted directories `NULL`. Nothing deleted.

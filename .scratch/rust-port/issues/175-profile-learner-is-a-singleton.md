@@ -1,6 +1,6 @@
 # 175 — the profile learner is a singleton, so it can only ever analyze one identity
 
-Status: **ready-for-agent** — owner ruled 2026-11-28 (grilling): multi-identity in scope; the learner is
+Status: **done** — landed in `51f276a` (2026-11-30), with the 178 U1 contract flip in the same commit. Ruling (2026-11-28, grilling): multi-identity in scope; the learner is
 **one** object whose round takes the identity per call, and the tick runs one round per identity the
 ledger reports. See §Rulings. 174 (the column) gates the wiring.
 Filed: 2026-11-28, with 174/176/177. No code changed.
@@ -102,3 +102,5 @@ Redesigning the idle scheduler; per-project profiles; the web surface's own iden
   A or B. `ready-for-agent`; the residual (baked-in `user_id` at `learning_service.rs:199,217-228`)
   is removed by moving it to the `run` argument.
 - 2026-11-29 — split from 175 after the r17 Plan Gate rejection (`ses_dd95d875fffePilJD3ZHeaHjHR`). The seven isolation and git-safety items moved to issue 178 by owner decision; 175 keeps the feature tests and four named executables. Later revisions: r18 rejected (`ses_dd935050dffeQIUlQB0L3GAhq0`), r19 rejected (`ses_dd92163c3ffesCA0sMOu0OqVpV`), r20 rejected (`ses_dd90f5483ffeBEzealgD8jetbf`), and r21 (`ses_dd8ed443bffe3yq8tz3u6XVcra`) returned one blocking item in issue 178, not 175. Issue 178 edits are drafted under `.tmp/drafts/` because `.scratch/rust-port/issues/` edit permission is denied. Blueprint r21 is at `.tmp/blueprints/blueprint-20261129-1130-175-profile-learner-multi-identity-r21.md`.
+- 2026-11-30 — shipped in `51f276a` (pushed `da3a05c..51f276a`, 17 files, +921/−266, tree clean). Code-reviewer `ses_dd7148e45ffeNwJU4nqMEtxiWi` APPROVED the sealed candidate (`20b58203…`) after a full step-9 replay; my independent re-run of `cargo test -p mem-profile -p mem-bridge` exits 0 across 110 test binaries. Merged with 178's U1 contract flip in the same commit because the contract asserted U1 ABSENT — 175 alone reds `scripts/check-test-isolation.sh`. Post-merge: isolation default PASS, `--self-test` 23/23.
+- 2026-11-30 — replay-plan row 9c-M1swap corrected at merge (review-3 F-1): expected text was `:1587:5`, `left: [(a,alpha),(a,beta)]`; the observed result is `:1591:5`, `left: [(a,beta),(b,alpha)]`, which is what blueprint r21 line 109 predicts under the a↔b writer-key swap. Transcription error in the plan table, not a run gap; the RED kind (exit 101, exact tuple assertion) was correct. F-2's line pins differ for M1swap/M2/M4/M6 for the same reason — assertion text is the contract, the pins were stale.
