@@ -9,7 +9,7 @@ Plan reviews of 175 at pinned base `74e1a646898a3eee14a71cc7c0cf4ea58ee12b68` re
 
 ## Acceptance criteria
 
-1. **Git gate, verbatim from r17** (below). Execute as written, with two fixes: the linked-worktree origin form of G2 (`file:../.git/config` or the measured equivalent) is measured, not inferred; and blob reads use `git cat-file blob` only. 175 r18 reads use `git cat-file blob`.
+1. **Git gate, verbatim from r17** (below), except where it contradicts itself or is measured false. Execute as written, with three fixes: the linked-worktree origin form of G2 (`file:../.git/config` or the measured equivalent) is measured, not inferred; blob reads use `git cat-file blob` only (175 r18 reads use `git cat-file blob`); and the G2 `core.*` key pattern is lower-case (`hookspath`), because r17's prose already says the patterns are lower-case while its regex spells `hooksPath`, which returns exit 1 with `core.hookspath=.githooks` present — vacuous on the exact key the `.githooks` exception governs. Git rejects the `(?i)` alternative (`invalid key pattern`, exit 6), so the lower-case spelling is the only form that can be non-vacuous.
 2. **Blob reads.** `git cat-file blob "$BASE:<path>"` is the only blob read form. Tree-mode `git grep` and `git ls-tree` remain allowed.
 3. **`GIT_CEILING_DIRECTORIES`** is set in replay subshells only (see Replay below), never in the candidate root.
 4. **`project_scope`** has exactly one OMITTED disposition. r17 lists it under both the mem-bridge and mem-core rows.
