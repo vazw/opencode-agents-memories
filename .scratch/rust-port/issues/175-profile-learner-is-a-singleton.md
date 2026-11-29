@@ -77,7 +77,7 @@ reds.
    `test_unknown_identity_builds_no_learner` (`:543`) stay green (adjust signatures only as 174 forces).
 5. `test_learning_canary_never_enters_any_log_channel` (`profile_learning_wiring.rs:772`) stays green:
    no prompt text or identity-bearing id enters a log channel, including the new per-identity events.
-6. `cargo test -p mem-bridge -p mem-profile` green; no count or duration pinned.
+6. Executable scope is named targets only: `cargo test -p mem-bridge --test profile_learning_wiring` (whole target after `-- --list`, plus exact filters), `cargo test -p mem-profile --test learning_round`, `cargo test -p mem-profile --test user_prompt_identity`, and `cargo test -p mem-profile --lib idle_scheduler::tests::test_second_idle_keeps_one_pending_arm_per_session -- --exact`. 175 claims no workspace pass. Test isolation and Git safety are in issue 178 (`.scratch/rust-port/issues/178-test-isolation-and-git-safety.md`); 175 Cargo runs wait on it.
 
 ## Inverted world — what would close this as "not a defect"
 
@@ -101,3 +101,4 @@ Redesigning the idle scheduler; per-project profiles; the web surface's own iden
 - 2026-11-28 — grilling chose mechanism C (parameterized round + `DISTINCT user_id` enumeration), not
   A or B. `ready-for-agent`; the residual (baked-in `user_id` at `learning_service.rs:199,217-228`)
   is removed by moving it to the `run` argument.
+- 2026-11-29 — split from 175 after the r17 Plan Gate rejection (`ses_dd95d875fffePilJD3ZHeaHjHR`). The seven isolation and git-safety items moved to issue 178 by owner decision; 175 keeps the feature tests and four named executables. Later revisions: r18 rejected (`ses_dd935050dffeQIUlQB0L3GAhq0`), r19 rejected (`ses_dd92163c3ffesCA0sMOu0OqVpV`), r20 rejected (`ses_dd90f5483ffeBEzealgD8jetbf`), and r21 (`ses_dd8ed443bffe3yq8tz3u6XVcra`) returned one blocking item in issue 178, not 175. Issue 178 edits are drafted under `.tmp/drafts/` because `.scratch/rust-port/issues/` edit permission is denied. Blueprint r21 is at `.tmp/blueprints/blueprint-20261129-1130-175-profile-learner-multi-identity-r21.md`.
