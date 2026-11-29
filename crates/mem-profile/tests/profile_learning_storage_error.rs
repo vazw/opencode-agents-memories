@@ -417,7 +417,6 @@ fn fixture_child_entry() {
         lock,
         Arc::new(|| true),
         threshold,
-        "test@example.com",
     )
     .with_event_sink(Arc::new(NoopEventSink));
 
@@ -426,7 +425,7 @@ fn fixture_child_entry() {
         .build()
         .expect("child runtime");
     let report = runtime.block_on(async move {
-        let first = round.run(0).await;
+        let first = round.run(0, "test@example.com").await;
         let first_had_lock = held_during_merge.load(Ordering::Acquire);
         let first_error = first.is_err();
         let first_message = first
@@ -444,7 +443,7 @@ fn fixture_child_entry() {
             // or as "already running".
             merge_error.store(false, Ordering::Release);
             let marks_before = marks.load(Ordering::Acquire);
-            match round.run(0).await {
+            match round.run(0, "test@example.com").await {
                 Ok(LearningOutcome::Completed { .. }) => {
                     reacquired = true;
                     second_run_marks = marks.load(Ordering::Acquire) - marks_before;

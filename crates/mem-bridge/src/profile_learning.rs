@@ -30,6 +30,7 @@ use mem_core::config::Config;
 use mem_core::sync::lock_or_recover;
 use mem_store::db::BoxFuture;
 
+use crate::identity::UNKNOWN_USER_ID;
 use mem_profile::error::ProfileError;
 use mem_profile::idle_scheduler::{IdleGates, IdleJob, IdleScheduler};
 use mem_profile::learning_lock::LearningLock;
@@ -130,7 +131,6 @@ pub struct ProfileLearning {
     privacy: PrivacyConfig,
     events: Arc<dyn RoundEventSink>,
     scheduler: Mutex<IdleScheduler>,
-    user_id: String,
 }
 
 impl ProfileLearning {
@@ -147,19 +147,7 @@ impl ProfileLearning {
             privacy,
             events,
             scheduler: Mutex::new(IdleScheduler::new()),
-            user_id: String::new(),
         }
-    }
-
-    /// Records the resolved identity for `user_id()` (builder style).
-    pub fn with_user_id(mut self, user_id: impl Into<String>) -> Self {
-        self.user_id = user_id.into();
-        self
-    }
-
-    /// The identity this learner analyzes for.
-    pub fn user_id(&self) -> &str {
-        &self.user_id
     }
 
     /// Persists the turn's user prompt from an accepted capture.
@@ -258,14 +246,37 @@ impl ProfileLearning {
             due: due.len(),
             ..LearningTick::default()
         };
-        for (_session_id, jobs) in due {
-            if !jobs.contains(&IdleJob::Learn) {
-                continue;
+        // No due Learn job: counts only, no enumeration.
+        if !due.iter().any(|(_, jobs)| jobs.contains(&IdleJob::Learn)) {
+            return tick;
+        }
+        // One enumeration per tick. A failure is one `failed` count, including
+        // failed enumeration as well as round failures, and one closed event.
+        let identities = match self.prompts.distinct_user_ids_for_learning().await {
+            Ok(identities) => identities,
+            Err(error) => {
+                tick.failed += 1;
+                self.events.emit(
+                    "profile.learning_round_failed",
+                    serde_json::json!({
+                        "kind": "round",
+                        "reason": error.failure_reason(),
+                    }),
+                );
+                return tick;
             }
+        };
+        // The unknown sentinel is never a round, even with a provider arm.
+        let eligible: Vec<&String> = identities
+            .iter()
+            .filter(|id| id.as_str() != UNKNOWN_USER_ID)
+            .collect();
+        for user_id in eligible {
+            // Re-read before EVERY identity round, not once per tick.
             if shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            match self.round.run(now).await {
+            match self.round.run(now, user_id).await {
                 Ok(outcome) => {
                     if matches!(outcome, LearningOutcome::Completed { .. }) {
                         tick.completed += 1;
@@ -335,7 +346,9 @@ pub fn build_learning_gateway(
 }
 
 /// Builds the one learner the composition root owns, or `None` when the
-/// identity is unknown or no provider arm exists (one text-free event each).
+/// launch identity is trimmed-empty or no provider arm exists (one text-free
+/// event each). The launch identity is validated for emptiness only; rounds
+/// take their identities from the store at tick time.
 ///
 /// `resolved_user_id` is an injected input (D-5): the caller resolves it
 /// through `mem_bridge::identity`, never inside this constructor, so the
@@ -350,7 +363,7 @@ pub fn build_profile_learning(
     events: Arc<dyn RoundEventSink>,
 ) -> Option<ProfileLearning> {
     let user_id = resolved_user_id.trim();
-    if user_id.is_empty() || user_id == crate::identity::UNKNOWN_USER_ID {
+    if user_id.is_empty() {
         events.emit("profile.learning_identity_unknown", serde_json::json!({}));
         return None;
     }
@@ -367,25 +380,14 @@ pub fn build_profile_learning(
     // construction-time fact; a later provider fault surfaces as the round's
     // typed error and retries on the next arm.
     let readiness: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
-    let round = LearningRound::new(
-        ledger,
-        writer,
-        gateway,
-        lock,
-        readiness,
-        threshold,
-        user_id.to_string(),
-    )
-    .with_event_sink(events.clone())
-    .with_language_config(config.auto_capture_language.clone())
-    .with_max_context_chars(config.user_profile_max_context_bytes as usize);
-    Some(
-        ProfileLearning::new(
-            Arc::new(round),
-            prompts,
-            PrivacyConfig::from_core(config),
-            events,
-        )
-        .with_user_id(user_id),
-    )
+    let round = LearningRound::new(ledger, writer, gateway, lock, readiness, threshold)
+        .with_event_sink(events.clone())
+        .with_language_config(config.auto_capture_language.clone())
+        .with_max_context_chars(config.user_profile_max_context_bytes as usize);
+    Some(ProfileLearning::new(
+        Arc::new(round),
+        prompts,
+        PrivacyConfig::from_core(config),
+        events,
+    ))
 }

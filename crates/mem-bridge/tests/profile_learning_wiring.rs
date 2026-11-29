@@ -28,6 +28,8 @@ static NEVER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// The identity the record-path fixtures stamp (the learner's round is built
 /// for it, so the record tests prove the ARGUMENT is what lands).
 const TEST_IDENTITY: &str = "probe@example.com";
+const CANARY_PROMPT: &str = "CANARY-PROMPT-7f3a";
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,7 +53,7 @@ use mem_ai::provider::{HttpRequest, HttpResponse, HttpTransport, ProviderError};
 use mem_profile::learning_lock::{LearningLock, LearningLockOptions};
 use mem_profile::learning_service::{
     AnalysisContext, AnalysisError, AnalysisGateway, LearningOutcome, LearningRound, ProfileWriter,
-    PromptLedger, RoundEventSink,
+    RoundEventSink,
 };
 use mem_profile::profile_store::{
     Profile, ProfileConfig, ProfileData, ProfileStore, ProfileUpdates,
@@ -129,62 +131,16 @@ impl RoundEventSink for SpySink {
     }
 }
 
-/// A one-prompt ledger, so the round reaches its provider.
-struct OnePromptLedger {
-    prompt: UserPrompt,
-}
-
-impl PromptLedger for OnePromptLedger {
-    fn count_unanalyzed(&self, _user_id: &str) -> BoxFuture<'_, Result<i64, ProfileErrorAlias>> {
-        Box::pin(async { Ok(1) })
-    }
-
-    fn get_prompts_for_learning(
-        &self,
-        _limit: i64,
-        _user_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<UserPrompt>, ProfileErrorAlias>> {
-        let prompt = self.prompt.clone();
-        Box::pin(async move { Ok(vec![prompt]) })
-    }
-
-    fn mark_many(&self, _ids: Vec<String>) -> BoxFuture<'_, Result<(), ProfileErrorAlias>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn distinct_user_ids_for_learning(
-        &self,
-    ) -> BoxFuture<'_, Result<Vec<String>, ProfileErrorAlias>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-}
-
 /// `ProfileError` under a short alias (the trait's own return type).
 type ProfileErrorAlias = mem_profile::ProfileError;
-
-fn one_prompt_ledger() -> Arc<dyn PromptLedger> {
-    Arc::new(OnePromptLedger {
-        prompt: UserPrompt {
-            id: "prompt-0".to_string(),
-            session_id: "session-1".to_string(),
-            message_id: "message-0".to_string(),
-            project_path: Some("/workspace".to_string()),
-            content: "a real request about the parser".to_string(),
-            created_at: 0,
-            captured: true,
-            user_learning_captured: false,
-            linked_memory_id: None,
-            capture_attempts: 0,
-            provider_id: None,
-            model_id: None,
-        },
-    })
-}
 
 /// A writer that counts writes instead of touching a profile database.
 #[derive(Default)]
 struct CountingWriter {
     writes: Arc<AtomicUsize>,
+    /// `(user_id, marker)` per created profile; the marker is the sole
+    /// preference's description, or `None` for any other cardinality.
+    created: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl ProfileWriter for CountingWriter {
@@ -217,14 +173,23 @@ impl ProfileWriter for CountingWriter {
 
     fn create_profile<'a>(
         &'a self,
-        _user_id: &'a str,
+        user_id: &'a str,
         _display_name: &'a str,
         _user_name: &'a str,
         _user_email: &'a str,
-        _data: &'a ProfileData,
+        data: &'a ProfileData,
         _prompts_analyzed: i64,
     ) -> BoxFuture<'a, Result<String, ProfileErrorAlias>> {
         self.writes.fetch_add(1, Ordering::AcqRel);
+        let marker = match data.preferences.as_slice() {
+            [only] => Some(only.description.clone()),
+            _ => None,
+        };
+        // The lock is released at the end of this statement, before any await.
+        self.created
+            .lock()
+            .expect("created lock")
+            .push((user_id.to_owned(), marker));
         Box::pin(async { Ok("profile-1".to_string()) })
     }
 }
@@ -235,11 +200,14 @@ enum Failure {
     None,
     Provider,
     InvalidJson,
+    /// Answers each batch with the marker of its single prompt (T1 only).
+    PromptMarker,
 }
 
 /// A gateway that counts native calls and optionally parks inside one.
 struct SpyGateway {
     native_calls: AtomicUsize,
+    canary_calls: AtomicUsize,
     failure: Failure,
     entered: Option<Arc<tokio::sync::Notify>>,
     release: Option<Arc<tokio::sync::Notify>>,
@@ -249,6 +217,7 @@ impl SpyGateway {
     fn counting() -> Arc<Self> {
         Arc::new(Self {
             native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
             failure: Failure::None,
             entered: None,
             release: None,
@@ -258,7 +227,20 @@ impl SpyGateway {
     fn failing() -> Arc<Self> {
         Arc::new(Self {
             native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
             failure: Failure::Provider,
+            entered: None,
+            release: None,
+        })
+    }
+
+    /// T1 observation: a successful answer whose one preference marks the
+    /// prompt it was handed (`alpha prompt` or `beta prompt`).
+    fn marking() -> Arc<Self> {
+        Arc::new(Self {
+            native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
+            failure: Failure::PromptMarker,
             entered: None,
             release: None,
         })
@@ -270,6 +252,7 @@ impl SpyGateway {
     fn invalid_json() -> Arc<Self> {
         Arc::new(Self {
             native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
             failure: Failure::InvalidJson,
             entered: None,
             release: None,
@@ -279,6 +262,7 @@ impl SpyGateway {
     fn parked(entered: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>) -> Arc<Self> {
         Arc::new(Self {
             native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
             failure: Failure::None,
             entered: Some(entered),
             release: Some(release),
@@ -288,12 +272,37 @@ impl SpyGateway {
     fn calls(&self) -> usize {
         self.native_calls.load(Ordering::Acquire)
     }
+
+    fn canary_calls(&self) -> usize {
+        self.canary_calls.load(Ordering::Acquire)
+    }
+}
+
+/// The marker reply for one batch: exactly one known prompt yields its marker;
+/// any other batch is a fixed synthetic fixture failure, never a default.
+fn marker_reply(prompts: &[UserPrompt]) -> Result<String, AnalysisError> {
+    let description = match prompts {
+        [only] if only.content == "alpha prompt" => "profile-marker-alpha",
+        [only] if only.content == "beta prompt" => "profile-marker-beta",
+        _ => return Err(AnalysisError::Provider("unexpected batch".to_string())),
+    };
+    Ok(json!({
+        "preferences": [{
+            "category": "workflow",
+            "description": description,
+            "confidence": 0.5,
+            "evidence": ["synthetic evidence"]
+        }],
+        "patterns": [],
+        "workflows": []
+    })
+    .to_string())
 }
 
 impl AnalysisGateway for SpyGateway {
     fn native_complete<'a>(
         &'a self,
-        _context: &'a AnalysisContext,
+        context: &'a AnalysisContext,
     ) -> BoxFuture<'a, Result<String, AnalysisError>> {
         let call = self.native_calls.fetch_add(1, Ordering::AcqRel);
         Box::pin(async move {
@@ -308,8 +317,15 @@ impl AnalysisGateway for SpyGateway {
                 }
             }
             match self.failure {
-                Failure::Provider => Err(AnalysisError::Provider("provider fault".to_string())),
+                Failure::Provider => {
+                    if matches!(context.prompts.as_slice(), [only] if only.content == CANARY_PROMPT)
+                    {
+                        self.canary_calls.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(AnalysisError::Provider("provider fault".to_string()))
+                }
                 Failure::InvalidJson => Ok("not json".to_string()),
+                Failure::PromptMarker => marker_reply(&context.prompts),
                 Failure::None => {
                     Ok(r#"{"preferences":[],"patterns":[],"workflows":[]}"#.to_string())
                 }
@@ -337,12 +353,11 @@ fn build_learner(
     root: &Path,
     sink: Arc<SpySink>,
     gateway: Arc<dyn AnalysisGateway>,
-    ledger: Arc<dyn PromptLedger>,
     threshold: i64,
 ) -> (
     Arc<ProfileLearning>,
     Arc<UserPromptManager>,
-    Arc<AtomicUsize>,
+    Arc<CountingWriter>,
 ) {
     let store_config = common::store_config(root.to_path_buf());
     let prompts = Arc::new(UserPromptManager::new(
@@ -354,17 +369,19 @@ fn build_learner(
         root.to_path_buf(),
         store_config,
     )));
-    let writes = Arc::new(AtomicUsize::new(0));
+    let writer = Arc::new(CountingWriter {
+        writes: Arc::new(AtomicUsize::new(0)),
+        created: Mutex::default(),
+    });
     let round = LearningRound::new(
-        ledger,
-        Arc::new(CountingWriter {
-            writes: writes.clone(),
-        }),
+        Arc::new(mem_profile::learning_service::PromptLedgerAdapter::new(
+            prompts.clone(),
+        )),
+        writer.clone(),
         gateway,
         lock,
         Arc::new(|| true),
         threshold,
-        "probe@example.com",
     )
     .with_event_sink(sink.clone());
     let learning = Arc::new(ProfileLearning::new(
@@ -373,7 +390,149 @@ fn build_learner(
         PrivacyConfig::default(),
         sink,
     ));
-    (learning, prompts, writes)
+    (learning, prompts, writer)
+}
+
+/// T7e (r21): an enumeration failure ends the tick before any provider entry,
+/// and its one failure event carries only the closed `store` token.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_enumeration_failure_emits_one_closed_event_without_provider_entry() {
+    use std::path::PathBuf;
+
+    use mem_profile::learning_service::PromptLedgerAdapter;
+    use mem_store::db::{ConnectFactory, ConnectOptions, DbHandle};
+    use mem_store::error::{OpenDirection, StoreError};
+
+    /// Refuses every open and counts the attempts; no DB or lock is touched.
+    struct RefuseEnumerationOpen {
+        opens: AtomicUsize,
+    }
+
+    impl ConnectFactory for RefuseEnumerationOpen {
+        fn connect(
+            &self,
+            path: PathBuf,
+            _opts: ConnectOptions,
+        ) -> BoxFuture<'static, Result<DbHandle, StoreError>> {
+            self.opens.fetch_add(1, Ordering::AcqRel);
+            Box::pin(std::future::ready(Err(StoreError::OpenBlocked {
+                db_path: path,
+                direction: OpenDirection::LegacyAuthority,
+            })))
+        }
+    }
+
+    let failing_root = common::TestDir::new("enum-open-CANARY-PATH-175");
+    let good_root = common::TestDir::new("profile-learning-enum-good");
+    let factory = Arc::new(RefuseEnumerationOpen {
+        opens: AtomicUsize::new(0),
+    });
+    let failing_prompts = Arc::new(UserPromptManager::with_factory(
+        failing_root.path().to_path_buf(),
+        common::store_config(failing_root.path().to_path_buf()),
+        factory.clone(),
+        3,
+    ));
+    assert!(
+        failing_prompts
+            .db_path()
+            .to_string_lossy()
+            .contains("CANARY-PATH-175"),
+        "the refusing store sits under the canary path"
+    );
+
+    // The round reads a separate, healthy store holding one pending row.
+    let good_prompts = Arc::new(UserPromptManager::new(
+        good_root.path().to_path_buf(),
+        common::store_config(good_root.path().to_path_buf()),
+        3,
+    ));
+    good_prompts
+        .save_prompt(
+            "session-good",
+            "message-good",
+            "/good",
+            "a good prompt",
+            Some(TEST_IDENTITY),
+        )
+        .await
+        .expect("the healthy store records the row");
+    assert_eq!(
+        good_prompts
+            .count_unanalyzed_for_user_learning(TEST_IDENTITY)
+            .await
+            .expect("count the good row"),
+        1,
+        "one pending row for the round's identity before the drive"
+    );
+
+    let _ = sink();
+    let sink = Arc::new(SpySink::default());
+    let gateway = SpyGateway::failing();
+    let round = LearningRound::new(
+        Arc::new(PromptLedgerAdapter::new(good_prompts)),
+        Arc::new(CountingWriter::default()),
+        gateway.clone(),
+        learning_lock(good_root.path()),
+        Arc::new(|| true),
+        1,
+    )
+    .with_event_sink(sink.clone());
+    let learning = ProfileLearning::new(
+        Arc::new(round),
+        failing_prompts,
+        PrivacyConfig::default(),
+        sink.clone(),
+    );
+
+    assert!(learning.arm("session-1", 0), "the arm is pending");
+    let early = learning.run_due(9_999, &NEVER_SHUTDOWN).await;
+    assert_eq!(early.due, 0, "no Learn job is due before the debounce");
+    assert_eq!(
+        factory.opens.load(Ordering::Acquire),
+        0,
+        "no prompt-store open before the due tick"
+    );
+    assert_eq!(sink.count("profile.learning_round_failed"), 0);
+
+    let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(
+        gateway.calls(),
+        0,
+        "enumeration failure must not enter a provider (opens {}, first failure {:?})",
+        factory.opens.load(Ordering::Acquire),
+        sink.detail("profile.learning_round_failed"),
+    );
+    assert_eq!(factory.opens.load(Ordering::Acquire), 1, "one refused open");
+    assert_eq!(tick.due, 1);
+    assert_eq!(tick.failed, 1, "the enumeration failure counts once");
+    assert_eq!(tick.completed, 0);
+    assert!(tick.outcomes.is_empty());
+    assert_eq!(
+        sink.count("profile.learning_round_failed"),
+        1,
+        "exactly one failure event"
+    );
+    assert_eq!(
+        sink.detail("profile.learning_round_failed"),
+        Some(json!({"kind": "round", "reason": "store"})),
+        "the detail is exactly the closed token"
+    );
+
+    // Positive file control, so the absence below is evidence.
+    mem_core::logging::log("enum-control", None);
+    assert!(
+        sink_text().contains("enum-control"),
+        "the control line must land in the sink file before the absence is read"
+    );
+    assert!(
+        !sink_text().contains("CANARY-PATH-175"),
+        "the storage path never reaches the log file"
+    );
+    assert!(
+        !sink.all_text().contains("CANARY-PATH-175"),
+        "the storage path never reaches the spy sink"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -422,13 +581,8 @@ fn learning_lock(root: &Path) -> Arc<LearningLock> {
 async fn test_record_filters_injected_blocks_before_write() {
     let dir = common::TestDir::new("profile-learning-filter");
     let sink = Arc::new(SpySink::default());
-    let (learning, prompts, _writes) = build_learner(
-        dir.path(),
-        sink.clone(),
-        SpyGateway::counting(),
-        one_prompt_ledger(),
-        1,
-    );
+    let (learning, prompts, _writes) =
+        build_learner(dir.path(), sink.clone(), SpyGateway::counting(), 1);
 
     let outcome = learning
         .record(
@@ -461,13 +615,7 @@ async fn test_record_filters_injected_blocks_before_write() {
 async fn test_record_is_idempotent_on_message_id_retry() {
     let dir = common::TestDir::new("profile-learning-idempotent");
     let sink = Arc::new(SpySink::default());
-    let (learning, prompts, _writes) = build_learner(
-        dir.path(),
-        sink,
-        SpyGateway::counting(),
-        one_prompt_ledger(),
-        1,
-    );
+    let (learning, prompts, _writes) = build_learner(dir.path(), sink, SpyGateway::counting(), 1);
 
     let first = learning
         .record(
@@ -507,13 +655,8 @@ async fn test_record_is_idempotent_on_message_id_retry() {
 async fn test_record_skips_a_capture_without_prompt_id() {
     let dir = common::TestDir::new("profile-learning-no-id");
     let sink = Arc::new(SpySink::default());
-    let (learning, prompts, _writes) = build_learner(
-        dir.path(),
-        sink.clone(),
-        SpyGateway::counting(),
-        one_prompt_ledger(),
-        1,
-    );
+    let (learning, prompts, _writes) =
+        build_learner(dir.path(), sink.clone(), SpyGateway::counting(), 1);
 
     let outcome = learning
         .record(&params(None, "a turn without an id"), Some(TEST_IDENTITY))
@@ -534,18 +677,7 @@ async fn test_record_skips_a_capture_without_prompt_id() {
 async fn test_record_persists_the_accept_time_identity() {
     let dir = common::TestDir::new("profile-learning-record-identity");
     let sink = Arc::new(SpySink::default());
-    let (learning, prompts, _writes) = build_learner(
-        dir.path(),
-        sink,
-        SpyGateway::counting(),
-        one_prompt_ledger(),
-        1,
-    );
-    assert_eq!(
-        learning.user_id(),
-        "",
-        "the learner itself carries no identity in this fixture"
-    );
+    let (learning, prompts, _writes) = build_learner(dir.path(), sink, SpyGateway::counting(), 1);
 
     let outcome = learning
         .record(&params(Some("p-identity"), "a turn"), Some("a@x"))
@@ -563,6 +695,14 @@ async fn test_record_persists_the_accept_time_identity() {
             .len(),
         1,
         "the row carries the identity passed to record"
+    );
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning("a@x")
+            .await
+            .expect("count by the accept identity"),
+        1,
+        "the accept-time identity reaches the row"
     );
     assert!(
         prompts
@@ -583,8 +723,24 @@ async fn test_two_idle_events_inside_one_window_produce_one_round() {
     let dir = common::TestDir::new("profile-learning-debounce");
     let sink = Arc::new(SpySink::default());
     let gateway = SpyGateway::counting();
-    let (learning, _prompts, _writes) =
-        build_learner(dir.path(), sink, gateway.clone(), one_prompt_ledger(), 1);
+    let (learning, prompts, _writes) = build_learner(dir.path(), sink, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-1",
+            "message-1",
+            "/workspace",
+            "debounce request",
+            Some(TEST_IDENTITY),
+        )
+        .await
+        .expect("seed the debounce row");
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning(TEST_IDENTITY)
+            .await
+            .expect("count the debounce row"),
+        1
+    );
 
     assert!(learning.arm("session-1", 0), "the first idle arms");
     assert!(
@@ -595,6 +751,10 @@ async fn test_two_idle_events_inside_one_window_produce_one_round() {
     let early = learning.run_due(9_999, &NEVER_SHUTDOWN).await;
     assert_eq!(early.due, 0, "the original 10 s deadline is gone");
     assert_eq!(gateway.calls(), 0);
+
+    // Intermediate probe between the original and replaced deadlines (r21 T12).
+    let mid = learning.run_due(10_500, &NEVER_SHUTDOWN).await;
+    assert_eq!(mid.due, 0, "no arm is due between the two deadlines");
 
     let first = learning.run_due(12_000, &NEVER_SHUTDOWN).await;
     assert_eq!(first.due, 1, "the replaced deadline is 12 000");
@@ -608,15 +768,66 @@ async fn test_two_idle_events_inside_one_window_produce_one_round() {
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
-async fn test_unknown_identity_builds_no_learner() {
+async fn test_unknown_identity_builds_learner_and_run_due_skips_it() {
     let dir = common::TestDir::new("profile-learning-identity");
     let home = common::TestDir::new("profile-learning-identity-home");
-    let config = load_config(home.path());
+    let mut config = load_config(home.path());
+    with_manual_block(&mut config);
+
+    let prompts = Arc::new(UserPromptManager::new(
+        dir.path().to_path_buf(),
+        common::store_config(dir.path().to_path_buf()),
+        3,
+    ));
+    prompts
+        .save_prompt(
+            "session-u",
+            "message-u",
+            "/u",
+            "unknown-scope prompt",
+            Some(UNKNOWN_USER_ID),
+        )
+        .await
+        .expect("seed the stored unknown row");
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning(UNKNOWN_USER_ID)
+            .await
+            .expect("count the stored unknown row"),
+        1,
+        "one stored unknown row before the old build"
+    );
 
     let sink = Arc::new(SpySink::default());
     let built = build_profile_learning(
         &config,
         UNKNOWN_USER_ID,
+        prompts.clone(),
+        profile_store(dir.path()),
+        learning_lock(dir.path()),
+        None,
+        sink.clone(),
+    );
+    assert_eq!(
+        built.as_ref().map(|_| ()),
+        Some(()),
+        "unknown launch identity builds with a provider arm"
+    );
+    let learning = built.expect("unwrap the built learner");
+    assert!(learning.arm("session-u", 0));
+    let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(tick.due, 1);
+    assert_eq!(tick.failed, 0);
+    assert!(
+        tick.outcomes.is_empty(),
+        "the tick skips the stored unknown row"
+    );
+
+    // Whitespace alone still rejects, with one identity-unknown event.
+    let whitespace_sink = Arc::new(SpySink::default());
+    let rejected = build_profile_learning(
+        &config,
+        "   ",
         Arc::new(UserPromptManager::new(
             dir.path().to_path_buf(),
             common::store_config(dir.path().to_path_buf()),
@@ -625,16 +836,16 @@ async fn test_unknown_identity_builds_no_learner() {
         profile_store(dir.path()),
         learning_lock(dir.path()),
         None,
-        sink.clone(),
+        whitespace_sink.clone(),
     );
-    assert!(built.is_none(), "an unknown identity never learns");
-    assert_eq!(sink.count("profile.learning_identity_unknown"), 1);
+    assert!(rejected.is_none(), "whitespace is not an identity");
+    assert_eq!(
+        whitespace_sink.count("profile.learning_identity_unknown"),
+        1
+    );
 
     // The positive arm needs a complete manual block (no host in this binary).
-    let home = common::TestDir::new("profile-learning-identity-home-ok");
-    let mut config = load_config(home.path());
-    with_manual_block(&mut config);
-    let built = build_profile_learning(
+    let _built = build_profile_learning(
         &config,
         "probe@example.com",
         Arc::new(UserPromptManager::new(
@@ -648,7 +859,6 @@ async fn test_unknown_identity_builds_no_learner() {
         Arc::new(SpySink::default()),
     )
     .expect("an explicit identity with a provider arm builds a learner");
-    assert_eq!(built.user_id(), "probe@example.com");
 }
 
 /// The composition root's embedder seam (never used by this arm).
@@ -685,10 +895,24 @@ async fn test_composition_passes_an_explicit_identity() {
     let learning = runtime
         .learning
         .expect("the composition wires the learner when an identity and arm exist");
+    runtime
+        .prompts
+        .save_prompt(
+            "session-other",
+            "message-other",
+            "/other",
+            "other prompt",
+            Some("other@example.com"),
+        )
+        .await
+        .expect("seed a non-override identity");
+    assert!(learning.arm("session-other", 0));
+    let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(tick.due, 1, "the arm is due");
     assert_eq!(
-        learning.user_id(),
-        "probe@example.com",
-        "the composition passes the resolved override, never a literal"
+        tick.outcomes,
+        vec![LearningOutcome::BelowThreshold { count: 1 }],
+        "the tick reads the stored identity, not the launch override"
     );
 }
 
@@ -781,21 +1005,58 @@ async fn test_concurrent_round_drives_are_serialized_by_the_round_flag() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let gateway = SpyGateway::parked(entered.clone(), release.clone());
-    let (learning, _prompts, writes) =
-        build_learner(dir.path(), sink, gateway.clone(), one_prompt_ledger(), 1);
+    let (learning, prompts, writes) = build_learner(dir.path(), sink, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-1",
+            "message-1",
+            "/workspace",
+            "parser request",
+            Some(TEST_IDENTITY),
+        )
+        .await
+        .expect("seed before the spawn");
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning(TEST_IDENTITY)
+            .await
+            .expect("count before the spawn"),
+        1
+    );
 
     assert!(learning.arm("session-1", 0));
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let learning = learning.clone();
         async move { learning.run_due(10_000, &NEVER_SHUTDOWN).await }
     });
-    entered.notified().await;
+    if tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .is_err()
+    {
+        first.abort();
+        let _ = first.await;
+        panic!("T6/T8: provider entry timed out");
+    }
 
     // The re-arm lands WHILE the first drive is inside the provider. It must
     // not block: no scheduler guard is held across the drive.
     assert!(learning.arm("session-1", 10_000));
 
-    let second = learning.run_due(20_000, &NEVER_SHUTDOWN).await;
+    // Keep the results, never assert or unwrap before the parked drive is
+    // released and reaped: a failed assert here would leave `first` parked.
+    let second = tokio::time::timeout(HANG_GUARD, learning.run_due(20_000, &NEVER_SHUTDOWN)).await;
+
+    release.notify_one();
+    let joined = match tokio::time::timeout(HANG_GUARD, &mut first).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            first.abort();
+            let _ = first.await;
+            panic!("T6/T8: join timed out after release");
+        }
+    };
+
+    let second = second.expect("T6/T8: second tick timed out while the first round was parked");
     assert_eq!(second.due, 1, "the re-armed session is due again");
     assert!(
         second.outcomes.contains(&LearningOutcome::AlreadyRunning),
@@ -803,12 +1064,11 @@ async fn test_concurrent_round_drives_are_serialized_by_the_round_flag() {
         second.outcomes
     );
 
-    release.notify_one();
-    let first = first.await.expect("the parked drive returns");
+    let first = joined.expect("the parked drive returns");
     assert_eq!(first.completed, 1);
     assert_eq!(gateway.calls(), 1, "one gateway call, not two");
     assert_eq!(
-        writes.load(Ordering::Acquire),
+        writes.writes.load(Ordering::Acquire),
         1,
         "one profile write, not two"
     );
@@ -843,24 +1103,38 @@ async fn test_learning_canary_never_enters_any_log_channel() {
     let _ = sink();
     let dir = common::TestDir::new("profile-learning-canary");
     let spy = Arc::new(SpySink::default());
-    let (learning, _prompts, _writes) = build_learner(
-        dir.path(),
-        spy.clone(),
-        SpyGateway::failing(),
-        one_prompt_ledger(),
-        1,
-    );
+    let gateway = SpyGateway::failing();
+    let (learning, prompts, _writes) = build_learner(dir.path(), spy.clone(), gateway.clone(), 1);
 
     // Both the recording path and the failing round run.
     let outcome = learning
-        .record(&params(Some("p-canary"), "CANARY-PROMPT-7f3a"), None)
+        .record(
+            &params(Some("p-canary"), CANARY_PROMPT),
+            Some(TEST_IDENTITY),
+        )
         .await;
     assert!(
         matches!(outcome, RecordOutcome::Recorded { .. }),
         "{outcome:?}"
     );
+    let selected = prompts
+        .get_prompts_for_user_learning(10, TEST_IDENTITY)
+        .await
+        .expect("select the sole canary row");
+    assert_eq!(selected.len(), 1, "one selected canary row");
+    assert_eq!(selected[0].content, CANARY_PROMPT);
     assert!(learning.arm("session-1", 0));
     let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(
+        gateway.calls(),
+        1,
+        "the failing gateway handled the round once"
+    );
+    assert_eq!(
+        gateway.canary_calls(),
+        1,
+        "the failing gateway received the selected canary row"
+    );
     assert_eq!(tick.failed, 1, "the provider fault is typed, not a panic");
 
     // (1) The positive control proves the facade → layer → file route is live
@@ -874,12 +1148,12 @@ async fn test_learning_canary_never_enters_any_log_channel() {
 
     // (2) The prompt body appears on no channel.
     assert!(
-        !text.contains("CANARY-PROMPT-7f3a"),
+        !text.contains(CANARY_PROMPT),
         "the prompt body must never reach the log file"
     );
     assert!(spy.emitted() >= 1, "the learner reports through the sink");
     assert!(
-        !spy.all_text().contains("CANARY-PROMPT-7f3a"),
+        !spy.all_text().contains(CANARY_PROMPT),
         "no spy event may carry the prompt body"
     );
 }
@@ -895,13 +1169,8 @@ async fn test_learning_identity_never_enters_any_log_channel() {
     let _ = sink();
     let dir = common::TestDir::new("profile-learning-identity-canary");
     let spy = Arc::new(SpySink::default());
-    let (learning, prompts, _writes) = build_learner(
-        dir.path(),
-        spy.clone(),
-        SpyGateway::failing(),
-        one_prompt_ledger(),
-        1,
-    );
+    let (learning, prompts, _writes) =
+        build_learner(dir.path(), spy.clone(), SpyGateway::failing(), 1);
 
     let outcome = learning
         .record(
@@ -1095,12 +1364,24 @@ fn test_identity_scan_strips_comments_but_reds_on_code() {
 async fn test_round_failures_are_typed_not_panics() {
     let dir = common::TestDir::new("profile-learning-typed");
     let sink = Arc::new(SpySink::default());
-    let (learning, _prompts, writes) = build_learner(
-        dir.path(),
-        sink.clone(),
-        SpyGateway::failing(),
-        one_prompt_ledger(),
-        1,
+    let (learning, prompts, writes) =
+        build_learner(dir.path(), sink.clone(), SpyGateway::failing(), 1);
+    prompts
+        .save_prompt(
+            "session-1",
+            "message-1",
+            "/workspace",
+            "a real request about the parser",
+            Some(TEST_IDENTITY),
+        )
+        .await
+        .expect("seed the identity");
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning(TEST_IDENTITY)
+            .await
+            .expect("count the seeded row"),
+        1
     );
 
     assert!(learning.arm("session-1", 0));
@@ -1108,7 +1389,11 @@ async fn test_round_failures_are_typed_not_panics() {
     assert_eq!(tick.due, 1);
     assert_eq!(tick.failed, 1, "a provider fault is a typed failure");
     assert_eq!(tick.completed, 0);
-    assert_eq!(writes.load(Ordering::Acquire), 0, "nothing is written");
+    assert_eq!(
+        writes.writes.load(Ordering::Acquire),
+        0,
+        "nothing is written"
+    );
     assert_eq!(sink.count("profile.learning_round_failed"), 1);
 }
 
@@ -1122,28 +1407,39 @@ async fn test_round_failure_event_carries_the_closed_reason_token() {
     ] {
         let dir = common::TestDir::new("profile-learning-reason");
         let sink = Arc::new(SpySink::default());
-        let (learning, _prompts, _writes) =
-            build_learner(dir.path(), sink.clone(), gateway, one_prompt_ledger(), 1);
+        let (learning, prompts, _writes) = build_learner(dir.path(), sink.clone(), gateway, 1);
+        prompts
+            .save_prompt(
+                "session-1",
+                "message-1",
+                "/workspace",
+                "a real request about the parser",
+                Some(TEST_IDENTITY),
+            )
+            .await
+            .expect("seed the identity");
+        assert_eq!(
+            prompts
+                .count_unanalyzed_for_user_learning(TEST_IDENTITY)
+                .await
+                .expect("count the seeded row"),
+            1
+        );
         assert!(learning.arm("session-1", 0));
         let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
         assert_eq!(tick.failed, 1, "{expected}");
-        let detail = sink
-            .detail("profile.learning_round_failed")
-            .expect("the failure event");
-        assert_eq!(detail["kind"], "round");
-        let reason = detail["reason"]
-            .as_str()
-            .expect("a closed-set reason token");
+        assert_eq!(sink.count("profile.learning_round_failed"), 1);
         assert_eq!(
-            reason, expected,
-            "a hardcoded token cannot satisfy both rows"
+            sink.detail("profile.learning_round_failed"),
+            Some(json!({"kind": "round", "reason": expected})),
+            "the event is exactly two fields with the closed token"
         );
         assert!(
-            mem_profile::error::failure_reason::ALL.contains(&reason),
-            "{reason} is not in the closed set"
+            mem_profile::error::failure_reason::ALL.contains(&expected),
+            "{expected} is not in the closed set"
         );
         assert!(
-            !detail.to_string().contains("provider fault"),
+            !sink.all_text().contains("provider fault"),
             "the provider message never enters the event"
         );
     }
@@ -1160,23 +1456,230 @@ async fn test_shutdown_flag_stops_run_due_between_rounds() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let gateway = SpyGateway::parked(entered.clone(), release.clone());
-    let (learning, _prompts, _writes) =
-        build_learner(dir.path(), sink, gateway.clone(), one_prompt_ledger(), 1);
+    let (learning, prompts, _writes) = build_learner(dir.path(), sink, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-1",
+            "message-a",
+            "/a",
+            "alpha",
+            Some("a@example.com"),
+        )
+        .await
+        .expect("seed identity a");
+    prompts
+        .save_prompt(
+            "session-2",
+            "message-b",
+            "/b",
+            "beta",
+            Some("b@example.com"),
+        )
+        .await
+        .expect("seed identity b");
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning("a@example.com")
+            .await
+            .expect("count a"),
+        1
+    );
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning("b@example.com")
+            .await
+            .expect("count b"),
+        1
+    );
     assert!(learning.arm("session-1", 0));
     assert!(learning.arm("session-2", 0));
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let drive = tokio::spawn({
+    let mut drive = tokio::spawn({
         let learning = learning.clone();
         let shutdown = shutdown.clone();
         async move { learning.run_due(10_000, &shutdown).await }
     });
-    entered.notified().await; // round 1 is inside the provider
+    if tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .is_err()
+    {
+        drive.abort();
+        let _ = drive.await;
+        panic!("T6/T8: provider entry timed out");
+    }
     shutdown.store(true, Ordering::SeqCst);
     release.notify_one();
-    let tick = drive.await.expect("the drive returns");
+    let tick = match tokio::time::timeout(HANG_GUARD, &mut drive).await {
+        Ok(joined) => joined.expect("the drive returns"),
+        Err(_) => {
+            drive.abort();
+            let _ = drive.await;
+            panic!("T6/T8: join timed out after release");
+        }
+    };
 
     assert_eq!(tick.due, 2, "both arms were due");
-    assert_eq!(tick.outcomes.len(), 1, "only the in-flight round ran");
     assert_eq!(gateway.calls(), 1, "the second round never starts");
+    assert_eq!(tick.outcomes.len(), 1, "only the in-flight round ran");
+}
+
+// ---------------------------------------------------------------------------
+// Multi-identity round (r21: T1, T2, T13)
+// ---------------------------------------------------------------------------
+
+/// T1: each eligible identity consumes its own row and writes its own profile.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_two_identities_one_tick_each_round_absorbs_only_its_identity() {
+    let dir = common::TestDir::new("profile-learning-two-identities");
+    let sink = Arc::new(SpySink::default());
+    let gateway = SpyGateway::marking();
+    let (learning, prompts, writer) = build_learner(dir.path(), sink, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-a",
+            "message-a",
+            "/a",
+            "alpha prompt",
+            Some("a@example.com"),
+        )
+        .await
+        .expect("seed identity a");
+    prompts
+        .save_prompt(
+            "session-b",
+            "message-b",
+            "/b",
+            "beta prompt",
+            Some("b@example.com"),
+        )
+        .await
+        .expect("seed identity b");
+    assert!(learning.arm("session-a", 0));
+    assert!(learning.arm("session-b", 0));
+
+    let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning("a@example.com")
+            .await
+            .expect("count a"),
+        0,
+        "identity a consumed its row"
+    );
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning("b@example.com")
+            .await
+            .expect("count b"),
+        0,
+        "identity b consumed its row"
+    );
+    assert_eq!(tick.completed, 2);
+    assert_eq!(tick.failed, 0);
+    assert_eq!(tick.outcomes.len(), 2);
+    assert_eq!(
+        tick.outcomes
+            .iter()
+            .filter(|o| matches!(o, LearningOutcome::Completed { prompts: 1 }))
+            .count(),
+        2,
+        "two Completed outcomes"
+    );
+    let mut created = writer.created.lock().expect("created lock").clone();
+    created.sort();
+    assert_eq!(
+        created,
+        vec![
+            (
+                "a@example.com".to_owned(),
+                Some("profile-marker-alpha".to_owned())
+            ),
+            (
+                "b@example.com".to_owned(),
+                Some("profile-marker-beta".to_owned())
+            ),
+        ],
+        "each writer key receives the marker of its own prompt"
+    );
+}
+
+/// T2: several due Learn arms for one identity share one identity round.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_three_armed_sessions_one_identity_run_one_round() {
+    let dir = common::TestDir::new("profile-learning-three-arms");
+    let sink = Arc::new(SpySink::default());
+    let gateway = SpyGateway::counting();
+    let (learning, prompts, _writer) = build_learner(dir.path(), sink, gateway, 1);
+    for n in 1..=3 {
+        prompts
+            .save_prompt(
+                &format!("session-{n}"),
+                &format!("message-{n}"),
+                "/w",
+                &format!("request {n}"),
+                Some("a@example.com"),
+            )
+            .await
+            .expect("seed one row per session");
+        assert!(learning.arm(&format!("session-{n}"), 0));
+    }
+
+    let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(tick.due, 3, "three due arms");
+    assert_eq!(
+        tick.outcomes.len(),
+        1,
+        "one identity round for the shared identity"
+    );
+}
+
+/// T13: the sentinel identity never reaches an otherwise ready round.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_run_due_never_runs_a_round_for_the_unknown_identity() {
+    let dir = common::TestDir::new("profile-learning-sentinel-tick");
+    let sink = Arc::new(SpySink::default());
+    let gateway = SpyGateway::counting();
+    let (learning, prompts, _writer) = build_learner(dir.path(), sink, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-a",
+            "message-a",
+            "/a",
+            "alpha prompt",
+            Some("a@example.com"),
+        )
+        .await
+        .expect("seed identity a");
+    prompts
+        .save_prompt(
+            "session-u",
+            "message-u",
+            "/u",
+            "unknown-scope prompt",
+            Some(UNKNOWN_USER_ID),
+        )
+        .await
+        .expect("seed the unknown row");
+    assert!(learning.arm("session-a", 0));
+    assert!(learning.arm("session-u", 0));
+
+    let _tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(gateway.calls(), 1, "one provider call, for identity a only");
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning("a@example.com")
+            .await
+            .expect("count a"),
+        0,
+        "identity a drained"
+    );
+    assert_eq!(
+        prompts
+            .count_unanalyzed_for_user_learning(UNKNOWN_USER_ID)
+            .await
+            .expect("count unknown"),
+        1,
+        "the unknown row stays pending"
+    );
 }

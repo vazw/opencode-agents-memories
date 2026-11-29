@@ -211,11 +211,13 @@ async fn run_round(
         lock,
         Arc::new(|| true),
         prompt_texts.len() as i64,
-        "test@example.com",
     )
     .with_language_config(language.map(str::to_string));
 
-    let outcome = round.run(0).await.expect("round completes");
+    let outcome = round
+        .run(0, "test@example.com")
+        .await
+        .expect("round completes");
     assert_eq!(
         outcome,
         LearningOutcome::Completed {

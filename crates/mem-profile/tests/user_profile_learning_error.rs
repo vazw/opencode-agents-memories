@@ -205,7 +205,6 @@ fn build_round(
         lock.clone(),
         Arc::new(|| true),
         5,
-        "test@example.com",
     );
     (lock, round)
 }
@@ -230,7 +229,10 @@ async fn test_provider_error_message_is_preserved_without_external_config() {
         }),
     );
 
-    let error = round.run(0).await.expect_err("provider failure propagates");
+    let error = round
+        .run(0, "test@example.com")
+        .await
+        .expect_err("provider failure propagates");
     let message = error.to_string();
     assert!(
         message.contains("Thinking mode does not support"),
@@ -264,7 +266,10 @@ async fn test_provider_error_does_not_write_profile_or_mark_prompts() {
         }),
     );
 
-    round.run(0).await.expect_err("provider failure propagates");
+    round
+        .run(0, "test@example.com")
+        .await
+        .expect_err("provider failure propagates");
     assert_eq!(writes.load(Ordering::Acquire), 0, "no profile write");
     assert_eq!(marks.load(Ordering::Acquire), 0, "no mark_many call");
     assert_eq!(
@@ -294,7 +299,10 @@ async fn test_external_failure_propagates_external_provider_message() {
         }),
     );
 
-    let error = round.run(0).await.expect_err("double failure propagates");
+    let error = round
+        .run(0, "test@example.com")
+        .await
+        .expect_err("double failure propagates");
     // The provider actually attempted last owns the message; no prefix, no
     // synthesis.
     assert_eq!(error.to_string(), EXTERNAL_MESSAGE);
@@ -322,7 +330,10 @@ async fn test_provider_error_releases_lock_and_flag_for_retry() {
         }),
     );
 
-    round.run(0).await.expect_err("provider failure propagates");
+    round
+        .run(0, "test@example.com")
+        .await
+        .expect_err("provider failure propagates");
     assert!(
         !lock.is_held().await,
         "the cross-process lock must be released on the error path"
@@ -331,7 +342,10 @@ async fn test_provider_error_releases_lock_and_flag_for_retry() {
     // A healed provider completes on the very same round instance: the
     // in-process flag was reset too.
     fail.store(false, Ordering::Release);
-    let outcome = round.run(0).await.expect("the retry completes");
+    let outcome = round
+        .run(0, "test@example.com")
+        .await
+        .expect("the retry completes");
     assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
     assert_eq!(marks.load(Ordering::Acquire), 1);
 }
@@ -379,7 +393,10 @@ async fn test_provider_error_keeps_real_prompts_unmarked_in_db() {
         }),
     );
 
-    round.run(0).await.expect_err("provider failure propagates");
+    round
+        .run(0, "test@example.com")
+        .await
+        .expect_err("provider failure propagates");
     assert_eq!(
         manager
             .count_unanalyzed_for_user_learning("test@example.com")
@@ -391,7 +408,10 @@ async fn test_provider_error_keeps_real_prompts_unmarked_in_db() {
     assert!(!lock.is_held().await);
 
     fail.store(false, Ordering::Release);
-    let outcome = round.run(0).await.expect("the retry completes");
+    let outcome = round
+        .run(0, "test@example.com")
+        .await
+        .expect("the retry completes");
     assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
     assert_eq!(
         manager

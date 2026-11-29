@@ -193,14 +193,16 @@ async fn run_round(
         lock,
         Arc::new(|| true),
         contents.len() as i64,
-        "test@example.com",
     )
     .with_language_config(language.map(str::to_string));
     if let Some(max_chars) = max_context_chars {
         round = round.with_max_context_chars(max_chars);
     }
 
-    let outcome = round.run(0).await.expect("round completes");
+    let outcome = round
+        .run(0, "test@example.com")
+        .await
+        .expect("round completes");
     assert_eq!(
         outcome,
         LearningOutcome::Completed {
@@ -279,4 +281,76 @@ async fn test_round_caps_analysis_context_at_configured_chars() {
         .strip_suffix('\n')
         .expect("newline before the marker");
     assert_eq!(head.chars().count(), max_chars);
+}
+
+/// T9: the round selects and marks only the identity it is run for (the
+/// identity moved from construction to `run`).
+#[tokio::test]
+async fn test_round_run_selects_and_marks_only_the_given_identity() {
+    use mem_profile::learning_service::{LearningOutcome as Outcome, PromptLedgerAdapter};
+    use mem_profile::prompt::UserPromptManager;
+
+    let dir = TempDir::new("learning-round-identity");
+    let store_config = common::store_config(dir.path().to_path_buf());
+    let manager = Arc::new(UserPromptManager::new(
+        dir.path().to_path_buf(),
+        store_config.clone(),
+        3,
+    ));
+    manager
+        .save_prompt(
+            "session-a",
+            "message-a",
+            "/a",
+            "alpha prompt",
+            Some("a@example.com"),
+        )
+        .await
+        .expect("seed identity a");
+    manager
+        .save_prompt(
+            "session-b",
+            "message-b",
+            "/b",
+            "beta prompt",
+            Some("b@example.com"),
+        )
+        .await
+        .expect("seed identity b");
+    let lock = Arc::new(LearningLock::new(LearningLockOptions::new(
+        dir.path().to_path_buf(),
+        store_config,
+    )));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let round = LearningRound::new(
+        Arc::new(PromptLedgerAdapter::new(manager.clone())),
+        Arc::new(SpyProfiles),
+        Arc::new(SpyGateway { calls, contexts }),
+        lock,
+        Arc::new(|| true),
+        1,
+    );
+
+    let outcome = round
+        .run(0, "a@example.com")
+        .await
+        .expect("round completes");
+    assert_eq!(
+        manager
+            .count_unanalyzed_for_user_learning("a@example.com")
+            .await
+            .expect("count a"),
+        0,
+        "identity a drained"
+    );
+    assert_eq!(
+        manager
+            .count_unanalyzed_for_user_learning("b@example.com")
+            .await
+            .expect("count b"),
+        1,
+        "identity b untouched"
+    );
+    assert_eq!(outcome, Outcome::Completed { prompts: 1 });
 }

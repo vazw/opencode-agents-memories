@@ -776,7 +776,6 @@ fn build_round(
         lock,
         Arc::new(move || ready),
         threshold,
-        "test@example.com",
     )
     .with_event_sink(events)
 }
@@ -847,7 +846,10 @@ fn fixture_child_entry() {
                     threshold,
                     ready,
                 );
-                let (first, second) = tokio::join!(round.run(0), round.run(0));
+                let (first, second) = tokio::join!(
+                    round.run(0, "test@example.com"),
+                    round.run(0, "test@example.com")
+                );
                 let statuses = vec![
                     outcome_name(&first.expect("first run")),
                     outcome_name(&second.expect("second run")),
@@ -869,9 +871,9 @@ fn fixture_child_entry() {
                     threshold,
                     ready,
                 );
-                let first = round.run(0).await;
+                let first = round.run(0, "test@example.com").await;
                 fail.store(false, std::sync::atomic::Ordering::Release);
-                let second = round.run(0).await;
+                let second = round.run(0, "test@example.com").await;
                 let second_outcome = second.expect("second run");
                 serde_json::json!({
                     "outcome": outcome_name(&second_outcome),
@@ -892,7 +894,7 @@ fn fixture_child_entry() {
                     threshold,
                     ready,
                 );
-                match round.run(0).await {
+                match round.run(0, "test@example.com").await {
                     Ok(outcome) => serde_json::json!({
                         "outcome": outcome_name(&outcome),
                         "propagated": false,

@@ -294,7 +294,8 @@ pub struct EngineRuntime {
     pub tools: Option<Arc<crate::tools::ToolServices>>,
     /// Issue 48 (A1): the wired learner. `capture` records into it after the
     /// drain and the 250 ms tick drives its due rounds. `None` when the
-    /// composition built no learner (unknown identity or no provider arm).
+    /// composition built no learner (trimmed-empty launch identity or no
+    /// provider arm).
     pub learning: Option<Arc<crate::profile_learning::ProfileLearning>>,
 }
 

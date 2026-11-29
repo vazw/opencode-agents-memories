@@ -297,11 +297,10 @@ async fn test_round_rejects_provider_payload_with_out_of_range_confidence_withou
         lock,
         Arc::new(|| true),
         5,
-        "test@example.com",
     );
 
     let error = round
-        .run(0)
+        .run(0, "test@example.com")
         .await
         .expect_err("an out-of-range confidence is rejected");
 

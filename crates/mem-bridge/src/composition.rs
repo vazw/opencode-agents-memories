@@ -122,8 +122,9 @@ pub struct ComposedRuntime {
     /// turns a legacy marker-bearing memory into a silent permanent skip.
     pub provider: Option<Arc<dyn crate::capture_provider::StructuredCapture>>,
     /// Issue 48 (A1): the ONE wired learner — prompt recording, the idle
-    /// debounce and the round driver. `None` when the identity is unknown or
-    /// no provider arm exists (one text-free event was emitted). The engine
+    /// debounce and the round driver. `None` when the launch identity is
+    /// trimmed-empty or no provider arm exists (one text-free event was
+    /// emitted). The engine
     /// copies this into `EngineRuntime` and drives it from `capture` and the
     /// 250 ms tick.
     pub learning: Option<Arc<ProfileLearning>>,
@@ -372,11 +373,13 @@ pub async fn build_composed_runtime(
     let consolidation_runner: Arc<dyn crate::engine::ConsolidationRunner> =
         Arc::new(crate::engine::DefaultConsolidationRunner::new(consolidator));
 
-    // Issue 48 (A1): the ONE learner. The identity precedence is the hoisted
-    // resolver's (D-5) — never re-implemented here — over the launch cwd, the
-    // same directory `main.rs` gives the web surface. `provider.host` is the
-    // native arm (D-7); with no host the manual block is the native arm, and
-    // with neither nothing is built.
+    // Issue 48 (A1): the ONE learner. The launch identity precedence is the
+    // hoisted resolver's (D-5) — never re-implemented here — over the launch
+    // cwd, the same directory `main.rs` gives the web surface. That value is
+    // validated for emptiness only; each round takes its own identity from
+    // the store at tick time. `provider.host` is the native arm (D-7); with no
+    // host the manual block is the native arm, and with neither nothing is
+    // built.
     let learning = {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let resolved_user_id =

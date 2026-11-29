@@ -26,6 +26,7 @@ set -uo pipefail
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
 page=docs/agents/test-isolation.md
+idle_src=crates/mem-profile/src/idle_scheduler.rs
 self=0
 
 die() { printf 'FAIL %s: %s\n' "$1" "$2" >&2; exit 1; }
@@ -163,20 +164,27 @@ check_executables() {
 }
 
 # 7. target-files
+# Precondition: U1 is created by issue 175, so it must be present exactly once,
+# inside `mod tests` of $idle_src. Zero or two-plus occurrences fail.
 check_target_files() {
-    local f src
+    local f src u1=test_second_idle_keeps_one_pending_arm_per_session n mt ln
     for f in \
         crates/mem-bridge/tests/profile_learning_wiring.rs \
         crates/mem-profile/tests/learning_round.rs \
         crates/mem-profile/tests/user_prompt_identity.rs; do
         [ -f "$f" ] || die target-files "missing test file: $f"
     done
-    src=crates/mem-profile/src/idle_scheduler.rs
+    src=$idle_src
     [ -f "$src" ] || die target-files "missing source file: $src"
-    if grep -qF -- 'fn test_second_idle_keeps_one_pending_arm_per_session' "$src"; then
-        die target-files "U1 test name already present in $src"
+    n=$(grep -owF -- "$u1" "$src" | wc -l)
+    [ "$n" -eq 1 ] || die target-files "U1 test name occurs $n time(s) in $src, want exactly 1"
+    mt=$(grep -n -- '^mod tests {' "$src" | head -n 1 | cut -d: -f1)
+    ln=$(grep -nF -- "$u1" "$src" | cut -d: -f1)
+    if [ -z "$mt" ] || [ "$ln" -le "$mt" ]; then
+        die target-files "U1 test name is not inside mod tests of $src"
     fi
-    grep -qF -- 'does not exist yet' "$page" || die target-files "page does not state U1 does not exist yet"
+    grep -qF -- "U1 is present exactly once in \`mod tests\`" "$page" ||
+        die target-files "page does not state the U1 precondition"
 }
 
 # 8. hook-facts
@@ -306,11 +314,18 @@ expect_fail() {
 }
 
 self_test() {
-    local tmpbase tmp m m_ln
+    local tmpbase tmp m m_ln u1ok
     tmpbase=${TMPDIR:-}
     [ -n "$tmpbase" ] || die selftest-env 'TMPDIR is unset (no /tmp fallback)'
     [ -d "$tmpbase" ] || mkdir -p -- "$tmpbase" || die selftest-env "cannot create TMPDIR: $tmpbase"
     tmp=$(mktemp -d -- "$tmpbase/test-isolation.XXXXXXXX") || die selftest-env "mktemp failed in $tmpbase"
+
+    # U1 source fixture: U1 present exactly once inside mod tests. The real
+    # source is not used here, because at BASE it lacks U1 by design.
+    u1ok=$tmp/idle_scheduler-ok.rs
+    printf '%s\n' 'mod tests {' '    #[test]' \
+        '    fn test_second_idle_keeps_one_pending_arm_per_session() {}' '}' >"$u1ok"
+    idle_src=$u1ok
 
     if ! ( run_checks "$page" ); then
         die selftest-baseline 'the real page did not pass its own checks'
@@ -431,14 +446,32 @@ self_test() {
     sed -i '/^AC9 → /d' "$m"
     expect_fail m-ac-merged "$m" ac-map
 
-    # m-u1-claimed: replace the "does not exist yet" wording with "exists"
-    # (a clean single substitution, so the twentieth mutant is included).
+    # m-u1-claimed: the page stops stating the U1 precondition.
     m=$tmp/m-u1-claimed.md
     cp -- "$page" "$m"
-    sed -i 's/does not exist yet/exists/' "$m"
+    sed -i 's/U1 is present exactly once in/U1 is absent from/' "$m"
     expect_fail m-u1-claimed "$m" target-files
 
-    printf 'SELFTEST PASS 20/20 (scratch: %s)\n' "$tmp"
+    # m-u1-removed: source fixture without U1 (zero occurrences).
+    m=$tmp/idle_scheduler-removed.rs
+    sed '/test_second_idle_keeps_one_pending_arm_per_session/d' "$u1ok" >"$m"
+    idle_src=$m
+    expect_fail m-u1-removed "$page" target-files
+
+    # m-u1-duplicated: source fixture with U1 twice inside mod tests.
+    m=$tmp/idle_scheduler-duplicated.rs
+    cp -- "$u1ok" "$m"
+    printf '%s\n' '    #[test]' '    fn test_second_idle_keeps_one_pending_arm_per_session() {}' >>"$m"
+    idle_src=$m
+    expect_fail m-u1-duplicated "$page" target-files
+
+    # m-u1-outside-tests: U1 present once, but outside any mod tests block.
+    m=$tmp/idle_scheduler-outside.rs
+    printf '%s\n' 'fn test_second_idle_keeps_one_pending_arm_per_session() {}' >"$m"
+    idle_src=$m
+    expect_fail m-u1-outside-tests "$page" target-files
+
+    printf 'SELFTEST PASS 23/23 (scratch: %s)\n' "$tmp"
 }
 
 if [ "$self" -eq 1 ]; then

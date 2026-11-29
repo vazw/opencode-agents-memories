@@ -196,10 +196,12 @@ async fn run_round(
         lock,
         Arc::new(|| true),
         PROMPTS.len() as i64,
-        "test@example.com",
     );
 
-    let outcome = round.run(0).await.expect("round completes");
+    let outcome = round
+        .run(0, "test@example.com")
+        .await
+        .expect("round completes");
     assert_eq!(
         outcome,
         LearningOutcome::Completed {

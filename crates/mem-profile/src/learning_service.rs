@@ -205,7 +205,6 @@ pub struct LearningRound {
     readiness: Arc<dyn Fn() -> bool + Send + Sync>,
     events: Arc<dyn RoundEventSink>,
     threshold: i64,
-    user_id: String,
     language_config: Option<String>,
     max_context_chars: usize,
     /// The incremental cleanup seam (R6/R13). `None` leaves the round exactly
@@ -223,7 +222,6 @@ impl LearningRound {
         lock: Arc<LearningLock>,
         readiness: Arc<dyn Fn() -> bool + Send + Sync>,
         threshold: i64,
-        user_id: impl Into<String>,
     ) -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
@@ -234,7 +232,6 @@ impl LearningRound {
             readiness,
             events: Arc::new(NoopEventSink),
             threshold,
-            user_id: user_id.into(),
             language_config: None,
             max_context_chars: crate::analysis_prompt::DEFAULT_MAX_CONTEXT_CHARS,
             cleanup: None,
@@ -295,7 +292,7 @@ impl LearningRound {
     }
 
     /// Upstream `performUserProfileLearning` minus the plugin `ctx`.
-    pub async fn run(&self, now: i64) -> Result<LearningOutcome, ProfileError> {
+    pub async fn run(&self, now: i64, user_id: &str) -> Result<LearningOutcome, ProfileError> {
         // 1. Readiness BEFORE anything else (upstream logs and returns).
         if !(self.readiness)() {
             self.events.emit(
@@ -317,7 +314,7 @@ impl LearningRound {
 
         // 3. Nested finally: release() first, THEN reset the flag.
         let mut guard = None;
-        let outcome = self.run_locked(&mut guard, now).await;
+        let outcome = self.run_locked(&mut guard, now, user_id).await;
         if let Some(guard) = guard.take() {
             guard.release().await;
         }
@@ -329,6 +326,7 @@ impl LearningRound {
         &self,
         guard_slot: &mut Option<crate::learning_lock::LearningGuard>,
         now: i64,
+        user_id: &str,
     ) -> Result<LearningOutcome, ProfileError> {
         // Lock.
         let Some(guard) = self.lock.try_acquire(None).await else {
@@ -347,7 +345,7 @@ impl LearningRound {
         // Count.
         // The ledger boundary owns the `count`/`select`/`mark` events (the
         // fixture mocks emit them); the service owns `acquired` and `log`.
-        let count = self.ledger.count_unanalyzed(&self.user_id).await?;
+        let count = self.ledger.count_unanalyzed(user_id).await?;
         if count < self.threshold {
             return Ok(LearningOutcome::BelowThreshold { count });
         }
@@ -355,7 +353,7 @@ impl LearningRound {
         // Select.
         let prompts = self
             .ledger
-            .get_prompts_for_learning(self.threshold, &self.user_id)
+            .get_prompts_for_learning(self.threshold, user_id)
             .await?;
         if prompts.is_empty() {
             return Ok(LearningOutcome::NoPrompts);
@@ -369,7 +367,7 @@ impl LearningRound {
         // provider catch: a corrupt stored profile propagates and is never
         // mistaken for a provider fault, so it can neither trigger the
         // fallback nor clobber the profile with a fresh one.
-        let existing_profile = self.profiles.get_active_profile(&self.user_id).await?;
+        let existing_profile = self.profiles.get_active_profile(user_id).await?;
         let existing_data = match existing_profile.as_ref() {
             Some(profile) => Some(serde_json::from_str::<ProfileData>(&profile.profile_data)?),
             None => None,
@@ -465,8 +463,7 @@ impl LearningRound {
                         break;
                     }
                     attempts += 1;
-                    let Some(current) = self.profiles.get_active_profile(&self.user_id).await?
-                    else {
+                    let Some(current) = self.profiles.get_active_profile(user_id).await? else {
                         break;
                     };
                     target_id = current.id.clone();
@@ -488,10 +485,10 @@ impl LearningRound {
                 let data = updates_to_data(&updates);
                 self.profiles
                     .create_profile(
-                        &self.user_id,
+                        user_id,
                         "Unknown",
                         "unknown",
-                        &self.user_id,
+                        user_id,
                         &data,
                         prompts.len() as i64,
                     )
@@ -514,7 +511,7 @@ impl LearningRound {
         {
             match cleanup
                 .run_incremental(
-                    &self.user_id,
+                    user_id,
                     &updates,
                     previous_prompt_count,
                     prompts.len() as i64,

@@ -150,7 +150,6 @@ fn build_round(dir: &Path, manager: Arc<UserPromptManager>) -> LearningRound {
         lock,
         Arc::new(|| true),
         1,
-        ROUND_IDENTITY,
     )
 }
 
@@ -190,7 +189,7 @@ async fn test_select_and_mark_are_scoped_to_one_identity() {
     pin_created_at(&manager, &a, 2).await;
 
     let round = build_round(dir.path(), manager.clone());
-    let outcome = round.run(0).await.expect("the round runs");
+    let outcome = round.run(0, ROUND_IDENTITY).await.expect("the round runs");
 
     assert_eq!(
         outcome,

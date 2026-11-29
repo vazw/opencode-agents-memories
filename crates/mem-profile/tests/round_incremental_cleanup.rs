@@ -246,7 +246,6 @@ fn build_round(
         lock,
         Arc::new(|| true),
         5,
-        "test@example.com",
     )
     .with_event_sink(events)
     .with_incremental_cleanup(cleanup, enabled, interval)
@@ -284,7 +283,10 @@ async fn test_round_triggers_incremental_cleanup_when_the_interval_boundary_is_c
         events.clone(),
     );
 
-    let outcome = round.run(4_242).await.expect("round completes");
+    let outcome = round
+        .run(4_242, "test@example.com")
+        .await
+        .expect("round completes");
 
     assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
     let calls = calls.lock().expect("call log");
@@ -331,7 +333,10 @@ async fn test_round_skips_incremental_cleanup_when_the_interval_is_not_crossed()
         Arc::new(RecordingSink::default()),
     );
 
-    let outcome = round.run(4_242).await.expect("round completes");
+    let outcome = round
+        .run(4_242, "test@example.com")
+        .await
+        .expect("round completes");
 
     assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
     assert!(
@@ -363,7 +368,10 @@ async fn test_round_skips_incremental_cleanup_when_disabled() {
         Arc::new(RecordingSink::default()),
     );
 
-    let outcome = round.run(4_242).await.expect("round completes");
+    let outcome = round
+        .run(4_242, "test@example.com")
+        .await
+        .expect("round completes");
 
     assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
     assert!(
@@ -412,7 +420,10 @@ async fn test_cleanup_failure_does_not_fail_the_round_and_prompts_stay_marked() 
         events.clone(),
     );
 
-    let outcome = round.run(4_242).await.expect("the round still completes");
+    let outcome = round
+        .run(4_242, "test@example.com")
+        .await
+        .expect("the round still completes");
 
     assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
     assert_eq!(calls.lock().expect("call log").len(), 1);

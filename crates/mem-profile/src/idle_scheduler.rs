@@ -209,4 +209,12 @@ mod tests {
         assert!(scheduler.poll_due(10_000).len() == 1);
         assert_eq!(scheduler.pending_len(), 0);
     }
+
+    #[test]
+    fn test_second_idle_keeps_one_pending_arm_per_session() {
+        let mut s = IdleScheduler::new();
+        s.on_session_idle("session-1", IdleGates::default(), 0);
+        s.on_session_idle("session-1", IdleGates::default(), 2_000);
+        assert_eq!(s.pending_len(), 1, "one pending arm per session");
+    }
 }
