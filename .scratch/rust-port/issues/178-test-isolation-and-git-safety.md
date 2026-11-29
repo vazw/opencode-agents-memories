@@ -1,7 +1,7 @@
 # 178 — test isolation and git safety for the 175 execution environment
 
 Status: **ready-for-agent** — creates `docs/agents/test-isolation.md` (the Cargo and Git execution contract for 175 runs) and `scripts/check-test-isolation.sh` (that contract's executable checks, fatal and self-naming). Split from 175 on 2026-11-29 by owner decision after the r17 Plan Gate rejection (`ses_dd95d875fffePilJD3ZHeaHjHR`). 175 Cargo execution waits on this issue.
-Filed: 2026-11-29. No code changed.
+Filed: 2026-11-29. Delivers `docs/agents/test-isolation.md` and `scripts/check-test-isolation.sh`; no member-crate source change.
 
 ## Why this is split out
 
