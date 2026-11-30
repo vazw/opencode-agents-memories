@@ -198,7 +198,7 @@ impl ProfileWriter for CountingWriter {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Failure {
     None,
-    Provider,
+    ProviderMessage(&'static str),
     InvalidJson,
     /// Answers each batch with the marker of its single prompt (T1 only).
     PromptMarker,
@@ -234,7 +234,17 @@ impl SpyGateway {
         Arc::new(Self {
             native_calls: AtomicUsize::new(0),
             canary_calls: AtomicUsize::new(0),
-            failure: Failure::Provider,
+            failure: Failure::ProviderMessage("provider fault"),
+            entered: None,
+            release: None,
+        })
+    }
+
+    fn failing_with(message: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
+            failure: Failure::ProviderMessage(message),
             entered: None,
             release: None,
         })
@@ -373,12 +383,12 @@ impl AnalysisGateway for SpyGateway {
                 }
             }
             match self.failure {
-                Failure::Provider => {
+                Failure::ProviderMessage(message) => {
                     if matches!(context.prompts.as_slice(), [only] if only.content == CANARY_PROMPT)
                     {
                         self.canary_calls.fetch_add(1, Ordering::AcqRel);
                     }
-                    Err(AnalysisError::Provider("provider fault".to_string()))
+                    Err(AnalysisError::Provider(message.to_string()))
                 }
                 Failure::InvalidJson => Ok("not json".to_string()),
                 Failure::SchemaIncomplete => Ok(schema_incomplete_reply()),
@@ -1418,6 +1428,23 @@ fn test_identity_scan_strips_comments_but_reds_on_code() {
     );
 }
 
+#[test]
+fn test_learning_gateway_builds_the_raised_ceiling_provider() {
+    let code = code_only(SRC);
+    assert!(
+        code.contains("build_learning_manual_provider"),
+        "the learner calls the tested raised-ceiling constructor"
+    );
+    assert!(
+        !code.contains("manual_capture_provider"),
+        "capture's constructor must not serve the learner"
+    );
+    assert!(
+        !code.contains("build_manual_provider"),
+        "nor may the learner fall back to the 60 s capture constructor"
+    );
+}
+
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
 async fn test_round_failures_are_typed_not_panics() {
     let dir = common::TestDir::new("profile-learning-typed");
@@ -1499,6 +1526,106 @@ async fn test_round_failure_event_carries_the_closed_reason_token() {
         assert!(
             !sink.all_text().contains("provider fault"),
             "the provider message never enters the event"
+        );
+    }
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_analysis_failure_event_carries_provider_and_kind_only() {
+    // Three accepting heads, each with a tail that must never be logged.
+    for (message, provider, kind, tail_words) in [
+        (
+            "openai-chat timeout: timed out after 60000ms",
+            "openai-chat",
+            "timeout",
+            ["timed out", "60000"].as_slice(),
+        ),
+        (
+            "opencode-host http-status: upstream said 502",
+            "opencode-host",
+            "http-status",
+            ["upstream said"].as_slice(),
+        ),
+        (
+            "openai-chat timeout: POST http://10.90.11.16:4000/v1 timed out",
+            "openai-chat",
+            "timeout",
+            ["10.90.11.16", "/v1", "timed out"].as_slice(),
+        ),
+    ] {
+        let dir = common::TestDir::new("profile-learning-provider-kind");
+        let sink = Arc::new(SpySink::default());
+        let (learning, prompts, _writes) = build_learner(
+            dir.path(),
+            sink.clone(),
+            SpyGateway::failing_with(message),
+            1,
+        );
+        prompts
+            .save_prompt(
+                "session-1",
+                "message-1",
+                "/workspace",
+                "a real request about the parser",
+                Some(TEST_IDENTITY),
+            )
+            .await
+            .expect("seed the identity");
+        assert!(learning.arm("session-1", 0));
+        let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+        assert_eq!(tick.failed, 1, "{provider}");
+        assert_eq!(
+            sink.detail("profile.learning_round_failed"),
+            Some(json!({
+                "kind": "round",
+                "reason": "analysis",
+                "provider": provider,
+                "provider_kind": kind,
+            })),
+            "the head names the arm and the class, and nothing else: {message}"
+        );
+        for word in tail_words {
+            assert!(
+                !sink.all_text().contains(word),
+                "the tail word {word:?} never enters an event"
+            );
+        }
+    }
+
+    // Two rejecting heads: an uppercase label and a 25-char token.
+    for (message, forbidden) in [
+        ("OpenAI-Chat timeout: /home/vaz/secret", "secret"),
+        ("abcdefghijklmnopqrstuvwxy timeout: boom", "boom"),
+    ] {
+        let dir = common::TestDir::new("profile-learning-provider-kind-reject");
+        let sink = Arc::new(SpySink::default());
+        let (learning, prompts, _writes) = build_learner(
+            dir.path(),
+            sink.clone(),
+            SpyGateway::failing_with(message),
+            1,
+        );
+        prompts
+            .save_prompt(
+                "session-1",
+                "message-1",
+                "/workspace",
+                "a real request about the parser",
+                Some(TEST_IDENTITY),
+            )
+            .await
+            .expect("seed the identity");
+        assert!(learning.arm("session-1", 0));
+        let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+        assert_eq!(tick.failed, 1);
+        assert_eq!(
+            sink.detail("profile.learning_round_failed"),
+            Some(json!({"kind": "round", "reason": "analysis"})),
+            "a head outside the token gate adds no fields: {message}"
+        );
+        assert!(
+            !sink.all_text().contains(forbidden),
+            "no message text reaches an event: {message}"
         );
     }
 }

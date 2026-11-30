@@ -20,7 +20,9 @@
 //! logged, and never formatted.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use mem_ai::provider::remote::plumbing::DEFAULT_TIMEOUT;
 use mem_ai::provider::{
     AiProviderStructured, HttpTransport, ProviderConfig, ProviderRegistry, RemoteProviderConfig,
     ReqwestTransport, StaticSecretResolver,
@@ -47,6 +49,29 @@ pub const REASON_UNUSABLE: &str = "memory_provider_unusable";
 pub fn build_manual_provider(
     config: &Config,
     transport: Arc<dyn HttpTransport>,
+) -> Result<Option<Arc<dyn AiProviderStructured>>, &'static str> {
+    build_with_ceiling(config, transport, DEFAULT_TIMEOUT)
+}
+
+/// The learning arm's ceiling: one analysis round is two calls (native plus
+/// external), and the external one measured 154–220 s, so the capture default
+/// of 60 s kills it 3× over. 300 s is 1.36×–1.95× the largest sample.
+pub const MANUAL_LEARNING_CEILING: Duration = Duration::from_secs(300);
+
+/// The learning arm's constructor: the SAME body as capture, a different
+/// `remote.timeout`. The production call site and the ceiling test share this
+/// symbol, so a regression to 60 s cannot hide behind a wrapper.
+pub fn build_learning_manual_provider(
+    config: &Config,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<Option<Arc<dyn AiProviderStructured>>, &'static str> {
+    build_with_ceiling(config, transport, MANUAL_LEARNING_CEILING)
+}
+
+fn build_with_ceiling(
+    config: &Config,
+    transport: Arc<dyn HttpTransport>,
+    ceiling: Duration,
 ) -> Result<Option<Arc<dyn AiProviderStructured>>, &'static str> {
     if !is_claimed(config) {
         return Ok(None);
@@ -81,6 +106,7 @@ pub fn build_manual_provider(
 
     let resolver = Arc::new(StaticSecretResolver::new().with_secret(MEMORY_API_KEY_REF, api_key));
     let mut remote = RemoteProviderConfig::new(model.unwrap_or_default());
+    remote.timeout = ceiling;
     if let Some(api_url) = api_url {
         remote.base_url = api_url.to_owned();
     }

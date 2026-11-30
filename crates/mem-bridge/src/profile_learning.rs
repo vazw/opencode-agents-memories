@@ -303,6 +303,28 @@ impl ProfileLearning {
                         detail["errors"] = serde_json::json!(entries.len());
                         detail["first"] = serde_json::json!(first);
                     }
+                    if let ProfileError::Analysis(message) = &error {
+                        // ProviderError's Display is "{provider} {kind}: {message}": the fixed
+                        // head names the arm and the class; the tail is never read or logged.
+                        if let Some((head, _tail)) = message.split_once(':') {
+                            let tokens: Vec<&str> = head.split_whitespace().collect();
+                            if let [provider, kind] = tokens.as_slice() {
+                                let is_token = |s: &str| {
+                                    !s.is_empty()
+                                        && s.len() <= 24
+                                        && s.bytes().all(|b| {
+                                            b.is_ascii_lowercase()
+                                                || b.is_ascii_digit()
+                                                || b == b'-'
+                                        })
+                                };
+                                if is_token(provider) && is_token(kind) {
+                                    detail["provider"] = serde_json::json!(*provider);
+                                    detail["provider_kind"] = serde_json::json!(*kind);
+                                }
+                            }
+                        }
+                    }
                     self.events.emit("profile.learning_round_failed", detail);
                 }
             }
@@ -331,9 +353,12 @@ pub fn build_learning_gateway(
 ) -> Option<Arc<dyn mem_profile::learning_service::AnalysisGateway>> {
     let manual = match manual_override {
         Some(provider) => Some(provider),
-        None => crate::manual_provider::manual_capture_provider(config)
-            .ok()
-            .flatten(),
+        None => crate::manual_provider::build_learning_manual_provider(
+            config,
+            Arc::new(mem_ai::provider::ReqwestTransport::new()),
+        )
+        .ok()
+        .flatten(),
     };
     let model = config.memory_model.clone().unwrap_or_default();
     let manual_completion: Option<Arc<dyn StructuredCompletion>> = manual.map(|provider| {

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use common::TestDir;
+use mem_ai::provider::remote::plumbing::DEFAULT_TIMEOUT;
 use mem_ai::provider::{
     BoxFuture, CompletionRequest, HttpRequest, HttpResponse, HttpTransport, ProviderConfig,
     ProviderError, RemoteProviderConfig,
@@ -18,8 +19,8 @@ use mem_ai::provider::{
 use mem_bridge::host_endpoint::ProcessClock;
 use mem_bridge::host_provider::{HostResolverDeps, LazyHostProvider};
 use mem_bridge::manual_provider::{
-    MEMORY_API_KEY_REF, REASON_UNUSABLE, build_manual_provider, is_cleartext_non_loopback,
-    provider_config,
+    MANUAL_LEARNING_CEILING, MEMORY_API_KEY_REF, REASON_UNUSABLE, build_learning_manual_provider,
+    build_manual_provider, is_cleartext_non_loopback, provider_config,
 };
 use mem_core::config::{Config, ConfigPaths, MemoryProvider};
 use mem_core::env::EnvSource;
@@ -548,6 +549,64 @@ async fn test_manual_fallback_posts_to_the_configured_url_with_the_env_resolved_
     assert!(
         !sink_text().contains(MEMORY_KEY),
         "the resolved key must never be logged"
+    );
+}
+
+/// Fix 1: the learner's provider carries the raised ceiling to the wire.
+///
+/// Drives `build_learning_manual_provider` — the same symbol
+/// `profile_learning.rs` calls — so a body that keeps `DEFAULT_TIMEOUT` is
+/// caught here rather than behind an untested wrapper.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_learning_provider_ceiling_reaches_the_transport() {
+    let home = TestDir::new("memory-provider-learning-ceiling-home");
+    let config = load_config(home.path(), MANUAL_ONLY, &[]);
+    let transport = RecordingTransport::new();
+    let provider = build_learning_manual_provider(&config, transport.clone())
+        .expect("the block builds")
+        .expect("the block is configured");
+
+    let _ = provider
+        .complete_structured(
+            CompletionRequest::new(MEMORY_MODEL),
+            serde_json::json!({ "type": "object" }),
+        )
+        .await;
+
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].timeout, MANUAL_LEARNING_CEILING,
+        "the learner's request budget is the learning ceiling"
+    );
+    assert_ne!(
+        calls[0].timeout, DEFAULT_TIMEOUT,
+        "the capture default must not reach the learner"
+    );
+}
+
+/// Fix 1's negative control: auto-capture keeps the 60 s remote default.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_capture_provider_keeps_the_remote_default_ceiling() {
+    let home = TestDir::new("memory-provider-capture-ceiling-home");
+    let config = load_config(home.path(), MANUAL_ONLY, &[]);
+    let transport = RecordingTransport::new();
+    let provider = build_manual_provider(&config, transport.clone())
+        .expect("the block builds")
+        .expect("the block is configured");
+
+    let _ = provider
+        .complete_structured(
+            CompletionRequest::new(MEMORY_MODEL),
+            serde_json::json!({ "type": "object" }),
+        )
+        .await;
+
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].timeout, DEFAULT_TIMEOUT,
+        "the capture arm keeps the remote default ceiling"
     );
 }
 
