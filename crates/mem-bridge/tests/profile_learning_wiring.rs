@@ -202,6 +202,12 @@ enum Failure {
     InvalidJson,
     /// Answers each batch with the marker of its single prompt (T1 only).
     PromptMarker,
+    /// A native reply missing `confidence` and `evidence` on its one
+    /// preference (two validation errors).
+    SchemaIncomplete,
+    /// A native reply whose one preference has a 501-char description (one
+    /// validation error).
+    OverlongDescription,
 }
 
 /// A gateway that counts native calls and optionally parks inside one.
@@ -269,6 +275,26 @@ impl SpyGateway {
         })
     }
 
+    fn schema_incomplete() -> Arc<Self> {
+        Arc::new(Self {
+            native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
+            failure: Failure::SchemaIncomplete,
+            entered: None,
+            release: None,
+        })
+    }
+
+    fn overlong_description() -> Arc<Self> {
+        Arc::new(Self {
+            native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
+            failure: Failure::OverlongDescription,
+            entered: None,
+            release: None,
+        })
+    }
+
     fn calls(&self) -> usize {
         self.native_calls.load(Ordering::Acquire)
     }
@@ -299,6 +325,36 @@ fn marker_reply(prompts: &[UserPrompt]) -> Result<String, AnalysisError> {
     .to_string())
 }
 
+/// A native reply whose one preference omits `confidence` and `evidence`:
+/// exactly two validation sentences, the first about `confidence`.
+fn schema_incomplete_reply() -> String {
+    json!({
+        "preferences": [{
+            "category": "workflow",
+            "description": "Iterates a plan through numbered revisions",
+        }],
+        "patterns": [],
+        "workflows": []
+    })
+    .to_string()
+}
+
+/// A native reply whose one preference has a 501-char description (over the
+/// 500 bound, at least the 3-char floor): exactly one validation sentence.
+fn overlong_description_reply() -> String {
+    json!({
+        "preferences": [{
+            "category": "workflow",
+            "description": "x".repeat(501),
+            "confidence": 0.5,
+            "evidence": ["synthetic evidence"]
+        }],
+        "patterns": [],
+        "workflows": []
+    })
+    .to_string()
+}
+
 impl AnalysisGateway for SpyGateway {
     fn native_complete<'a>(
         &'a self,
@@ -325,6 +381,8 @@ impl AnalysisGateway for SpyGateway {
                     Err(AnalysisError::Provider("provider fault".to_string()))
                 }
                 Failure::InvalidJson => Ok("not json".to_string()),
+                Failure::SchemaIncomplete => Ok(schema_incomplete_reply()),
+                Failure::OverlongDescription => Ok(overlong_description_reply()),
                 Failure::PromptMarker => marker_reply(&context.prompts),
                 Failure::None => {
                     Ok(r#"{"preferences":[],"patterns":[],"workflows":[]}"#.to_string())
@@ -1441,6 +1499,56 @@ async fn test_round_failure_event_carries_the_closed_reason_token() {
         assert!(
             !sink.all_text().contains("provider fault"),
             "the provider message never enters the event"
+        );
+    }
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_payload_failure_event_carries_error_count_and_first_field_path() {
+    // Two payload faults, two `(errors, first)` pairs: a hardcoded pair cannot
+    // satisfy both, and the full validation message never reaches the sink.
+    for (gateway, expected_errors, expected_first) in [
+        (
+            SpyGateway::schema_incomplete(),
+            2,
+            "preferences[0].confidence",
+        ),
+        (
+            SpyGateway::overlong_description(),
+            1,
+            "preferences[0].description",
+        ),
+    ] {
+        let dir = common::TestDir::new("profile-learning-payload-detail");
+        let sink = Arc::new(SpySink::default());
+        let (learning, prompts, _writes) = build_learner(dir.path(), sink.clone(), gateway, 1);
+        prompts
+            .save_prompt(
+                "session-1",
+                "message-1",
+                "/workspace",
+                "a real request about the parser",
+                Some(TEST_IDENTITY),
+            )
+            .await
+            .expect("seed the identity");
+        assert!(learning.arm("session-1", 0));
+        let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+        assert_eq!(tick.failed, 1, "{expected_first}");
+        assert_eq!(sink.count("profile.learning_round_failed"), 1);
+        assert_eq!(
+            sink.detail("profile.learning_round_failed"),
+            Some(json!({
+                "kind": "round",
+                "reason": "payload",
+                "errors": expected_errors,
+                "first": expected_first,
+            })),
+            "the detail carries the count and the leading field path only"
+        );
+        assert!(
+            !sink.all_text().contains("must be"),
+            "the full validation message never enters the event"
         );
     }
 }

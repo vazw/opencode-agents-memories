@@ -7,8 +7,9 @@
 //! enforced inside [`UserProfileValidator::validate`] — so a provider payload
 //! that violates them is rejected before any merge — and at
 //! [`validate_analysis_value`], which turns a payload fault into a
-//! parse-class [`ProfileError::Save`] (never fallback-eligible, never carrying
-//! a provider message).
+//! [`ProfileError::Payload`] (never carrying a provider message). The round
+//! falls back on it only when it came from the native arm and an external
+//! provider exists.
 //!
 //! The validator is **total**: untrusted model output can never panic it, and
 //! a rejected payload yields no `data`, so nothing downstream can be rewritten
@@ -280,13 +281,13 @@ fn is_non_empty_string(value: Option<&Value>) -> bool {
 
 /// Validates one provider payload and hands back the three category updates.
 ///
-/// A payload fault is a **parse-class** fault (`ProfileError::Save`), exactly
-/// like upstream's `AnalysisError::Parse → Save`: it is never fallback-eligible
-/// and never carries a provider message.
+/// A payload fault is [`ProfileError::Payload`]: it is not a provider message,
+/// and the round falls back on it only when the native arm produced it and an
+/// external provider is configured.
 pub fn validate_analysis_value(value: &Value) -> Result<ProfileUpdates, ProfileError> {
     let result = UserProfileValidator::validate(value);
     if !result.valid {
-        return Err(ProfileError::Save(result.errors.join("; ")));
+        return Err(ProfileError::Payload(result.errors.join("; ")));
     }
     let data = result.data.unwrap_or_default();
     // Upstream `if (data.preferences)`: an absent section is an empty one.

@@ -31,6 +31,7 @@ fn one_of_each() -> Vec<(&'static str, ProfileError)> {
         ("lock-untrusted", ProfileError::LockUntrusted),
         ("private-content", ProfileError::PrivateContentBlocked),
         ("save", ProfileError::Save("x".into())),
+        ("payload", ProfileError::Payload("x".into())),
         ("analysis", ProfileError::Analysis("x".into())),
         (
             "erasure-failed",

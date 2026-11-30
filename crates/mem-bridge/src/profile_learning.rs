@@ -285,13 +285,25 @@ impl ProfileLearning {
                 }
                 Err(error) => {
                     tick.failed += 1;
-                    self.events.emit(
-                        "profile.learning_round_failed",
-                        serde_json::json!({
-                            "kind": "round",
-                            "reason": error.failure_reason(),
-                        }),
-                    );
+                    let mut detail = serde_json::json!({
+                        "kind": "round",
+                        "reason": error.failure_reason(),
+                    });
+                    // Payload faults are separated only by `first` (the leading
+                    // field path of the first validation sentence) and the
+                    // error count: `preferences[0].confidence` (missing
+                    // confidence/evidence) vs `preferences[0].description`
+                    // (the description-bound deadlock). Never the full message.
+                    if let ProfileError::Payload(message) = &error {
+                        let entries: Vec<&str> = message.split("; ").collect();
+                        let first = entries
+                            .first()
+                            .and_then(|entry| entry.split_whitespace().next())
+                            .unwrap_or("");
+                        detail["errors"] = serde_json::json!(entries.len());
+                        detail["first"] = serde_json::json!(first);
+                    }
+                    self.events.emit("profile.learning_round_failed", detail);
                 }
             }
         }

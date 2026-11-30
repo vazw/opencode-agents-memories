@@ -42,6 +42,15 @@ pub enum ProfileError {
     /// Prompt sweep / project-path update failure carrying its own sentence.
     #[error("{0}")]
     Save(String),
+    /// A provider payload that failed schema validation: a missing/invalid
+    /// `confidence` or `evidence`, an out-of-range value, or a 3–500 char
+    /// content-bound violation. Distinct from [`ProfileError::Save`] so a
+    /// payload fault is separable from a persistence fault, and from
+    /// [`ProfileError::Json`] so a schema-invalid reply is never confused with
+    /// a non-JSON one. Only the native arm's payload fault may trigger the
+    /// external fallback.
+    #[error("{0}")]
+    Payload(String),
     /// An unrecoverable provider-analysis failure: the failing provider's
     /// original message, verbatim (upstream's propagated `Error`). Distinct
     /// from [`ProfileError::Save`] so callers can tell an analysis fault from
@@ -140,6 +149,7 @@ pub mod failure_reason {
     pub const LOCK_UNTRUSTED: &str = "lock-untrusted";
     pub const PRIVATE_CONTENT: &str = "private-content";
     pub const SAVE: &str = "save";
+    pub const PAYLOAD: &str = "payload";
     pub const ANALYSIS: &str = "analysis";
     pub const ERASURE_FAILED: &str = "erasure-failed";
     pub const PROMPT_DELETE_AFTER_ERASURE: &str = "prompt-delete-after-erasure";
@@ -154,6 +164,7 @@ pub mod failure_reason {
         LOCK_UNTRUSTED,
         PRIVATE_CONTENT,
         SAVE,
+        PAYLOAD,
         ANALYSIS,
         ERASURE_FAILED,
         PROMPT_DELETE_AFTER_ERASURE,
@@ -175,6 +186,7 @@ impl ProfileError {
             Self::LockUntrusted => failure_reason::LOCK_UNTRUSTED,
             Self::PrivateContentBlocked => failure_reason::PRIVATE_CONTENT,
             Self::Save(_) => failure_reason::SAVE,
+            Self::Payload(_) => failure_reason::PAYLOAD,
             Self::Analysis(_) => failure_reason::ANALYSIS,
             Self::ErasureFailed { .. } => failure_reason::ERASURE_FAILED,
             Self::PromptDeleteAfterErasure { .. } => failure_reason::PROMPT_DELETE_AFTER_ERASURE,

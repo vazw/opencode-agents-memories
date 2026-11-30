@@ -67,11 +67,11 @@ fn test_analysis_validation_accepts_confidence_at_the_upper_bound() {
 fn test_analysis_validation_rejects_confidence_above_one() {
     let error = validate_analysis_value(&base_profile(1.1)).expect_err("1.1 is out of range");
     match error {
-        ProfileError::Save(message) => assert_eq!(
+        ProfileError::Payload(message) => assert_eq!(
             message,
             "preferences[0].confidence must be a finite number between 0 and 1"
         ),
-        other => panic!("a payload fault is a Save (parse-class) error, got {other:?}"),
+        other => panic!("a payload fault is a Payload (parse-class) error, got {other:?}"),
     }
 }
 
@@ -254,6 +254,10 @@ impl AnalysisGateway for OutOfRangeGateway {
     ) -> BoxFuture<'a, Result<String, AnalysisError>> {
         Box::pin(async move { Ok(base_profile(1.1).to_string()) })
     }
+
+    fn external_configured(&self) -> bool {
+        false
+    }
 }
 
 #[tokio::test]
@@ -305,11 +309,11 @@ async fn test_round_rejects_provider_payload_with_out_of_range_confidence_withou
         .expect_err("an out-of-range confidence is rejected");
 
     match error {
-        ProfileError::Save(message) => assert!(
+        ProfileError::Payload(message) => assert!(
             message.contains("confidence must be a finite number between 0 and 1"),
             "got {message}"
         ),
-        other => panic!("expected a Save error, got {other:?}"),
+        other => panic!("expected a Payload error, got {other:?}"),
     }
     assert_eq!(writes.load(Ordering::Acquire), 0, "zero profile writes");
     assert_eq!(marks.load(Ordering::Acquire), 0, "zero mark_many calls");

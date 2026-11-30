@@ -137,8 +137,9 @@ pub struct AnalysisContext {
 
 /// A provider/parse/storage fault on the analysis path.
 ///
-/// Only [`AnalysisError::Provider`] is fallback-eligible: a provider fault
-/// means "try the other provider", while a stored-profile/storage fault must
+/// [`AnalysisError::Provider`] is always fallback-eligible: a provider fault
+/// means "try the other provider". A native payload-validation fault is the
+/// one other fallback (see `run_locked`); a stored-profile/storage fault must
 /// propagate (falling back would mask a storage defect and could clobber the
 /// profile with a fresh one).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -156,7 +157,9 @@ impl From<AnalysisError> for ProfileError {
         match error {
             AnalysisError::Provider(message) => ProfileError::Analysis(message),
             AnalysisError::Storage(message) => ProfileError::Save(message),
-            AnalysisError::Parse(message) => ProfileError::Save(message),
+            // A value the provider produced but cannot be re-serialized is a
+            // payload-class fault (the accepted overload in the token map).
+            AnalysisError::Parse(message) => ProfileError::Payload(message),
         }
     }
 }
@@ -360,7 +363,8 @@ impl LearningRound {
         }
         let ids: Vec<String> = prompts.iter().map(|prompt| prompt.id.clone()).collect();
 
-        // Analyze (provider errors fall back; parse/storage errors do not).
+        // Analyze (provider faults fall back; parse/storage faults do not —
+        // except a native arm's payload-validation fault, handled below).
         //
         // The active profile is fetched AND parsed BEFORE the provider call
         // (upstream `buildUserAnalysisContext` parses there), outside the
@@ -402,17 +406,17 @@ impl LearningRound {
             system_prompt_json,
             system_prompt_tool,
         };
-        let raw = match self.gateway.native_complete(&context).await {
-            Ok(raw) => raw,
+        let (raw, from_native) = match self.gateway.native_complete(&context).await {
+            Ok(raw) => (raw, true),
             Err(AnalysisError::Provider(native_message)) => {
-                // Only a provider fault is fallback-eligible, and only when an
-                // external provider actually exists. Messages are preserved
-                // verbatim in every branch — never prefixed, never synthesized.
+                // A provider fault is fallback-eligible only when an external
+                // provider actually exists. Messages are preserved verbatim in
+                // every branch — never prefixed, never synthesized.
                 if !self.gateway.external_configured() {
                     return Err(ProfileError::Analysis(native_message));
                 }
                 match self.gateway.external_complete(&context).await {
-                    Ok(raw) => raw,
+                    Ok(raw) => (raw, false),
                     Err(AnalysisError::Provider(external_message)) => {
                         return Err(ProfileError::Analysis(external_message));
                     }
@@ -421,7 +425,30 @@ impl LearningRound {
             }
             Err(error) => return Err(error.into()),
         };
-        let updates = parse_analysis(&raw)?;
+        let updates = match parse_analysis(&raw) {
+            Ok(updates) => updates,
+            Err(error) => {
+                // Only the NATIVE arm's payload-validation fault is
+                // fallback-eligible (a JSON-decode fault stays `json`, and an
+                // external raw must never be re-submitted), and only when an
+                // external provider exists. Messages are preserved verbatim;
+                // one external attempt per round.
+                if !from_native
+                    || !matches!(&error, ProfileError::Payload(_))
+                    || !self.gateway.external_configured()
+                {
+                    return Err(error);
+                }
+                let raw = match self.gateway.external_complete(&context).await {
+                    Ok(raw) => raw,
+                    Err(AnalysisError::Provider(external_message)) => {
+                        return Err(ProfileError::Analysis(external_message));
+                    }
+                    Err(other) => return Err(other.into()),
+                };
+                parse_analysis(&raw)?
+            }
+        };
 
         // Upstream `cleanupPreviousPromptCount = existingProfile.totalPromptsAnalyzed`
         // (`0` on the create path): captured BEFORE the merge/update so the
@@ -548,8 +575,9 @@ impl LearningRound {
 ///
 /// The payload is validated first (W3.3/R8): the confidence range and the
 /// 3–500 character bounds are enforced on real provider output *before* any
-/// merge, so a violating payload yields a parse-class [`ProfileError::Save`]
-/// with zero profile writes and zero marks (and is never fallback-eligible).
+/// merge, so a violating payload yields a [`ProfileError::Payload`] with zero
+/// profile writes and zero marks. The round falls back on it only for the
+/// native arm (provenance carried by `run_locked`), never for `Json`.
 fn parse_analysis(raw: &str) -> Result<ProfileUpdates, ProfileError> {
     let value: serde_json::Value = serde_json::from_str(raw)?;
     crate::validation::validate_analysis_value(&value)
