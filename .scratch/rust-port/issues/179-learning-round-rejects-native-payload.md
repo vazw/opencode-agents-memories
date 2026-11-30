@@ -334,3 +334,50 @@ A compaction after the restart produced a guarded restore. Read from the live ho
 
 The guard sits between the heading and the first entry, which is the placement the byte-offset test asserts.
 Wave 4 is live-verified end to end: binary `4d9df034dd73bcbb`, guard in the emitted bytes, guard in the session.
+
+## Wave 5 — R7 closed: the restore block arrives at a turn boundary (blueprint r2 `1eb137bcd7b7`, landed `006cd84`)
+
+The defect R7 recorded is now fixed. `handleCompacted` no longer prompts a synthetic session message; it hands
+the engine's block to a non-enumerable, `configurable: true` `acceptRestore(sessionID, text)` on `legacyHooks`
+(the reverse of the existing `shouldRefresh` direction), and the adapter's `context` hook pushes it onto
+`event.system` at the next turn boundary, once, with PRD 171 §4 cleanup clearing it. Every fail-closed path
+(capability gate, empty block, child-session gate, agent gate) still returns before the sink, and the stash is
+keyed by the event's own session id.
+
+**A/B, decided by measurement.** Design B — `ctx.session.synthetic({ delivery: "queue" })` (`synthetic.ts:12-44`,
+`Delivery` at `session-inbox.ts:11`) — is real, but delivers at the **idle boundary**, after the very turn whose
+context it should repair, and duplicates the next prompt's inject. A yields the block in `event.system` with no
+new `session_message` row; B yields a queued synthetic plus a `memory context` row.
+
+**Gate history.** r1 `f508e5da631e` rejected on four items: the descriptor needed `configurable: true` or
+`test_v2_context_fallback_rehydrates_a_lost_block` throws `Cannot redefine property: acceptRestore` (the
+re-activation redefines the property over the same object); `plugin/tests/compaction-v2-inheritance.test.mjs`
+was missing although its `syntheticCalls.length === 1` assertion reds under the design; the isolation fixture
+expected `[BASE]` while `rehydrate` fired; and the RED record stated a probe shape HEAD does not produce.
+r2 approved, with mutant M7 pinning the descriptor and a sink-that-lands-nothing mutant still reddening.
+
+**Verification.** Plugin suite 300/300 after `src → dist`; at HEAD the restore is absent from `event.system`
+while `syntheticCalls === 1` and the probe reads `[BASE, <project_agent_session_history>…]`; reviewer ran five
+further mutants (constant-key leak, stash-before-agent-gate, double push, sink returns false — all red), and V1
+`compaction-hook.test.mjs` 18/18 unmodified. Security table: no violation.
+
+**Deploy is a dist write and a dist write is a live activation.** `cp plugin/src/plugin.js plugin/dist/plugin.js`
+and `cp plugin/src/v2/adapter.js plugin/dist/v2/adapter.js` — no bundler. MEASURED this run: the host logged
+`loading plugin … entrypoint=file:///…/plugin/dist/plugin.js` immediately after the copy, so **no host restart is
+needed**, and the blueprint's "the owner restarts the host" step is wrong for this host. The same mechanism
+means a dist write wipes the adapter's `contexts`/`turns` for in-flight sessions: every live session loses its
+cached memory block for the rest of that turn (ops-gotcha 2026-11-25, issue 166). Ordinary and self-healing at
+the next prompt; do not read a post-deploy `context.hook has_block:false` as a defect.
+
+### Live oracle for wave 5 (pending the next compaction)
+
+A restore produced from now on should leave **no** new `session_message` row of `type='synthetic'` describing
+itself as memory context, and the block should appear in `event.system` at the next turn boundary. Both
+observations are read-only against the host store and its log.
+
+### Residual, wave 5 — not fixed
+
+- **R8, blind pin.** The `enumerable: false` property is claimed load-bearing but nothing asserts it: the
+  reviewer's descriptor-enumerable mutant scored a full 300/300. One assertion on the descriptor (or on
+  `Object.keys(legacyHooks)`) would close it. Left out of wave 5 because it is a test-only addition to an
+  approved file set and does not change behaviour.
