@@ -1009,15 +1009,14 @@ impl ProfileStore {
         Ok(rows.iter().map(row_to_profile).collect())
     }
 
-    /// Upstream `safeArray` on the three category arrays: a missing category
-    /// is stored as an empty array (never `null`).
+    /// Upstream `safeArray` on the three category arrays (a missing category is
+    /// stored as an empty array, never `null`), plus the write-path description
+    /// bound: every `description` leaving through `create_profile` or
+    /// `update_profile` is clamped to the validator's `3..=500` characters and
+    /// an item below the floor is dropped. `import_profile` is the documented
+    /// verbatim (portability) writer and bypasses this.
     fn clean_data(profile_data: &ProfileData) -> ProfileData {
-        ProfileData {
-            preferences: profile_data.preferences.clone(),
-            patterns: profile_data.patterns.clone(),
-            workflows: profile_data.workflows.clone(),
-            learning_paths: profile_data.learning_paths.clone(),
-        }
+        crate::validation::sanitize_profile_data(profile_data)
     }
 
     // -----------------------------------------------------------------------

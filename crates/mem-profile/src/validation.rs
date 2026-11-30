@@ -18,7 +18,7 @@
 use serde_json::Value;
 
 use crate::error::ProfileError;
-use crate::profile_store::{ProfileData, ProfileUpdates};
+use crate::profile_store::{ProfileData, ProfileItem, ProfileUpdates};
 
 /// Upstream `USER_PROFILE_LLM_CONFIDENCE_MAX` — the maximum the analysis tool
 /// schema advertises and the validator enforces.
@@ -82,6 +82,44 @@ pub fn validate_trait_content(kind: TraitType, description: &str) -> Result<(), 
         return Err(content_bounds_sentence(kind.section()));
     }
     Ok(())
+}
+
+/// Char-safe clamp of one description to the validator's own bound. Idempotent:
+/// `clamp(clamp(x)) == clamp(x)`. Never lengthens, never splits a UTF-8
+/// sequence, and cannot produce a string shorter than `TRAIT_MIN_CHARS`.
+pub fn clamp_trait_description(description: &str) -> String {
+    if description.chars().count() <= TRAIT_MAX_CHARS {
+        description.to_string()
+    } else {
+        description.chars().take(TRAIT_MAX_CHARS).collect()
+    }
+}
+
+/// The stored-profile sanitiser: drops items below `TRAIT_MIN_CHARS`, clamps
+/// items above `TRAIT_MAX_CHARS`, leaves every other field untouched.
+/// Idempotent over `ProfileData`.
+///
+/// The bound covers the three validator-governed kinds only: `learning_paths`,
+/// `steps` and `evidence` carry no bound to reuse (accepted limit).
+pub fn sanitize_profile_data(data: &ProfileData) -> ProfileData {
+    fn sanitize(items: &[ProfileItem]) -> Vec<ProfileItem> {
+        items
+            .iter()
+            .filter(|item| item.description.chars().count() >= TRAIT_MIN_CHARS)
+            .map(|item| {
+                let mut item = item.clone();
+                item.description = clamp_trait_description(&item.description);
+                item
+            })
+            .collect()
+    }
+
+    ProfileData {
+        preferences: sanitize(&data.preferences),
+        patterns: sanitize(&data.patterns),
+        workflows: sanitize(&data.workflows),
+        learning_paths: data.learning_paths.clone(),
+    }
 }
 
 /// Upstream `ValidationResult`.

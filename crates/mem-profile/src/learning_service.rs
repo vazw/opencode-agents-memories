@@ -373,7 +373,7 @@ impl LearningRound {
         // fallback nor clobber the profile with a fresh one.
         let existing_profile = self.profiles.get_active_profile(user_id).await?;
         let existing_data = match existing_profile.as_ref() {
-            Some(profile) => Some(serde_json::from_str::<ProfileData>(&profile.profile_data)?),
+            Some(profile) => Some(stored_profile_data(profile)?),
             None => None,
         };
 
@@ -494,7 +494,7 @@ impl LearningRound {
                         break;
                     };
                     target_id = current.id.clone();
-                    working = serde_json::from_str(&current.profile_data)?;
+                    working = stored_profile_data(&current)?;
                     merged = self
                         .profiles
                         .merge_profile_data(&working, &updates, Some(&target_id))
@@ -617,6 +617,15 @@ pub fn generate_change_summary(old: &ProfileData, new: &ProfileData) -> String {
 // ---------------------------------------------------------------------------
 // Real adapters
 // ---------------------------------------------------------------------------
+
+/// Parses a stored profile row and bounds it before use: this is the load-path
+/// half of the description bound. The one returned value feeds both the prompt
+/// assembly and the merge base, so the round never holds an over-bound
+/// description and its own `update_profile` persists the repair.
+fn stored_profile_data(profile: &Profile) -> Result<ProfileData, ProfileError> {
+    let data: ProfileData = serde_json::from_str(&profile.profile_data)?;
+    Ok(crate::validation::sanitize_profile_data(&data))
+}
 
 /// The real [`PromptLedger`] over [`UserPromptManager`].
 ///
