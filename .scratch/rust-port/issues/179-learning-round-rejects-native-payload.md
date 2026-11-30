@@ -155,3 +155,72 @@ they were user prose. Prompt-content selection is out of scope here but it feeds
    configured value is ignored and the native arm keeps a hard 90 s.
 6. **The name pin has a decoy shape.** `let _ = build_learning_manual_provider;` plus an out-of-file 60 s
    wrapper keeps the pin green; the shipped state has no wrapper, and clippy flags the plain decoy form.
+
+## Wave 3 — the description bound (blueprint r4 `6f29ef3412f9`, supersedes r3 `8f9c5b797d84`)
+
+Closes Residual 1: a stored `description` can no longer sit outside the validator's own
+`TRAIT_MIN_CHARS..=TRAIT_MAX_CHARS` (3..=500 **characters**) bound, and the learning prompt can no longer
+embed one. Two fixes, one pair of constants (`validation.rs`), no new crate, no config key, no migration.
+
+- **Fix A (write path).** `validation::clamp_trait_description` (char-safe, idempotent) and
+  `validation::sanitize_profile_data` (drops items below the floor, clamps the rest, clones every other
+  field); `ProfileStore::clean_data` now delegates to it, so `create_profile` and `update_profile` — the
+  only two `clean_data` call sites — can never persist an out-of-bound description. `import_profile` stays
+  the documented verbatim (portability) writer and is untouched.
+- **Fix B (load path).** `learning_service::stored_profile_data` parses a stored row and sanitises it;
+  the `run_locked:376` parse and the optimistic-version retry at `:497` both go through it, so the one
+  returned value feeds the prompt assembly **and** the merge base. The repair is persisted by the round's
+  own existing `update_profile` — no new write, no read-path failure story.
+
+**Correction to the filing premise (measured).** The 14:39:30 / 14:46:35 `reason:"payload"` failures were
+**model-authored**, not echoes: `build_category_summary` embeds only category names for
+preferences/patterns, and the stored workflow description was 152 chars. The 509-char stored preference
+was still a real defect on two other channels (carried forward by every merge, and rendered in
+`<user_profile>`), which is what Fix A/B close. The model-authored channel stays live as R1.
+
+Floor policy (owner decision, applied): a description shorter than 3 characters is **dropped**, not
+truncated — it cannot be truncated into validity. It is the only data-losing branch; no `confidence` or
+`evidence` is invented to keep an item alive, and the previous version's `profile_data_snapshot` (retention
+bounded by `changelog_retention_count`) still shows the removed item.
+
+Tests (all through production symbols; both new files HEAD-red before their step):
+`crates/mem-profile/tests/profile_description_bound.rs` — 6 tests (rows 1–5 store, row 6 the merge base);
+`crates/mem-bridge/tests/profile_description_bound.rs` — 5 round tests (rows 7–11), seeded through
+`import_profile`, asserting on `AnalysisContext::user_prompt`. The two multi-byte fixtures pin characters,
+never bytes: 600 × `字` panics a byte slice, fixture B (166 × `字` + `ab` + 400 × `x`, 568 chars / 900
+bytes) silently yields 168 chars from one.
+
+### Residuals, wave 3
+
+1. **R1 (live, unfixed).** A model-authored over-long description still fails `validate_analysis_value`
+   and the round still retries the same batch. Needs a new decision (truncate-and-re-validate versus
+   accept-and-mark); not a validator relaxation. Settled by reading `first` beside the stored row length
+   in the same DB copy: a `first` naming a description with an in-bound stored row is R1, not Fix B.
+2. **R2.** Workflow `steps` strings are still embedded verbatim and unbounded; only
+   `userProfileMaxContextBytes` caps the whole context.
+3. **R3.** `<user_profile>` injection keeps rendering a stored over-bound description until a round heals
+   the row (`profile_context.rs:145`). A row is bounded in the learning prompt immediately, healed only
+   when a round actually runs.
+4. **R4.** The live DB refuses external readers while the engine runs (measured: `database is locked` from
+   both `-readonly` and `.backup`), so every live check is a byte copy of the `.db`+`-wal` set in one
+   invocation plus `PRAGMA integrity_check`, or waits for the restart window.
+5. **R5.** The floor drop removes items; the owner may prefer keep-but-mark, which would need a new field
+   and is excluded here.
+6. **R6.** `learning_paths` descriptions and `ProfileItem.steps` / `evidence` carry no bound and are still
+   rendered into `<user_profile>`; bounding them needs a validator decision that does not exist today.
+
+### Deploy (owner-executed; not run by the implementing agent)
+
+`cargo build --release`; backup with `mv -f plugin/engine/linux-x64/opencode-agents-memory
+plugin/engine/linux-x64/opencode-agents-memory.pre-179b-<UTC>`; stage with
+`mv -f target/release/opencode-agents-memory plugin/engine/linux-x64/opencode-agents-memory` (`install`/`cp`
+fail with `ETXTBSY`). Record both `sha256sum`s here, then the owner restarts.
+
+### Live re-measurement (pending the owner's restart)
+
+Acceptance: on the first byte copy taken **after a completed learning round** for `vaz@siamstr.com`,
+`length(json_extract(profile_data,'$.preferences[0].description'))` is **≤ 500**, and no post-restart
+`profile.learning_round_failed` with `reason:"payload"` names a description. Pending was 3 for `vaz` and 8
+for `jakkaphat.j` against `userProfileAnalysisInterval` 10 at the wave-2 measurement, so the row may
+legitimately stay at 509 until a round runs; report the pending counts beside the length rather than
+claiming a heal that has had no round. **Result: not yet measured** (owner restart outstanding).
