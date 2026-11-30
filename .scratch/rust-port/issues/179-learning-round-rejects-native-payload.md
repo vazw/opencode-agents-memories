@@ -119,6 +119,34 @@ Deploy for this wave: `cargo build --release`, then `mv -f` the binary into
 `plugin/engine/linux-x64/opencode-agents-memory` with a `.pre-179-<UTC>` backup — `install`/`cp` fail with
 `ETXTBSY` because the running engine executes that path. Owner restarts; then read-only re-measurement.
 
+## Wave 2 live outcome (measured 2026-11-30T08:16Z, read-only copies)
+
+Owner restarted at 15:14:28 local; pid 24273 execs `0201a3fd7fe3f6a5`, and `nm -C` shows
+`mem_bridge::manual_provider::build_with_ceiling` in that image and absent from the
+`.pre-179-20261130T081346Z` backup (`47b6cfd3b86f21a0`).
+
+**The backlog drained before the restart, on the previous binary.** `vaz@siamstr.com` pending went
+99 → 3 (163 of 166 ledger rows learned) and `total_prompts_analyzed` 1520 → 1600, with five
+`Profile refinement` changelogs at 14:54–15:10 local — rounds that ran on `47b6cfd3`. The two failures
+immediately before them (14:39:30, 14:46:35) were `reason:"payload"` with `errors` 2 / 1 and `first`
+`preferences[0].description` / `workflows[0].description`, not `analysis`: the external arm was already
+answering inside its 60 s ceiling by then. So the endpoint's latency recovered on its own and the 300 s
+ceiling **has not been exercised in production** — it is insurance, not the thing that drained the queue.
+
+Since the restart no round has run: `profile.learning_tick {"completed":0,"due":1,"failed":0}` because
+pending per identity (vaz 3, `jakkaphat.j` 8) is below `userProfileAnalysisInterval` 10. The post-restart
+acceptance "no `reason:\"analysis\"`" is therefore true and vacuous. `Profile refinement` per identity is
+met for vaz only; `jakkaphat.j` cannot earn one until its pending reaches 10.
+
+**Residual 1 is live, not latent.** The stored `vaz` `preferences[0].description` is 509 characters
+against the 500 bound, so any reply that echoes it deadlocks with `reason:"payload"`,
+`first:"preferences[0].description"` — the exact shape of the 14:39:30 failure. Rounds complete today only
+because the model writes its own descriptions rather than echoing the stored one.
+
+Also observed: two of the three pending `vaz` rows are 4.6–5.0 KB agent-orchestrator prompts
+(`You are a subagent spawned by another session. BLUEPRINT: …`), captured into the learning ledger as if
+they were user prose. Prompt-content selection is out of scope here but it feeds the learner noise.
+
 ## Residual, wave 2
 
 4. **No retry seam.** `RetryPolicy` makes 3 attempts inside the learning lock, so a hung endpoint holds the
