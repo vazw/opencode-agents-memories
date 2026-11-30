@@ -17,8 +17,10 @@
 //       `session.get`, so the second read is expected: the restore resolves its
 //       session row. A one-element array now means the handler never read the
 //       row.
-//   (b) one synthetic restore write (description "memory context") and one
-//       toast — issue 112 made the V2 restore an actual send.
+//   (b) one toast with one DELIVERED block, and no synthetic write — issue 179
+//       R7 moved the restore off the transcript onto the adapter's cache, so the
+//       restore's oracle is the block the next `context` hook pushes onto
+//       `event.system` (probed here) plus the toast.
 //   (c) helloCount >= 1 and consoleErrors === [] — liveness/no-throw only.
 
 import test from "node:test";
@@ -75,7 +77,10 @@ test(
         },
         // No location on the envelope: the locator takes its session branch
         // and asks the host (ctx.session.get).
-        events: [{ type: "session.compaction.ended", data: { sessionID: "sess-A" } }],
+        events: [
+          { type: "session.compaction.ended", data: { sessionID: "sess-A" } },
+          { probe: { sessionID: "sess-A" } },
+        ],
         rpc: { registered: true },
         pollForCapture: false,
       })
@@ -124,10 +129,16 @@ test(
     );
     assert.equal(restore[0].params.session_id, "sess-A");
 
-    // (b) the restore sends: one synthetic write, one toast.
+    // (b) the restore is delivered, not written: one toast, one block on the
+    // next request's system array.
     assert.equal(record.toastEmits.length, 1, "one restore, one toast");
-    assert.equal(record.syntheticCalls.length, 1, "one synthetic restore write");
-    assert.equal(record.syntheticCalls[0].description, "memory context");
+    assert.equal(record.syntheticCalls.length, 0, "the V2 restore writes no session message");
+    assert.equal(record.contextSystems.length, 1, "the probe ran");
+    assert.equal(
+      record.contextSystems[0].system.filter((part) => part.text.startsWith("## Restored Session Memory")).length,
+      1,
+      "the sink delivered the restore to the next hook"
+    );
 
     // (c) liveness and no-throw.
     assert.ok(record.helloCount >= 1, "the engine was reached");

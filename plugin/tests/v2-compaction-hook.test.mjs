@@ -17,10 +17,14 @@
 //   - the RESTORE keeps its child gate, and `session.get` makes it live for the
 //     first time: a child returns before the inject, so no engine call, no row
 //     and no toast. Top-level sessions resolve their agent from the session row.
-//   - the restore DOES send on V2 (issue 112): `createLegacyClient.session.prompt`
-//     maps the V1 `noReply` body onto `ctx.session.synthetic`, one toast follows
-//     a successful write, and the legacy adapter no longer emits the issue-67
-//     `compaction.restore_skipped` line.
+//   - the restore is DELIVERED on V2 without a transcript write (issue 179 R7):
+//     `handleCompacted` hands the block to the adapter's per-session cache
+//     (`legacyHooks.acceptRestore`), and the next `context` hook pushes it onto
+//     `event.system` — the same channel the chat inject uses, so it arrives on
+//     the request that needs it. One toast follows the ACCEPTED block; the
+//     issue-112 synthetic message is gone (it was read mid-turn, after tool
+//     results), and the legacy adapter emits no `compaction.restore_skipped`
+//     line.
 //
 // The driver cases run the staged `dist/v2/plugin.js` in a SUBPROCESS
 // (`tests/harness/bridge.mjs`, `mode: "v2-compaction"`): `setup` spawns the
@@ -36,6 +40,7 @@ import path from "node:path";
 import {
   DEFAULT_STUB_CAPABILITIES,
   DRIVER_SOURCE,
+  STUB_RESTORE_RENDER,
   assertReaped,
   runDriver,
   stagePackageTree,
@@ -51,6 +56,7 @@ const PRE_68_CAPABILITIES = { ...DEFAULT_STUB_CAPABILITIES };
 delete PRE_68_CAPABILITIES.compaction;
 
 const INGEST_HEADING = "## Session Memory Before Compaction";
+const RESTORE_HEADING = "## Restored Session Memory";
 
 // The registered-callback seam: `session.hook` records the callbacks and the
 // event stream parks until cleanup aborts it (no event is needed here).
@@ -257,6 +263,51 @@ test(
 );
 
 test(
+  "test_v2_compaction_does_not_stash_the_ingest_render",
+  { timeout: 5000 },
+  async () => {
+    // Issue 179 R7, mutation guard: the ingest render belongs to the SUMMARIZER's
+    // request. Were the compaction hook to write it into the adapter's cache, the
+    // next `context` hook would replay it to the agent as if it were chat memory.
+    const { registerV2Adapter } = await import(ADAPTER_MODULE);
+    const harness = createHarness();
+    const cleanup = await registerV2Adapter(harness.ctx, {
+      "chat.message": async (_input, output) => {
+        output.message.parts.push({ type: "text", text: "CHAT-BLOCK", synthetic: true });
+      },
+      "experimental.session.compacting": async (_input, output) => {
+        output.context.push("INGEST");
+      },
+      event: async () => {},
+    });
+
+    // A prompt fills the cache with the chat block; the ingest must not replace it.
+    await harness.hooks.get("prompt")({ sessionID: "ses-A", messageID: "m1", prompt: { text: "q" } });
+
+    const compactionEvent = { sessionID: "ses-A", system: [{ type: "text", text: "BASE" }] };
+    await harness.hooks.get("compaction")(compactionEvent);
+    assert.deepEqual(
+      compactionEvent.system,
+      [
+        { type: "text", text: "BASE" },
+        { type: "text", text: "INGEST" },
+      ],
+      "the ingest render rides the compaction request, as before"
+    );
+
+    const contextEvent = { sessionID: "ses-A", system: [{ type: "text", text: "BASE" }] };
+    await harness.hooks.get("context")(contextEvent);
+    assert.deepEqual(
+      contextEvent.system.map((part) => part.text),
+      ["BASE", "CHAT-BLOCK"],
+      "the agent's request still carries the chat block — the ingest was never stashed"
+    );
+
+    await cleanup();
+  }
+);
+
+test(
   "test_v2_compaction_hook_forwards_the_host_session_id_and_not_the_last_prompt",
   { timeout: 30000 },
   async (t) => {
@@ -360,7 +411,155 @@ test(
 );
 
 test(
-  "test_v2_compaction_seam_ingests_then_sends_the_restore_and_toasts",
+  "test_v2_restore_reaches_the_next_context_hook_as_system_text",
+  { timeout: 30000 },
+  async (t) => {
+    // Issue 179 R7 — the restore rides the turn-correct channel. Compaction is
+    // mid-turn, so the block must land where the chat inject lands: on the next
+    // request's `event.system`. A synthetic transcript message is the defect
+    // this wave removes.
+    const { record } = await runCompactionCase(t, {
+      fixture: (tmp) => {
+        const directory = path.join(tmp, "project");
+        return {
+          location: { directory },
+          session: {
+            // The live post-compaction slice: `ctx.session.context` is bounded
+            // to the latest completed compaction, so these two boundary rows are
+            // all the transcript holds at restore time — no agent-bearing row.
+            // It also makes `hasPriorTurn` true, which is what lets the HEAD
+            // defect show its true shape: the rehydrate replay lands in the
+            // probe in place of the restore.
+            context: [{ id: "msg-6863", type: "compaction" }, { id: "msg-6866", type: "idle" }],
+            // Answerable on purpose: the agent gate must not be what stops the
+            // delivery, or a zero below would mean "no agent", not "not sent".
+            get: {
+              "ses-A": {
+                agent: "main",
+                model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" },
+                location: { directory },
+              },
+            },
+          },
+          events: [
+            { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
+          ],
+          rpc: { registered: true },
+        };
+      },
+    });
+
+    assert.deepEqual(record.compactionErrors, []);
+    assert.equal(record.contextSystems.length, 1, "the probe ran");
+    // Per-part, never whole-array equality: the probe legitimately carries other
+    // parts, and which ones is not this test's subject.
+    const restored = record.contextSystems[0].system.filter(
+      (part) => typeof part.text === "string" && part.text.startsWith(RESTORE_HEADING)
+    );
+    assert.equal(
+      restored.length,
+      1,
+      `the next request's event.system carries the restore exactly once (saw ${JSON.stringify(
+        record.contextSystems[0].system.map((part) => String(part.text).slice(0, 30))
+      )}; syntheticCalls=${record.syntheticCalls.length})`
+    );
+    // The guard line is the delivered bytes: strict equality, never a prefix.
+    assert.equal(
+      restored[0].text,
+      STUB_RESTORE_RENDER,
+      "the block arrives verbatim, guard line included"
+    );
+    assert.equal(record.syntheticCalls.length, 0, "the restore writes no session message");
+    assert.equal(record.promptCalls.length, 0, "the restore never queues a model turn");
+  }
+);
+
+test(
+  "test_v2_restore_is_pushed_exactly_once_per_request",
+  { timeout: 30000 },
+  async (t) => {
+    // Two consecutive model requests in the same turn: each one carries the
+    // stash ONCE. A writer that pushes on every hook AND at stash time, or a
+    // loop that forgets to read, doubles it — a count, not a presence, catches
+    // that.
+    const { record } = await runCompactionCase(t, {
+      fixture: (tmp) => {
+        const directory = path.join(tmp, "project");
+        return {
+          location: { directory },
+          session: {
+            get: {
+              "ses-A": { agent: "main", model: { providerID: "acme", id: "model-a" }, location: { directory } },
+            },
+          },
+          events: [
+            { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
+          ],
+          rpc: { registered: true },
+        };
+      },
+    });
+
+    assert.deepEqual(record.compactionErrors, []);
+    assert.equal(record.contextSystems.length, 2, "both probes ran");
+    for (const [index, entry] of record.contextSystems.entries()) {
+      const restored = entry.system.filter((part) => part.text.startsWith(RESTORE_HEADING));
+      assert.equal(restored.length, 1, `request ${index + 1} carries the restore exactly once`);
+      assert.equal(restored[0].text, STUB_RESTORE_RENDER, "the bytes are the engine's, verbatim");
+    }
+    assert.equal(record.syntheticCalls.length, 0, "nothing was written to the transcript");
+  }
+);
+
+test(
+  "test_v2_restore_never_reaches_another_sessions_hook",
+  { timeout: 30000 },
+  async (t) => {
+    // A restore for ses-A must never surface on ses-B's request. `session.context`
+    // is omitted on purpose (the driver's `[]`): with no prior turn the rehydrate
+    // fallback cannot fire for ses-B, so the correct value is EXACTLY `[BASE]` and
+    // a constant-keyed map (one module slot, or `capturedSessionId`) is caught by
+    // the exact array rather than by a "no restore part" absence check.
+    const { record } = await runCompactionCase(t, {
+      fixture: (tmp) => {
+        const directory = path.join(tmp, "project");
+        return {
+          location: { directory },
+          session: {
+            get: {
+              "ses-A": { agent: "main", model: { providerID: "acme", id: "model-a" }, location: { directory } },
+            },
+          },
+          events: [
+            { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-B" } },
+          ],
+          rpc: { registered: true },
+        };
+      },
+    });
+
+    assert.deepEqual(record.compactionErrors, []);
+    assert.equal(record.contextSystems.length, 2, "both probes ran");
+    assert.equal(
+      record.contextSystems[0].system.filter((part) => part.text.startsWith(RESTORE_HEADING)).length,
+      1,
+      "ses-A carries its own restore"
+    );
+    assert.deepEqual(
+      record.contextSystems[1].system,
+      [{ type: "text", text: "BASE" }],
+      "ses-B's request is untouched — one session's memory never lands in another's"
+    );
+  }
+);
+
+test(
+  "test_v2_compaction_seam_ingests_then_stashes_the_restore_and_toasts",
   { timeout: 30000 },
   async (t) => {
     const { record, stderr, directory } = await runCompactionCase(t, {
@@ -388,6 +587,7 @@ test(
           // asking the host; `data.sessionID` becomes `properties.sessionID`.
           events: [
             { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
           ],
           rpc: { registered: true },
         };
@@ -407,19 +607,18 @@ test(
     assert.deepEqual(record.sessionGetCalls, ["ses-A"], "one host session read: the restore's own");
     assert.deepEqual(record.contextCalls, [], "with a session row, the transcript is never read");
 
-    // The send: a synthetic write, never a queued prompt.
-    assert.equal(record.syntheticCalls.length, 1, "one synthetic restore write");
+    // The delivery: the block is stashed for the next request, never written to
+    // the transcript (issue 179 R7).
+    assert.equal(record.syntheticCalls.length, 0, "the restore writes no session message");
     assert.equal(record.promptCalls.length, 0, "the restore never queues a model turn");
-    assert.equal(record.syntheticCalls[0].description, "memory context");
-    assert.equal(record.syntheticCalls[0].resume, false);
-    assert.ok(
-      record.syntheticCalls[0].text.startsWith("## Restored Session Memory"),
-      `the write carries the engine's restore render (saw ${JSON.stringify(
-        record.syntheticCalls[0].text.slice(0, 40)
-      )})`
+    assert.equal(record.contextSystems.length, 1, "the probe ran");
+    const restored = record.contextSystems[0].system.filter(
+      (part) => typeof part.text === "string" && part.text.startsWith(RESTORE_HEADING)
     );
+    assert.equal(restored.length, 1, "the next request's event.system carries the restore");
+    assert.equal(restored[0].text, STUB_RESTORE_RENDER, "the block arrives verbatim, guard line included");
 
-    assert.equal(record.toastEmits.length, 1, "one successful write, exactly one toast");
+    assert.equal(record.toastEmits.length, 1, "one accepted block, exactly one toast");
     assert.equal(record.toastEmits[0].name, "toast");
     assert.deepEqual(record.toastEmits[0].data, {
       message: "7 memories injected after compaction",
@@ -432,7 +631,7 @@ test(
     assert.equal(
       skipped.length,
       0,
-      `the retired skip line must not appear on a successful send (stderr=${stderr})`
+      `the retired skip line must not appear on a successful delivery (stderr=${stderr})`
     );
   }
 );
@@ -465,6 +664,7 @@ test(
           // No `compactions` step: this case is the restore half only.
           events: [
             { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
           ],
           rpc: { registered: true },
         };
@@ -482,6 +682,12 @@ test(
     );
     assert.equal(record.syntheticCalls.length, 0, "no engine call, no write");
     assert.equal(record.toastEmits.length, 0, "no write, no toast");
+    assert.equal(record.contextSystems.length, 1, "the probe ran");
+    assert.equal(
+      record.contextSystems[0].system.filter((part) => part.text.startsWith(RESTORE_HEADING)).length,
+      0,
+      "a gated child's next request carries no restore"
+    );
   }
 );
 
@@ -492,8 +698,8 @@ test(
     // ADR-0017 amendment 2026-11-03, on the route the live host runs: the
     // engine advertises the resolved `chatMessage.captureChildSessions` and the
     // exact boolean `true` opens the restore's child gate. The row is
-    // child-shaped AND fully answerable, so the four counts below are the
-    // engine call and the write, never an agent/model artefact.
+    // child-shaped AND fully answerable, so the three counts below are the
+    // engine call and the delivery, never an agent/model artefact.
     const { record } = await runCompactionCase(t, {
       helloConfig: { chat_message_enabled: true, capture_child_sessions: true },
       fixture: (tmp) => {
@@ -514,6 +720,7 @@ test(
           // No `compactions` step: this case is the restore half only.
           events: [
             { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
           ],
           rpc: { registered: true },
         };
@@ -526,8 +733,14 @@ test(
       1,
       "an opted-in child reads the restore block"
     );
-    assert.equal(record.syntheticCalls.length, 1, "one synthetic write per compaction");
-    assert.equal(record.toastEmits.length, 1, "one toast for the restored block");
+    assert.equal(record.syntheticCalls.length, 0, "the restore writes no session message");
+    assert.equal(record.toastEmits.length, 1, "one toast for the delivered block");
+    assert.equal(record.contextSystems.length, 1, "the probe ran");
+    assert.equal(
+      record.contextSystems[0].system.filter((part) => part.text.startsWith(RESTORE_HEADING)).length,
+      1,
+      "the opted-in child's restore lands on the next request"
+    );
   }
 );
 
@@ -546,6 +759,7 @@ test(
           compactions: [{ sessionID: "ses-A" }],
           events: [
             { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+            { probe: { sessionID: "ses-A" } },
           ],
           rpc: { registered: true },
         };
@@ -559,6 +773,12 @@ test(
     assert.deepEqual(record.sessionGetCalls, ["ses-A"], "the host session read happened before the skip");
     assert.equal(record.syntheticCalls.length, 0, "no agent, no write");
     assert.equal(record.toastEmits.length, 0, "no write, no toast");
+    assert.equal(record.contextSystems.length, 1, "the probe ran");
+    assert.equal(
+      record.contextSystems[0].system.filter((part) => part.text.startsWith(RESTORE_HEADING)).length,
+      0,
+      "a block with no agent is never delivered"
+    );
 
     const skipped = restoreSkippedLines(stderr);
     assert.equal(skipped.length, 1, `exactly one compaction.restore_skipped line (stderr=${stderr})`);
@@ -572,38 +792,57 @@ test(
 );
 
 test(
-  "test_v2_compaction_restore_toasts_only_after_the_write",
+  "test_v2_compaction_restore_toasts_when_the_block_is_accepted",
   { timeout: 60000 },
   async (t) => {
-    const sendFixture = (syntheticRejects) => (tmp) => {
+    // The toast's oracle is the ACCEPTED block, not a write (issue 179 R7): the
+    // sink reports acceptance and the adapter delivers on the next context hook,
+    // so "toast ⇔ something to deliver" is the whole contract.
+    const fixture = (tmp) => {
       const directory = path.join(tmp, "project");
       return {
         location: { directory },
         session: {
           context: [{ id: "msg-1", type: "assistant", agent: "builder", content: [] }],
           get: { "ses-A": { location: { directory } } },
-          ...(syntheticRejects ? { syntheticRejects: true } : {}),
         },
         compactions: [{ sessionID: "ses-A" }],
         events: [
           { type: "session.compaction.ended", location: { directory }, data: { sessionID: "ses-A" } },
+          { probe: { sessionID: "ses-A" } },
         ],
         rpc: { registered: true },
       };
     };
 
-    const written = await runCompactionCase(t, { fixture: sendFixture(false) });
-    assert.equal(written.record.syntheticCalls.length, 1, "the write happened");
-    assert.equal(written.record.toastEmits.length, 1, "a successful write toasts exactly once");
+    const accepted = await runCompactionCase(t, { fixture });
+    assert.equal(accepted.record.syntheticCalls.length, 0, "the accepted block is not written");
+    const acceptedToasts = accepted.record.toastEmits.filter((emit) => emit.data?.title === "Memory Restored");
+    assert.equal(acceptedToasts.length, 1, "an accepted block toasts exactly once");
+    assert.equal(
+      accepted.record.contextSystems[0].system.filter((part) => part.text.startsWith(RESTORE_HEADING)).length,
+      1,
+      "the accepted block is delivered to the next request"
+    );
 
-    const refused = await runCompactionCase(t, { fixture: sendFixture(true) });
-    assert.equal(refused.record.syntheticCalls.length, 0, "the rejected write is not recorded as a success");
-    assert.equal(refused.record.toastEmits.length, 0, "a refused write must never toast");
-    const failed = restoreFailedLines(refused.stderr);
+    // No block, no toast: an engine error leaves the restore read with nothing
+    // to accept. The wrapper's own "inject failed" warning is a DIFFERENT toast
+    // (title "opencode-mem"), so the filter is what makes this assertion about
+    // the restore and not about any toast.
+    const failedRead = await runCompactionCase(t, { fixture, injectMode: "error" });
+    assert.equal(failedRead.record.syntheticCalls.length, 0, "no block, no write");
+    const failedToasts = failedRead.record.toastEmits.filter((emit) => emit.data?.title === "Memory Restored");
+    assert.equal(failedToasts.length, 0, "no block must never toast a restore");
+    assert.equal(
+      failedRead.record.contextSystems[0].system.filter((part) => part.text.startsWith(RESTORE_HEADING)).length,
+      0,
+      "no block, nothing delivered"
+    );
+    const failed = restoreFailedLines(failedRead.stderr);
     assert.equal(
       failed.length,
       1,
-      `exactly one compaction.restore_failed line (stderr=${refused.stderr})`
+      `exactly one compaction.restore_failed line (stderr=${failedRead.stderr})`
     );
   }
 );

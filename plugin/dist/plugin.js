@@ -1612,6 +1612,18 @@ export const server = async function server(input) {
         logWarn("compaction.restore_skipped", { reason: "agent unresolved" });
         return;
       }
+      // Issue 179 R7: under the V2 adapter, delivery is the adapter's — the block
+      // goes into the per-session `contexts` map and the next `context` hook
+      // pushes it onto `event.system`, the array the request builder reads. A V1
+      // host registers no adapter, so `acceptRestore` is absent and the prompt
+      // path below stays its channel (not dead code: `server()` is the V1 entry,
+      // pinned by `compaction-hook.test.mjs`).
+      const acceptRestore = typeof hooks.acceptRestore === "function" ? hooks.acceptRestore : null;
+      if (acceptRestore !== null && acceptRestore(sessionID, result.block)) {
+        // The toast reports an ACCEPTED block, not a written one.
+        notifyRestore(client, result.memory_count);
+        return;
+      }
       const resolved = resolveSessionModel(client, sessionID, session);
       if (!client || typeof client.session?.prompt !== "function") return;
       await client.session.prompt({

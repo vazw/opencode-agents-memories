@@ -275,3 +275,46 @@ test("test_v2_memory_context_does_not_leak_stale_cache_across_compaction", { tim
 
   await cleanup();
 });
+
+// Issue 179 R7: the restore's sink, in-process. `handleCompacted` hands the
+// block to `legacyHooks.acceptRestore`, which writes the SAME per-session cache
+// the prompt path fills — so the two lifetimes below are one contract, not two.
+test("test_v2_accept_restore_is_replaced_by_the_next_prompt_refresh", { timeout: 5000 }, async () => {
+  const { registerV2Adapter } = await import(ADAPTER_MODULE);
+  const harness = createHarness();
+  const legacy = createLegacyHooks(["BLOCK-2"]);
+  const cleanup = await registerV2Adapter(harness.ctx, legacy);
+
+  assert.equal(typeof legacy.acceptRestore, "function", "the adapter installs the restore sink");
+  assert.equal(legacy.acceptRestore("ses-1", "RESTORE-BLOCK"), true, "acceptance is reported to the caller");
+  assert.deepEqual(
+    await contextOf(harness.hooks, "ses-1"),
+    ["RESTORE-BLOCK"],
+    "the stashed block rides the very next request's system array"
+  );
+
+  // The cache is not a second slot: the next prompt's refresh is what the turn
+  // boundary serves, and it replaces the stash rather than stacking on it.
+  await harness.hooks.get("prompt")({ sessionID: "ses-1", messageID: "msg-1", prompt: { text: "next" } });
+  assert.deepEqual(
+    await contextOf(harness.hooks, "ses-1"),
+    ["BLOCK-2"],
+    "the prompt refresh overwrites the restore — one block per request, never two"
+  );
+
+  await cleanup();
+});
+
+test("test_v2_accept_restore_is_dropped_after_cleanup", { timeout: 5000 }, async () => {
+  const { registerV2Adapter } = await import(ADAPTER_MODULE);
+  const harness = createHarness();
+  const legacy = createLegacyHooks([]);
+  const cleanup = await registerV2Adapter(harness.ctx, legacy);
+
+  await cleanup();
+  // Cleanup dropped the map; a late restore must not repin memory text in a dead
+  // module graph, and it still reports acceptance so no caller falls through to
+  // a message write on a torn-down host.
+  assert.equal(legacy.acceptRestore("ses-1", "AFTER"), true, "the torn-down sink still owns delivery");
+  assert.deepEqual(await contextOf(harness.hooks, "ses-1"), [], "a block stored after cleanup never reaches a request");
+});

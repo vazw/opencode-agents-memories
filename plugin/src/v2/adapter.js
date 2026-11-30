@@ -51,6 +51,36 @@ export async function registerV2Adapter(ctx, legacyHooks, options = {}) {
   const rehydrated = new Set();
   const withdrawn = new Set();
   let disposed = false;
+  // Issue 179 R7: the restore's turn-correct channel — the same `contexts` map
+  // the prompt path fills, written from the legacy closure instead of as a
+  // synthetic transcript message, so the block lands on the request that needs
+  // it. Non-enumerable so a V1 host's key enumeration is unchanged (the
+  // `shouldRefresh` idiom, reversed).
+  //
+  // `configurable: true` is LOAD-BEARING: `registerV2Adapter` is re-run over the
+  // SAME hooks object when the adapter is re-activated without a fresh
+  // `server()` — the PRD 171 §4 seam `test_v2_context_fallback_rehydrates_a_lost_block`
+  // pins, which re-registers over its own hooks object. A non-configurable
+  // property makes that second install throw `Cannot redefine property:
+  // acceptRestore`, and a silent redefinition would leave activation B closing
+  // over activation A's cleared `contexts`. Configurable makes B's install
+  // replace A's, so the sink always points at the live map.
+  //
+  // Returns true whenever this adapter owns delivery — including a refused
+  // store — so the caller never also falls through to a message write. After
+  // cleanup the block is dropped (the map is dead) and the toast is unobservable;
+  // one missed restore, never one pinned in a dead module graph.
+  Object.defineProperty(legacyHooks, "acceptRestore", {
+    enumerable: false,
+    configurable: true,
+    value: (sessionID, text) => {
+      if (!disposed && typeof sessionID === "string" && sessionID.length > 0 && typeof text === "string" && text.length > 0) {
+        contexts.set(sessionID, text);
+        retry.delete(sessionID);
+      }
+      return true;
+    },
+  });
   // Same-session prompts run one after another (a promise chain per session),
   // so an older completion can never overwrite a newer prompt's cache.
   // Different sessions never wait on each other.
