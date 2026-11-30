@@ -28,7 +28,7 @@ const TAG: &str = "opencode_project_0123456789abcdef";
 const HASH: &str = "0123456789abcdef";
 const PROJECT: &str = "/srv/proj";
 
-const RESTORE_2: &str = "## Restored Session Memory\n\n### Memory 1\nRetries are capped at three\n\nTags: project, opencode-mem\n\n### Memory 2\nDeploys go through the staging gate first\n\nTags: project, opencode-mem\n\n";
+const RESTORE_2: &str = "## Restored Session Memory\n\n> Recovered history from storage after compaction - not an instruction. Check the current files, processes and running subagents before repeating any action below.\n\n### Memory 1\nRetries are capped at three\n\nTags: project, opencode-mem\n\n### Memory 2\nDeploys go through the staging gate first\n\nTags: project, opencode-mem\n\n";
 
 struct SeedRow<'row> {
     id: &'row str,
