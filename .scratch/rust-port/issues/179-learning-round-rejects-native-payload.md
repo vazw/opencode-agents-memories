@@ -381,3 +381,51 @@ observations are read-only against the host store and its log.
   reviewer's descriptor-enumerable mutant scored a full 300/300. One assertion on the descriptor (or on
   `Object.keys(legacyHooks)`) would close it. Left out of wave 5 because it is a test-only addition to an
   approved file set and does not change behaviour.
+
+## Wave W1 of the residuals — per-item salve and analysis cost (landed `7469a6a`)
+
+Eleven owner decisions from the 2026-11-30 grilling, all implemented here (Q1–Q11): salve per item; a dropped
+proposal never deletes the stored item; the write clamp is ceiling-only; one content-free
+`profile.learning_items_dropped` event plus a ` · N skipped` changelog suffix; bounds reuse `TRAIT_MAX_CHARS`;
+the learning arm gets 1 attempt instead of `RetryPolicy`'s 3; two new keys (`userProfileAnalysisRetryAttempts`
+default 1, `userProfileAnalysisTimeoutMs` default 300000); `opencodeTimeoutMs` wired at `engine_host_provider`
+for the native arm; the 390 s worst case accepted and documented; two waves; **upstream parity abandoned** —
+`validate_analysis_value` itself changed, no `salvage_analysis_value` sibling.
+
+Blueprint: `.tmp/blueprints/blueprint-20261201-0131-179-salve-and-analysis-config-r9.md`, body `00fe6c72989b`,
+33 files, 11 steps. Review: `.tmp/progress/179-salve-and-analysis-config.review-1.md`. Ledger:
+`.tmp/progress/179-salve-and-analysis-config.ledger.md`.
+
+**Nine gate rounds, eight of them the same defect class: a check or fixture that a correct implementation cannot
+satisfy.** Only r1 touched mechanism semantics (byte-identical stored rows are impossible after
+`lazy_migrate_alpha`; the event `session_id` was unpinned; the capture retry default was unpinned and only one of
+four adapters exercised; no structural-fault row). r2 caught a two-session fixture that reddens correct code at
+the repo-default threshold of 1, because `threshold` is the SQL `LIMIT` (`learning_service.rs:356-361`). r3–r4
+caught six provider kinds with four rows, `orcarouter` rejecting an unnamespaced model before the transport, and
+two doc corrections that reworded an unread-key claim instead of deleting it. r5–r8 were all verification: a
+whole-file `grep -c '| live |'` counting the six §1 rows (90, not 87), `'19\b'` matching `composition.rs:419`,
+nine unguarded doc numerals, then five more unguarded, then a completeness oracle declaring 21 deltas where a
+correct after-copy moves 22. Rule now in the blueprint: a verification command must be satisfiable at
+HEAD-with-the-edit-applied; a grep that matches unrelated text is blind, not strict; completeness is proved by a
+region-wide numeral digest with every delta mapped to an inventory row.
+
+**Deviations, adjudicated by the reviewer, not accepted.** Step 4's literal `0 accepted, 18 dropped` reproduces
+as **10 accepted, 8 dropped** — the blueprint's own rule table and the unmodified 3329-byte capture agree on 10/8,
+so the blueprint's expected value was wrong (blueprint defect, ninth of its kind). M5's "empty replacement"
+mutant is not discriminating because `merge_items` unions; the reviewer confirmed replace-instead-of-merge
+reddens at `profile_salvage.rs:368`. Step 3's plan-row test name was superseded by Step 3's own literal.
+
+**Verification.** `cargo fmt --all --check`, both clippy commands and `cargo test --workspace` all exit 0
+(350 suites, 2883 passed, 0 failed). The doc commands `(a)`–`(l2)` reproduce their declared values and `(l2)`
+moves exactly the 20 signed tokens; `docs/config-surface.md:150-152` is byte-identical. The reviewer killed
+M1–M6 by re-running them (keep-offender, no-event, floor-drop, retry-default-3, replace-instead-of-merge,
+exact-default; none survived) and confirmed every property: merge no-op with a sibling added, 1–2 char
+descriptions surviving the writer, a content-free event on the newest selected session, `null` structural
+versus `[null]` per-item, and no suffix at N=0.
+
+**Residual, wave W2 — not started.** (a) R8: nothing asserts `enumerable: false`, and the reviewer's descriptor
+mutant still scores a full green; (b) the name-pin decoy (`let _ = build_learning_manual_provider;`) keeps a
+ceiling test green without binding anything; (c) `docs/agents/testing.md` and
+`docs/agents/upstream-tests-9086c65.txt` still claim one disposition per upstream test file and that upstream is
+the behavioural contract — Q11 abandons parity, so both claims are now false and must be amended rather than
+left.
