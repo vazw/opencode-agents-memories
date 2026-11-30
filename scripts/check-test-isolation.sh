@@ -10,9 +10,11 @@
 # Exit 0 = every check passed. Exit 1 = the first failing check printed
 #   FAIL <check-name>: <what>   to stderr.
 #
-# This script runs no Cargo, no test and no network, and writes only under its
-# own mktemp -d (self-test mode). It removes nothing, not even that scratch
-# directory: on failure it prints the directory path so it can be inspected.
+# This script runs no Cargo, no test and no network. In self-test mode it
+# writes only under its own mktemp -d and the scratch base directory that
+# holds it (TMPDIR when set and non-empty, else <repo>/.tmp/scratch). It
+# removes nothing, not even that scratch directory: on failure it prints the
+# path so it can be inspected.
 #
 # Strictness: shellcheck scripts/check-test-isolation.sh must exit 0 with no
 # finding at any severity (not only warning-or-above). Any unavoidable finding
@@ -313,12 +315,112 @@ expect_fail() {
     printf 'ok %-22s -> FAIL %s:\n' "$name" "$expect"
 }
 
+# Scratch base for --self-test: TMPDIR when it is set and non-empty, else the
+# repository's own .tmp/scratch (gitignored). Never /tmp, /var/tmp or $HOME.
+# A base that cannot be created is fatal and names the resolved path.
+scratch_resolve() {
+    local base=${TMPDIR:-}
+    [ -n "$base" ] || base=$root/.tmp/scratch
+    mkdir -p -- "$base" || die selftest-env "cannot create scratch base: $base"
+    printf '%s\n' "$base"
+}
+
+# Build a mutated copy of this script under $tmp/env-<name>/scripts by
+# replacing the one line equal to $2 with $3. Prints the copy's path. The
+# literal match makes a drifted source line a loud failure, never a silent
+# no-op mutation. Requires $tmp from self_test.
+script_mutant() {
+    local name=$1 old=$2 new=$3 dir ln
+    dir=$tmp/env-$name/scripts
+    mkdir -p -- "$dir" || die "selftest-$name" "cannot create $dir"
+    ln=$(grep -nxF -- "$old" "$0" | cut -d: -f1)
+    [ -n "$ln" ] || die "selftest-$name" 'mutant source line not found'
+    [ "$(printf '%s\n' "$ln" | wc -l)" -eq 1 ] ||
+        die "selftest-$name" 'mutant source line is ambiguous'
+    {
+        head -n $(( ln - 1 )) -- "$0"
+        printf '%s\n' "$new"
+        tail -n +$(( ln + 1 )) -- "$0"
+    } >"$dir/check-test-isolation.sh" || die "selftest-$name" 'cannot write mutant'
+    printf '%s\n' "$dir/check-test-isolation.sh"
+}
+
+# Run a mutated copy with TMPDIR unset; require exit 1, the FAIL name, and
+# (when $3 is non-empty) that the message names that path or wording.
+expect_env_fail() {
+    local name=$1 script=$2 want_path=$3 out rc
+    out=$( ( env -u TMPDIR bash "$script" --self-test ) 2>&1 )
+    rc=$?
+    [ "$rc" -ne 0 ] || die "selftest-$name" 'mutant passed but must fail'
+    printf '%s\n' "$out" | grep -qF 'FAIL selftest-env:' ||
+        die "selftest-$name" 'mutant failed for the wrong reason'
+    if [ -n "$want_path" ]; then
+        printf '%s\n' "$out" | grep -qF -- "$want_path" ||
+            die "selftest-$name" "failure message does not name $want_path"
+    fi
+    printf 'ok %-22s -> FAIL selftest-env:\n' "$name"
+}
+
 self_test() {
-    local tmpbase tmp m m_ln u1ok
-    tmpbase=${TMPDIR:-}
-    [ -n "$tmpbase" ] || die selftest-env 'TMPDIR is unset (no /tmp fallback)'
-    [ -d "$tmpbase" ] || mkdir -p -- "$tmpbase" || die selftest-env "cannot create TMPDIR: $tmpbase"
-    tmp=$(mktemp -d -- "$tmpbase/test-isolation.XXXXXXXX") || die selftest-env "mktemp failed in $tmpbase"
+    local tmpbase tmp m m_ln u1ok def_base want_base ro mut tmpd got
+    local m_default m_mkdir m_die m_tmp
+    # selftest-env: with TMPDIR unset the base resolves under the repository
+    # root, not /tmp, and is created on demand. `die` inside the substitution
+    # already named the failure, so only the status is propagated.
+    def_base=$( unset TMPDIR; scratch_resolve ) || exit 1
+    [ "$def_base" = "$root/.tmp/scratch" ] ||
+        die selftest-env "TMPDIR-unset default is $def_base, want $root/.tmp/scratch"
+    printf 'ok %-22s -> %s\n' env-default "$def_base"
+
+    tmpbase=$(scratch_resolve) || exit 1
+    tmp=$(mktemp -d -- "$tmpbase/test-isolation.XXXXXXXX") ||
+        die selftest-env "mktemp failed in $tmpbase"
+    want_base=${TMPDIR:-$root/.tmp/scratch}
+    [ "$tmpbase" = "$want_base" ] ||
+        die selftest-env "scratch base is $tmpbase, want $want_base"
+    [ "${tmp#"$want_base"/}" != "$tmp" ] ||
+        die selftest-env "scratch $tmp is outside $want_base"
+
+    # env-tmpdir-wins: TMPDIR, when set and non-empty, beats the default.
+    tmpd=$tmp/tmpprobe
+    got=$( TMPDIR=$tmpd; scratch_resolve ) || exit 1
+    [ "$got" = "$tmpd" ] || die selftest-env "TMPDIR $tmpd not honoured (got $got)"
+    printf 'ok %-22s -> %s\n' env-tmpdir-wins "$got"
+
+    # m-env-uncreatable: a base that exists as a regular file cannot be a
+    # scratch directory. A copy of this script in a sandbox root resolves
+    # $root to that sandbox, so TMPDIR-unset must fail loudly and name it.
+    ro=$tmp/ro
+    mkdir -p -- "$ro/scripts" "$ro/.tmp" || die selftest-env "cannot create $ro"
+    cp -- "$0" "$ro/scripts/check-test-isolation.sh" ||
+        die selftest-env "cannot copy script into $ro"
+    : >"$ro/.tmp/scratch" || die selftest-env "cannot create $ro/.tmp/scratch"
+    expect_env_fail m-env-uncreatable "$ro/scripts/check-test-isolation.sh" \
+        "cannot create scratch base: $ro/.tmp/scratch"
+
+    # The mutation literals are exact source lines of this file; single quotes
+    # keep them literal, including the `$` the mutated code must contain.
+    # shellcheck disable=SC2016 # literal source text; its $ must not expand
+    m_default='    [ -n "$base" ] || base=$root/.tmp/scratch'
+    # shellcheck disable=SC2016 # literal source text; its $ must not expand
+    m_mkdir='    mkdir -p -- "$base" || die selftest-env "cannot create scratch base: $base"'
+    # shellcheck disable=SC2016 # literal source text; its $ must not expand
+    m_die='    [ -n "$base" ] || die selftest-env "TMPDIR is unset (no /tmp fallback)"'
+    m_tmp="    [ -n \"\$base\" ] || base=\"$tmp/envmut-probe\""
+
+    # m-env-die: the old TMPDIR-unset hard-fail is restored.
+    mut=$(script_mutant m-env-die "$m_default" "$m_die") || exit 1
+    expect_env_fail m-env-die "$mut" ""
+
+    # m-env-no-mkdir: base creation removed, so mktemp must fail loudly.
+    mut=$(script_mutant m-env-no-mkdir "$m_mkdir" '    :') || exit 1
+    expect_env_fail m-env-no-mkdir "$mut" ""
+
+    # m-env-tmp: the default points at a writable directory outside
+    # $root/.tmp, standing in for a /tmp fallback; the base equality must
+    # reject it. The literal outer scratch path keeps the probe off /tmp.
+    mut=$(script_mutant m-env-tmp "$m_default" "$m_tmp") || exit 1
+    expect_env_fail m-env-tmp "$mut" ""
 
     # U1 source fixture: U1 present exactly once inside mod tests. The real
     # source is not used here, because at BASE it lacks U1 by design.
@@ -471,7 +573,7 @@ self_test() {
     idle_src=$m
     expect_fail m-u1-outside-tests "$page" target-files
 
-    printf 'SELFTEST PASS 23/23 (scratch: %s)\n' "$tmp"
+    printf 'SELFTEST PASS 29/29 (scratch: %s)\n' "$tmp"
 }
 
 if [ "$self" -eq 1 ]; then
