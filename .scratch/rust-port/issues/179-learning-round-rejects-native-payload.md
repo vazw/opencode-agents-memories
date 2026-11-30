@@ -1,6 +1,8 @@
 # 179 — the learning round rejects the native arm's schema-incomplete reply and never falls back
 
-Status: **done (code)** — landed in `7e59566` (2026-11-30). Deploy is owner-executed: build, stage into
+Status: **done (code, two waves)** — wave 1 the native-payload fallback, landed in `7e59566` (2026-11-30);
+wave 2 the learning provider ceiling plus the `provider`/`provider_kind` detail, landed in `3828972`
+(2026-11-30, blueprint r3 `6efd626c09e3`). Deploy is owner-executed: build, stage into
 `plugin/engine/linux-x64/`, restart, then live re-measurement. Until that restart the live learner keeps
 failing on the previously deployed binary.
 Filed: 2026-11-30, from the live-store check the owner asked for. Diagnosis: `.tmp/progress/178-learning-round-save.debug-1.md`.
@@ -85,3 +87,43 @@ not mark, or a `reason:"payload"` that persists with the fallback configured, is
    the number is not authoritative.
 3. **`AnalysisError::Parse → Payload` is unpinned.** No test constructs the `Parse` variant; the mapping is
    a source read only.
+
+## Wave 2 — the 60 s provider ceiling (landed `3828972`)
+
+After wave 1 deployed, the fallback fired correctly and the round then died one stage later:
+`reason:"analysis"` after 206–214 s, twice. Cause, measured in-process over DB copies: the external manual
+`openai-chat` arm hit `RemoteProviderConfig`'s 60 s default (`DEFAULT_TIMEOUT`) and `RetryPolicy` tripled
+it, while the production body (36,387 B, `tool_choice:"required"`, full `analysis_schema()`, 32,826-char
+prompt) answers HTTP 200 in 154 s with 9 preferences that all carry `confidence` and `evidence`. The
+native arm answered Ok at 20–35 s with the wave-1 payload fault, so the fallback was working and the new
+failure was downstream. Diagnosis: `.tmp/progress/179-learning-round-analysis.debug-1.md`.
+
+`remote.timeout` is the only effective ceiling — `ProviderInner::budget()` clamps a per-request timeout
+with `.min(config.timeout)`, so `AiProviderCompletion::with_timeout` above 60 s is a silent no-op.
+
+Change: `MANUAL_LEARNING_CEILING` (300 s) and `build_learning_manual_provider` in `manual_provider.rs`,
+called directly from `profile_learning.rs`; `build_manual_provider` still delegates to `DEFAULT_TIMEOUT`,
+so auto-capture is unchanged by construction (host-unnamed capture passes no request timeout, and the live
+config names the host, so capture never builds the manual provider at all). 300 s against a measured
+154–220 s; 240 s rejected as inside the noise. Failure detail now carries `provider` and `provider_kind`
+parsed from the `"{provider} {kind}: {message}"` head under `split_once(':')`, exactly two head tokens and
+`^[a-z0-9-]{1,24}$` each; the tail is never logged.
+
+Gate history: r1 `61b6ae65782f` rejected (false Step-1 gate claim, raw source grep pin, Fix-2 rows blind to
+`rsplit` and to the length bound, wall-clock inside a Gate); r2 `4b4db57be45f` rejected on one item — the
+`manual_learning_provider` wrapper was untested, so a body delegating to the 60 s constructor left all four
+added tests green; r3 `6efd626c09e3` approved by a fresh gate after the wrapper was deleted and the
+`code_only(SRC)` pin gained the two negative assertions.
+
+Deploy for this wave: `cargo build --release`, then `mv -f` the binary into
+`plugin/engine/linux-x64/opencode-agents-memory` with a `.pre-179-<UTC>` backup — `install`/`cp` fail with
+`ETXTBSY` because the running engine executes that path. Owner restarts; then read-only re-measurement.
+
+## Residual, wave 2
+
+4. **No retry seam.** `RetryPolicy` makes 3 attempts inside the learning lock, so a hung endpoint holds the
+   lock for 3 × ceiling (900 s at the new ceiling). A cap needs a `mem-ai` change; out of scope here.
+5. **`opencodeTimeoutMs` is dead config.** `host_provider.rs:106` uses `..Default::default()`, so the
+   configured value is ignored and the native arm keeps a hard 90 s.
+6. **The name pin has a decoy shape.** `let _ = build_learning_manual_provider;` plus an out-of-file 60 s
+   wrapper keeps the pin green; the shipped state has no wrapper, and clippy flags the plain decoy form.
