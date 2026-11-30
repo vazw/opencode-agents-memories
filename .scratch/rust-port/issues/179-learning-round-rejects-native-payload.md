@@ -293,3 +293,30 @@ pass. Measured on the old binary: `1|0|`. **Result: not yet measured.**
   "Compaction is mid-turn"). A label tells the model what the text is; it does not change when the text arrives.
   Smallest named follow-up: stash the block and push it once onto `event.system` at the next `context` hook.
   Settling observation: a restore block that appears as the first content of a turn rather than after tool results.
+
+### Correction to wave 4's observable (measured 2026-11-30T12:36Z, after the restart)
+
+The query recorded above targets table `part`, which is the **pre-v2** table: its newest row is
+`2026-10-11 16:18:29Z`, so no row there can ever carry the guard. It parsed and returned a row, so gate-3
+had "measured" it — and it was still vacuous. Recorded here rather than quietly fixed, because the same
+mistake is easy to repeat.
+
+The live schema is `session_v2` (sessions), `session_message` (messages, `data` JSON) and `session_part`.
+Restore blocks land in `session_message` with `type='synthetic'` and a `json_extract(data,'$.text')` that
+starts with the heading: 712 such rows exist, the newest at `2026-11-30 10:07:33Z`, before this restart.
+
+```
+with latest as (select time_created, json_extract(data,'$.text') as t from session_message
+                 where type='synthetic' and json_extract(data,'$.text') like '## Restored Session Memory%'
+                 order by time_created desc limit 1)
+select (select count(*) from latest) rows_found,
+       coalesce((select case when t like '%Recovered history from storage after compaction%' then 1 else 0 end from latest), -1) has_guard,
+       datetime((select time_created from latest)/1000,'unixepoch') at_utc,
+       substr((select replace(t, char(10), '|') from latest), 1, 110) sample;
+```
+
+Deploy verified after the restart: pid 25178 runs `4d9df034dd73bcbb` (staged), `/proc/25178/exe` not
+`(deleted)`, old pid 6469 gone, no error lines. `Recovered history from storage` appears 1× in the staged
+image and 0× in the backup, so the binary is discriminating. State now: `rows_found=1, has_guard=0,
+at=10:07:33Z`, with zero synthetic rows since the restart — **inconclusive**: no compaction has run since
+the restart. Pass is `has_guard=1` on a row newer than `2026-11-30 12:32:33Z`.
