@@ -114,7 +114,9 @@ fn build_inner(
     resolver: Arc<dyn SecretResolver>,
     transport: Arc<dyn HttpTransport>,
 ) -> ProviderInner {
-    let client = Arc::new(RemoteHttpClient::new(PROVIDER_NAME, transport, resolver));
+    let client = Arc::new(
+        RemoteHttpClient::new(PROVIDER_NAME, transport, resolver).with_retry(config.retry_policy()),
+    );
     anthropic::inner_with_client(PROVIDER_NAME, config, client)
 }
 

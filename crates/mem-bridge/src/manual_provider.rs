@@ -29,7 +29,9 @@ use mem_ai::provider::{
 };
 use url::Url;
 
-use mem_core::config::{Config, MemoryProvider, is_placeholder_api_key};
+use mem_core::config::{
+    Config, DEFAULT_USER_PROFILE_ANALYSIS_TIMEOUT_MS, MemoryProvider, is_placeholder_api_key,
+};
 use mem_core::logging::log;
 
 /// The synthetic secret reference the config's resolved key is seated under.
@@ -50,13 +52,16 @@ pub fn build_manual_provider(
     config: &Config,
     transport: Arc<dyn HttpTransport>,
 ) -> Result<Option<Arc<dyn AiProviderStructured>>, &'static str> {
-    build_with_ceiling(config, transport, DEFAULT_TIMEOUT)
+    build_with_ceiling(config, transport, DEFAULT_TIMEOUT, None)
 }
 
-/// The learning arm's ceiling: one analysis round is two calls (native plus
-/// external), and the external one measured 154–220 s, so the capture default
-/// of 60 s kills it 3× over. 300 s is 1.36×–1.95× the largest sample.
-pub const MANUAL_LEARNING_CEILING: Duration = Duration::from_secs(300);
+/// The learning arm's shipped ceiling: one analysis round is two calls (native
+/// plus external), and the external one measured 154–220 s, so the capture
+/// default of 60 s kills it 3× over. 300 s is 1.36×–1.95× the largest sample.
+/// The live budget is `userProfileAnalysisTimeoutMs`, which ships at this same
+/// value; this constant is the default the config key documents.
+pub const MANUAL_LEARNING_CEILING: Duration =
+    Duration::from_millis(DEFAULT_USER_PROFILE_ANALYSIS_TIMEOUT_MS as u64);
 
 /// The learning arm's constructor: the SAME body as capture, a different
 /// `remote.timeout`. The production call site and the ceiling test share this
@@ -65,13 +70,19 @@ pub fn build_learning_manual_provider(
     config: &Config,
     transport: Arc<dyn HttpTransport>,
 ) -> Result<Option<Arc<dyn AiProviderStructured>>, &'static str> {
-    build_with_ceiling(config, transport, MANUAL_LEARNING_CEILING)
+    build_with_ceiling(
+        config,
+        transport,
+        Duration::from_millis(config.user_profile_analysis_timeout_ms as u64),
+        Some(config.user_profile_analysis_retry_attempts),
+    )
 }
 
 fn build_with_ceiling(
     config: &Config,
     transport: Arc<dyn HttpTransport>,
     ceiling: Duration,
+    retry_attempts: Option<u32>,
 ) -> Result<Option<Arc<dyn AiProviderStructured>>, &'static str> {
     if !is_claimed(config) {
         return Ok(None);
@@ -107,6 +118,9 @@ fn build_with_ceiling(
     let resolver = Arc::new(StaticSecretResolver::new().with_secret(MEMORY_API_KEY_REF, api_key));
     let mut remote = RemoteProviderConfig::new(model.unwrap_or_default());
     remote.timeout = ceiling;
+    if let Some(retry_attempts) = retry_attempts {
+        remote.retry_attempts = retry_attempts;
+    }
     if let Some(api_url) = api_url {
         remote.base_url = api_url.to_owned();
     }

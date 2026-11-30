@@ -159,6 +159,7 @@ fn lazy_provider(state: &Path, host: Arc<SampledHost>) -> Arc<LazyHostProvider> 
         probe: Arc::new(HostProbe),
         clock: Arc::new(NoClock),
         transport: host,
+        timeout_ms: 90_000,
     }))
 }
 

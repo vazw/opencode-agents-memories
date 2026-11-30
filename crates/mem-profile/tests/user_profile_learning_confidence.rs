@@ -1,17 +1,18 @@
 //! Port of `tests/user-profile-learning-confidence.test.ts` (6 upstream cases)
-//! plus the round-side rejection case (a justified addition).
+//! plus the round-side salve case (issue 179: one bad item no longer discards
+//! the batch).
 //!
 //! Tests 1-6 exercise `validation` / `analysis_prompt`; test 7 proves the round
-//! rejects an out-of-range provider payload *before* any write or mark.
+//! refuses an out-of-range preference alone, completes, and marks the batch.
 //!
 //! Tests:
 //! - `test_analysis_validation_accepts_confidence_above_half`
 //! - `test_analysis_validation_accepts_confidence_at_the_upper_bound`
-//! - `test_analysis_validation_rejects_confidence_above_one`
+//! - `test_analysis_validation_salvages_confidence_above_one`
 //! - `test_confidence_max_is_exposed_and_matches_the_analysis_tool_schema`
 //! - `test_validator_rejects_out_of_range_confidence_during_provider_response_validation`
 //! - `test_cleanup_interval_predicate_fires_only_when_a_prompt_interval_is_crossed`
-//! - `test_round_rejects_provider_payload_with_out_of_range_confidence_without_marking_prompts`
+//! - `test_round_salvages_an_out_of_range_confidence_and_marks_prompts`
 
 mod common;
 
@@ -30,8 +31,8 @@ use mem_profile::learning_service::{
 use mem_profile::profile_store::{Profile, ProfileData, ProfileUpdates};
 use mem_profile::prompt::UserPrompt;
 use mem_profile::validation::{
-    USER_PROFILE_LLM_CONFIDENCE_MAX, UserProfileValidator, should_run_automatic_profile_cleanup,
-    validate_analysis_value,
+    DroppedItem, USER_PROFILE_LLM_CONFIDENCE_MAX, UserProfileValidator,
+    should_run_automatic_profile_cleanup, validate_analysis_value,
 };
 use mem_store::db::BoxFuture;
 
@@ -50,29 +51,36 @@ fn base_profile(confidence: f64) -> Value {
 
 #[test]
 fn test_analysis_validation_accepts_confidence_above_half() {
-    let updates = validate_analysis_value(&base_profile(0.8)).expect("0.8 is in range");
-    let preferences = updates.preferences.expect("preferences present");
+    let analysis = validate_analysis_value(&base_profile(0.8)).expect("0.8 is in range");
+    let preferences = analysis.updates.preferences.expect("preferences present");
     assert_eq!(preferences.len(), 1);
     assert_eq!(preferences[0].confidence, Some(0.8));
 }
 
 #[test]
 fn test_analysis_validation_accepts_confidence_at_the_upper_bound() {
-    let updates = validate_analysis_value(&base_profile(1.0)).expect("1.0 is in range");
-    let preferences = updates.preferences.expect("preferences present");
+    let analysis = validate_analysis_value(&base_profile(1.0)).expect("1.0 is in range");
+    let preferences = analysis.updates.preferences.expect("preferences present");
     assert_eq!(preferences[0].confidence, Some(1.0));
 }
 
 #[test]
-fn test_analysis_validation_rejects_confidence_above_one() {
-    let error = validate_analysis_value(&base_profile(1.1)).expect_err("1.1 is out of range");
-    match error {
-        ProfileError::Payload(message) => assert_eq!(
-            message,
-            "preferences[0].confidence must be a finite number between 0 and 1"
-        ),
-        other => panic!("a payload fault is a Payload (parse-class) error, got {other:?}"),
-    }
+fn test_analysis_validation_salvages_confidence_above_one() {
+    let analysis =
+        validate_analysis_value(&base_profile(1.1)).expect("one bad item is refused alone");
+    let preferences = analysis.updates.preferences.expect("preferences present");
+    assert!(
+        preferences.is_empty(),
+        "the out-of-range preference is dropped, not kept"
+    );
+    assert_eq!(
+        analysis.dropped,
+        vec![DroppedItem {
+            field: "preferences.confidence",
+            rule: "out_of_range",
+        }],
+        "the refusal is named by field and rule"
+    );
 }
 
 #[test]
@@ -261,8 +269,7 @@ impl AnalysisGateway for OutOfRangeGateway {
 }
 
 #[tokio::test]
-async fn test_round_rejects_provider_payload_with_out_of_range_confidence_without_marking_prompts()
-{
+async fn test_round_salvages_an_out_of_range_confidence_and_marks_prompts() {
     let dir = TempDir::new("confidence-round-reject");
     let marks = Arc::new(AtomicUsize::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -303,23 +310,17 @@ async fn test_round_rejects_provider_payload_with_out_of_range_confidence_withou
         5,
     );
 
-    let error = round
+    let outcome = round
         .run(0, "test@example.com")
         .await
-        .expect_err("an out-of-range confidence is rejected");
+        .expect("a fully-dropped batch is a successful round");
 
-    match error {
-        ProfileError::Payload(message) => assert!(
-            message.contains("confidence must be a finite number between 0 and 1"),
-            "got {message}"
-        ),
-        other => panic!("expected a Payload error, got {other:?}"),
-    }
-    assert_eq!(writes.load(Ordering::Acquire), 0, "zero profile writes");
-    assert_eq!(marks.load(Ordering::Acquire), 0, "zero mark_many calls");
     assert_eq!(
-        reads.load(Ordering::Acquire),
-        1,
-        "the run stops right after reading the stored profile"
+        outcome,
+        mem_profile::learning_service::LearningOutcome::Completed { prompts: 5 },
+        "the refused item does not fail the round"
     );
+    assert_eq!(writes.load(Ordering::Acquire), 1, "one profile write");
+    assert_eq!(marks.load(Ordering::Acquire), 1, "the batch is marked");
+    assert_eq!(reads.load(Ordering::Acquire), 1, "one stored-profile read");
 }

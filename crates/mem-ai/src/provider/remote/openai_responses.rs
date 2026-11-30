@@ -186,7 +186,10 @@ impl OpenAiResponsesProvider {
         resolver: Arc<dyn SecretResolver>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        let client = Arc::new(RemoteHttpClient::new(PROVIDER_NAME, transport, resolver));
+        let client = Arc::new(
+            RemoteHttpClient::new(PROVIDER_NAME, transport, resolver)
+                .with_retry(config.retry_policy()),
+        );
         let auth = auth_strategy(&config);
         Self {
             inner: ProviderInner::new(PROVIDER_NAME, config, client, static_headers(), auth),

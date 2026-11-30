@@ -105,6 +105,45 @@ pub fn outer_structured_output_timeout_ms(configured: Option<&Value>) -> u64 {
 }
 
 // -------------------------------------------------------------------------
+// user-profile analysis knobs (issue 179)
+// -------------------------------------------------------------------------
+
+/// The analysis round's provider attempt budget. `1` preserves the shipped
+/// single-attempt behaviour; `0` is meaningless and is rejected, never clamped.
+pub const DEFAULT_USER_PROFILE_ANALYSIS_RETRY_ATTEMPTS: u32 = 1;
+
+/// The analysis round's per-attempt provider timeout. The measured 220 s
+/// production latency fits inside 300 s; `0` is rejected, never clamped.
+pub const DEFAULT_USER_PROFILE_ANALYSIS_TIMEOUT_MS: u32 = 300_000;
+
+/// `userProfileAnalysisRetryAttempts`: absent ⇒ the default, `0` ⇒
+/// [`ConfigError::InvalidValue`], anything else is taken as written.
+pub fn normalize_analysis_retry_attempts(value: Option<u32>) -> Result<u32, ConfigError> {
+    match value {
+        None => Ok(DEFAULT_USER_PROFILE_ANALYSIS_RETRY_ATTEMPTS),
+        Some(0) => Err(ConfigError::InvalidValue {
+            key: "userProfileAnalysisRetryAttempts",
+            value: "0".to_owned(),
+        }),
+        Some(attempts) => Ok(attempts),
+    }
+}
+
+/// `userProfileAnalysisTimeoutMs`: absent ⇒ the default, `0` ⇒
+/// [`ConfigError::InvalidValue`], anything else is taken as written (an
+/// operator asking for a fast failure gets one).
+pub fn normalize_analysis_timeout_ms(value: Option<u32>) -> Result<u32, ConfigError> {
+    match value {
+        None => Ok(DEFAULT_USER_PROFILE_ANALYSIS_TIMEOUT_MS),
+        Some(0) => Err(ConfigError::InvalidValue {
+            key: "userProfileAnalysisTimeoutMs",
+            value: "0".to_owned(),
+        }),
+        Some(timeout_ms) => Ok(timeout_ms),
+    }
+}
+
+// -------------------------------------------------------------------------
 // Range-validated numeric normals
 // -------------------------------------------------------------------------
 

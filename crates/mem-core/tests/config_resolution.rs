@@ -660,3 +660,41 @@ fn test_embedding_max_tokens_rejects_negative_fractional_and_absurd() {
         assert_eq!(*key, "embeddingMaxTokens", "{raw}");
     }
 }
+
+#[test]
+fn test_zero_analysis_retry_is_rejected() {
+    let result = run(
+        None,
+        Some(r#"{"userProfileAnalysisRetryAttempts": 0}"#),
+        &Env::new(),
+    );
+    match result {
+        Err(ConfigError::InvalidValue { key, value }) => {
+            assert_eq!(key, "userProfileAnalysisRetryAttempts");
+            assert_eq!(value, "0");
+        }
+        other => panic!(
+            "0 attempts must be rejected at resolve time, got {:?}",
+            other.err()
+        ),
+    }
+}
+
+#[test]
+fn test_zero_analysis_timeout_is_rejected() {
+    let result = run(
+        None,
+        Some(r#"{"userProfileAnalysisTimeoutMs": 0}"#),
+        &Env::new(),
+    );
+    match result {
+        Err(ConfigError::InvalidValue { key, value }) => {
+            assert_eq!(key, "userProfileAnalysisTimeoutMs");
+            assert_eq!(value, "0");
+        }
+        other => panic!(
+            "0 ms must be rejected at resolve time, got {:?}",
+            other.err()
+        ),
+    }
+}

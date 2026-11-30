@@ -1,12 +1,13 @@
-//! Issue 178 — the native arm's payload-validation faults fall back to the
+//! Issue 178/179 — a payload *shape* fault on the native arm falls back to the
 //! external provider exactly once (provenance-guarded), and payload faults
 //! carry their own reason token instead of `save`.
 //!
-//! The measured native reply (`MEASURED_INCOMPLETE_REPLY`, 3329 bytes) omits
-//! `confidence` and `evidence` on every preference, so
-//! `validate_analysis_value` rejects it. On HEAD that rejection is
-//! `ProfileError::Save` and the round aborts; only the native arm's `Payload`
-//! fault may fall back (never `Json`, never an external raw).
+//! Issue 179 narrowed what still falls back: an item-level fault is now
+//! salvaged and the round completes (the measured reply moved to
+//! `profile_salvage.rs`), so these fixtures use a structural fault — a section
+//! that is not an array, or a null top-level member — where the reply as a
+//! whole is unusable. Only such a `Payload` fault may fall back (never `Json`,
+//! never an external raw).
 
 mod common;
 
@@ -340,7 +341,12 @@ async fn run(
     (round.run(0, "test@example.com").await, observed)
 }
 
-fn measured() -> Reply {
+/// A structural fault: the section is present but not an array.
+fn structural() -> Reply {
+    Reply::Ok(r#"{"preferences":{},"patterns":[],"workflows":[]}"#.to_string())
+}
+
+fn measured_native() -> Reply {
     Reply::Ok(MEASURED_INCOMPLETE_REPLY.to_string())
 }
 
@@ -349,13 +355,13 @@ fn valid() -> Reply {
 }
 
 #[tokio::test]
-async fn test_native_schema_incomplete_payload_falls_back_and_marks_the_batch() {
-    let dir = TempDir::new("payload-fallback-primary");
-    let (outcome, observed) = run(&dir, measured(), valid(), true).await;
+async fn test_native_schema_incomplete_payload_salvages_and_marks_the_batch() {
+    let dir = TempDir::new("payload-salvage-primary");
+    let (outcome, observed) = run(&dir, measured_native(), valid(), true).await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => panic!(
-            "the native payload fault must fall back and complete: {error:?} (pending {}, marks {})",
+            "an item-level fault must be salvaged and complete: {error:?} (pending {}, marks {})",
             observed.pending.load(Ordering::Acquire),
             observed.marks.load(Ordering::Acquire)
         ),
@@ -372,13 +378,17 @@ async fn test_native_schema_incomplete_payload_falls_back_and_marks_the_batch() 
         "the batch is marked once"
     );
     assert_eq!(observed.gateway.native_calls(), 1);
-    assert_eq!(observed.gateway.external_calls(), 1);
+    assert_eq!(
+        observed.gateway.external_calls(),
+        0,
+        "a salvaged reply never reaches the external provider"
+    );
 }
 
 #[tokio::test]
 async fn test_native_payload_fallback_calls_external_at_most_once() {
     let dir = TempDir::new("payload-fallback-at-most-once");
-    let (outcome, observed) = run(&dir, measured(), valid(), true).await;
+    let (outcome, observed) = run(&dir, structural(), valid(), true).await;
     let native_calls = observed.gateway.native_calls();
     let external_calls = observed.gateway.external_calls();
     assert_eq!(
@@ -392,7 +402,7 @@ async fn test_native_payload_fallback_calls_external_at_most_once() {
 #[tokio::test]
 async fn test_native_schema_incomplete_payload_without_external_provider_returns_payload_error() {
     let dir = TempDir::new("payload-guard");
-    let (outcome, observed) = run(&dir, measured(), valid(), false).await;
+    let (outcome, observed) = run(&dir, structural(), valid(), false).await;
     let error = outcome.expect_err("without an external provider the payload fault propagates");
     assert_eq!(
         (
@@ -407,8 +417,8 @@ async fn test_native_schema_incomplete_payload_without_external_provider_returns
     let message = error.message();
     let first = message.split("; ").next().unwrap_or_default();
     assert_eq!(
-        first, "preferences[0].confidence must be a finite number between 0 and 1",
-        "the validation sentence is preserved verbatim"
+        first, "preferences must be an array",
+        "the structural sentence is preserved verbatim"
     );
 }
 
@@ -418,7 +428,7 @@ async fn test_native_transport_fault_then_invalid_external_payload_does_not_retr
     let (outcome, observed) = run(
         &dir,
         Reply::Provider("native transport fault".to_string()),
-        measured(),
+        structural(),
         true,
     )
     .await;
@@ -455,18 +465,13 @@ async fn test_non_json_native_reply_does_not_fall_back() {
 #[test]
 fn test_payload_and_store_faults_carry_distinct_tokens() {
     let value: serde_json::Value =
-        serde_json::from_str(MEASURED_INCOMPLETE_REPLY).expect("the measured reply is valid JSON");
-    let payload = validate_analysis_value(&value).expect_err("the measured reply is incomplete");
+        serde_json::from_str(r#"{"preferences":{},"patterns":[],"workflows":[]}"#)
+            .expect("the structural fixture is valid JSON");
+    let payload = validate_analysis_value(&value).expect_err("a non-array section is structural");
     assert_eq!(payload.failure_reason(), "payload");
 
     let store = ProfileError::Store(mem_store::error::StoreError::Json {
         message: "x".into(),
     });
     assert_eq!(store.failure_reason(), "store");
-
-    assert_eq!(
-        MEASURED_INCOMPLETE_REPLY.len(),
-        3329,
-        "the measured reply is pinned byte-for-byte"
-    );
 }

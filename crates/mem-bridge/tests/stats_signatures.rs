@@ -705,6 +705,7 @@ fn lazy_over(state: &std::path::Path, alive: bool) -> mem_bridge::host_provider:
         probe: Arc::new(FixedProbe { alive }),
         clock: Arc::new(NoClock),
         transport: Arc::new(NoTransport),
+        timeout_ms: 90_000,
     })
 }
 

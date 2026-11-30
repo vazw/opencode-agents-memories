@@ -28,6 +28,7 @@ use crate::error::ProfileError;
 use crate::learning_lock::LearningLock;
 use crate::profile_store::{Profile, ProfileData, ProfileUpdates};
 use crate::prompt::UserPrompt;
+use crate::validation::ValidatedAnalysis;
 
 /// Upstream `MAX_RETRIES` for the optimistic-version update loop.
 pub const UPDATE_MAX_RETRIES: usize = 2;
@@ -425,8 +426,8 @@ impl LearningRound {
             }
             Err(error) => return Err(error.into()),
         };
-        let updates = match parse_analysis(&raw) {
-            Ok(updates) => updates,
+        let analysis = match parse_analysis(&raw) {
+            Ok(analysis) => analysis,
             Err(error) => {
                 // Only the NATIVE arm's payload-validation fault is
                 // fallback-eligible (a JSON-decode fault stays `json`, and an
@@ -446,9 +447,37 @@ impl LearningRound {
                     }
                     Err(other) => return Err(other.into()),
                 };
+                // The fallback replaces the whole value: the native arm's
+                // refused set is discarded with its reply — the accepted set
+                // and the drops are the external one's.
                 parse_analysis(&raw)?
             }
         };
+        let ValidatedAnalysis { updates, dropped } = analysis;
+
+        // The salve is observable without ever carrying model text: the event
+        // names the newest selected prompt's session and the stable
+        // `(field, rule)` pairs only. A fully-dropped batch is still a
+        // successful round (it must mark, or the same prompts are reselected
+        // forever), so the event is emitted before the merge, on every path.
+        if !dropped.is_empty() {
+            let accepted = updates.preferences.as_ref().map_or(0, Vec::len)
+                + updates.patterns.as_ref().map_or(0, Vec::len)
+                + updates.workflows.as_ref().map_or(0, Vec::len);
+            self.events.emit(
+                "profile.learning_items_dropped",
+                serde_json::json!({
+                    // `ORDER BY created_at ASC`: the last selected prompt is
+                    // the newest.
+                    "session_id": prompts
+                        .last()
+                        .map(|prompt| prompt.session_id.as_str())
+                        .unwrap_or_default(),
+                    "accepted": accepted,
+                    "dropped": &dropped,
+                }),
+            );
+        }
 
         // Upstream `cleanupPreviousPromptCount = existingProfile.totalPromptsAnalyzed`
         // (`0` on the create path): captured BEFORE the merge/update so the
@@ -481,7 +510,10 @@ impl LearningRound {
                 let mut attempts = 0usize;
                 let mut updated;
                 loop {
-                    let summary = generate_change_summary(&working, &merged);
+                    let summary = with_skipped_suffix(
+                        &generate_change_summary(&working, &merged),
+                        dropped.len(),
+                    );
                     updated = self
                         .profiles
                         .update_profile(&target_id, &merged, prompts.len() as i64, &summary)
@@ -571,16 +603,28 @@ impl LearningRound {
     }
 }
 
-/// Parses the gateway's structured JSON into the three category updates.
+/// Parses the gateway's structured JSON into the three category updates plus
+/// the items the per-item salve refused.
 ///
-/// The payload is validated first (W3.3/R8): the confidence range and the
-/// 3–500 character bounds are enforced on real provider output *before* any
-/// merge, so a violating payload yields a [`ProfileError::Payload`] with zero
-/// profile writes and zero marks. The round falls back on it only for the
-/// native arm (provenance carried by `run_locked`), never for `Json`.
-fn parse_analysis(raw: &str) -> Result<ProfileUpdates, ProfileError> {
+/// The payload is validated first (W3.3/R8, issue 179): one out-of-bounds item
+/// is refused alone and the survivors reach the merge; only a payload *shape*
+/// fault is a [`ProfileError::Payload`] with zero profile writes and zero marks.
+/// The round falls back on the latter only for the native arm (provenance
+/// carried by `run_locked`), never for `Json`.
+fn parse_analysis(raw: &str) -> Result<ValidatedAnalysis, ProfileError> {
     let value: serde_json::Value = serde_json::from_str(raw)?;
     crate::validation::validate_analysis_value(&value)
+}
+
+/// Appends ` · N skipped` when the round refused items, so the changelog row
+/// carries the same fact as `profile.learning_items_dropped`. `0` leaves the
+/// summary untouched (never a ` · 0 skipped`).
+fn with_skipped_suffix(summary: &str, skipped: usize) -> String {
+    if skipped == 0 {
+        summary.to_string()
+    } else {
+        format!("{summary} · {skipped} skipped")
+    }
 }
 
 fn updates_to_data(updates: &ProfileUpdates) -> ProfileData {

@@ -17,7 +17,7 @@
 //! - `test_a_multibyte_workflow_description_is_bounded_in_the_prompt` (row 8)
 //! - `test_a_round_over_the_live_shape_completes_and_heals_the_stored_row` (row 9)
 //! - `test_every_description_over_bound_leaves_no_unbounded_section` (row 10)
-//! - `test_a_profile_with_no_presentable_item_still_builds_a_prompt` (row 11)
+//! - `test_a_profile_of_short_items_still_builds_a_prompt` (row 11)
 
 mod common;
 
@@ -374,15 +374,15 @@ async fn test_every_description_over_bound_leaves_no_unbounded_section() {
         assert_eq!(line.chars().count(), TRAIT_MAX_CHARS);
     }
     assert!(
-        prompt.contains("Preferences: 0"),
-        "the below-floor preferences are dropped, counted as zero"
+        prompt.contains("Preferences: 3"),
+        "the short preferences survive the write clamp and are counted"
     );
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
-async fn test_a_profile_with_no_presentable_item_still_builds_a_prompt() {
+async fn test_a_profile_of_short_items_still_builds_a_prompt() {
     let harness = Harness::new(
-        "pd-bound-empty",
+        "pd-bound-short",
         &ProfileData {
             workflows: vec![
                 item("ab".to_string()),
@@ -398,11 +398,12 @@ async fn test_a_profile_with_no_presentable_item_still_builds_a_prompt() {
     assert_eq!(outcome, completed(1));
 
     let prompt = harness.gateway.last_prompt();
-    assert!(
-        !prompt.contains("## Existing Workflows"),
-        "an empty workflow section renders no block"
+    assert_eq!(
+        existing_workflows(&prompt),
+        vec!["ab".to_string(), "cd".to_string(), "ef".to_string()],
+        "short workflows are presentable and render verbatim"
     );
-    assert!(prompt.contains("Workflows: 0"));
+    assert!(prompt.contains("Workflows: 3"));
     assert!(
         prompt.contains("to update the user profile"),
         "a stored row still means update, never create"

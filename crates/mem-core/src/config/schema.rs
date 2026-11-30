@@ -473,7 +473,6 @@ define_file_config! {
     /// over `~/.local/state/opencode/service.json`'s origin, and the service
     /// file is then consulted for credentials ONLY.
     pub opencode_base_url: Option<String>,
-    #[inert]
     pub opencode_timeout_ms: Option<Value>,
     #[inert]
     pub auto_capture_provider_status: Option<Value>,
@@ -496,6 +495,14 @@ define_file_config! {
     pub deduplication_enabled: Option<bool>,
     pub deduplication_similarity_threshold: Option<f64>,
     pub user_profile_analysis_interval: Option<u32>,
+    /// Issue 179: the analysis round's provider attempt budget (`0` is
+    /// rejected at resolve time). Live: read by
+    /// `build_learning_manual_provider`.
+    pub user_profile_analysis_retry_attempts: Option<u32>,
+    /// Issue 179: the analysis round's per-attempt provider timeout (`0` is
+    /// rejected at resolve time). Live: read by
+    /// `build_learning_manual_provider`.
+    pub user_profile_analysis_timeout_ms: Option<u32>,
     #[inert]
     pub user_profile_max_context_bytes: Option<u32>,
     #[inert]
@@ -642,6 +649,10 @@ pub struct Defaults {
     pub deduplication_enabled: bool,
     pub deduplication_similarity_threshold: f64,
     pub user_profile_analysis_interval: u32,
+    /// Issue 179: the analysis round's provider attempt budget.
+    pub user_profile_analysis_retry_attempts: u32,
+    /// Issue 179: the analysis round's per-attempt provider timeout.
+    pub user_profile_analysis_timeout_ms: u32,
     pub user_profile_max_context_bytes: u32,
     pub user_profile_display_preferences: u32,
     pub user_profile_display_patterns: u32,
@@ -712,6 +723,10 @@ pub static DEFAULTS: Defaults = Defaults {
     deduplication_enabled: true,
     deduplication_similarity_threshold: 0.9,
     user_profile_analysis_interval: 10,
+    user_profile_analysis_retry_attempts:
+        crate::config::normalize::DEFAULT_USER_PROFILE_ANALYSIS_RETRY_ATTEMPTS,
+    user_profile_analysis_timeout_ms:
+        crate::config::normalize::DEFAULT_USER_PROFILE_ANALYSIS_TIMEOUT_MS,
     user_profile_max_context_bytes: 32_768,
     user_profile_display_preferences: 20,
     user_profile_display_patterns: 15,
@@ -838,6 +853,8 @@ pub struct Config {
     pub deduplication_similarity_threshold: f64,
 
     pub user_profile_analysis_interval: u32,
+    pub user_profile_analysis_retry_attempts: u32,
+    pub user_profile_analysis_timeout_ms: u32,
     pub user_profile_max_context_bytes: u32,
     pub user_profile_display_preferences: u32,
     pub user_profile_display_patterns: u32,

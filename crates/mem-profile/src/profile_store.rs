@@ -1011,10 +1011,11 @@ impl ProfileStore {
 
     /// Upstream `safeArray` on the three category arrays (a missing category is
     /// stored as an empty array, never `null`), plus the write-path description
-    /// bound: every `description` leaving through `create_profile` or
-    /// `update_profile` is clamped to the validator's `3..=500` characters and
-    /// an item below the floor is dropped. `import_profile` is the documented
-    /// verbatim (portability) writer and bypasses this.
+    /// ceiling: every prompt-rendered string leaving through `create_profile` or
+    /// `update_profile` is clamped to `TRAIT_MAX_CHARS` characters. Nothing is
+    /// dropped and there is no floor (issue 179) — a short description is
+    /// written verbatim. `import_profile` is the documented verbatim
+    /// (portability) writer and bypasses this.
     fn clean_data(profile_data: &ProfileData) -> ProfileData {
         crate::validation::sanitize_profile_data(profile_data)
     }

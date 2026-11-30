@@ -108,14 +108,14 @@ intermediate binding would not match.
 | `similarityThreshold` | `search` takes no threshold in this build |
 | `aiSessionRetentionDays`, `autoCleanupRetentionDays` | `autoCleanupEnabled` is read; neither count is |
 | `autoCaptureMaxIterations`, `autoCaptureIterationTimeout`, `autoCaptureLanguage` | only `autoCaptureEnabled`, `autoCaptureMaxRetries` and `autoCaptureMaxContextBytes` are read; the prompt's language line is fixed in code |
-| `opencodeTimeoutMs` | resolved and clamped, never consulted |
 | `memoryTemperature`, `memoryExtraParams` | normalized/copied, never read; the manual provider reads `forceToolChoice` and its endpoint/model/key |
 | `userProfileMaxContextBytes`, `userProfileDisplay{Preferences,Patterns,Workflows}` | rendering uses the `userProfileInject*` caps |
 | `showAutoCaptureToasts`, `showUserProfileToasts`, `showErrorToasts` | no toast surface in this build |
 
 `chatMessage.captureChildSessions` is **read**: it gates the child-session restore at compaction and idle
 capture, stamping `parent_session_id`. Default `false`. The pre-compaction ingest and the pre-turn
-`chat.message` inject stay ungated.
+`chat.message` inject stay ungated. `opencodeTimeoutMs` is **read** too: `engine_host_provider` passes it as
+the native host call's timeout.
 
 ### Environment
 

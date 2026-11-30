@@ -44,6 +44,19 @@ fn test_storage_path_defaults_to_home_data_dir() {
 }
 
 #[test]
+fn test_config_defaults_are_one_attempt_and_300000ms() {
+    let config = default_config("defaults-analysis-salve");
+    assert_eq!(
+        config.user_profile_analysis_retry_attempts, 1,
+        "one attempt is the shipped default"
+    );
+    assert_eq!(
+        config.user_profile_analysis_timeout_ms, 300_000,
+        "the measured 220 s production latency fits inside 300 s"
+    );
+}
+
+#[test]
 fn test_default_embedding_model_is_nomic() {
     let config = default_config("defaults-model");
     assert_eq!(config.embedding_model, "Xenova/nomic-embed-text-v1");

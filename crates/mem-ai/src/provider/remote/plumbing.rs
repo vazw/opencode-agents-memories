@@ -181,6 +181,8 @@ pub struct RemoteProviderConfig {
     pub extra_params: BTreeMap<String, Value>,
     /// Force structured requests to require the tool call (OpenAI-family).
     pub force_tool_choice: bool,
+    /// Provider attempt budget including the first call (capture parity: 3).
+    pub retry_attempts: u32,
 }
 
 impl Default for RemoteProviderConfig {
@@ -194,6 +196,7 @@ impl Default for RemoteProviderConfig {
             temperature: None,
             extra_params: BTreeMap::new(),
             force_tool_choice: true,
+            retry_attempts: 3,
         }
     }
 }
@@ -223,6 +226,17 @@ impl RemoteProviderConfig {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// The retry policy this config asks for: its own attempt budget, the
+    /// default backoff bounds. `max_attempts` is floored at 1 by
+    /// [`RetryPolicy::new`], so a mis-set `0` still means "one attempt".
+    pub fn retry_policy(&self) -> RetryPolicy {
+        RetryPolicy::new(
+            self.retry_attempts,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        )
     }
 
     /// Validate that the config is usable by the adapter.

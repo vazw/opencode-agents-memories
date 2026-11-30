@@ -167,6 +167,7 @@ fn deps(
         probe,
         clock: Arc::new(FixedClock::default()),
         transport,
+        timeout_ms: 90_000,
     }
 }
 

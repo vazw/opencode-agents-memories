@@ -23,8 +23,7 @@
 // secret. Set those only when you mean to.
 //
 // Also not shown, because nothing in this build reads them (see the README's
-// inert table): memoryTemperature, memoryExtraParams, chatMessage.maxAgeDays,
-// opencodeTimeoutMs.
+// inert table): memoryTemperature, memoryExtraParams, chatMessage.maxAgeDays.
 {
   // The embedder's model cache root is "<storagePath>/.cache". This key does NOT
   // move the store: the store root is the launch root (--storage-root /
@@ -100,6 +99,12 @@
   // Flat keys — this port has no "userProfile" object. The three inject caps are
   // the real replacement for maxProfileItems.
   "userProfileAnalysisInterval": 10,
+  // The analysis round's provider budget: each attempt may take up to
+  // userProfileAnalysisTimeoutMs (300 s), and the round also makes one native
+  // host call capped at the 90 s opencode timeout default — 390 s of worst
+  // case before the round gives up and releases the profile lock.
+  "userProfileAnalysisRetryAttempts": 1,
+  "userProfileAnalysisTimeoutMs": 300000,
   "userProfileStaleDays": 2,
   "userProfileInjectPreferences": 5,
   "userProfileInjectPatterns": 5,

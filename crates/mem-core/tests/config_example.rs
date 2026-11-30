@@ -71,6 +71,8 @@ struct ExampleFile {
     opencode_variant: Option<Value>,
     opencode_base_url: Option<String>,
     opencode_timeout_ms: Option<Value>,
+    user_profile_analysis_retry_attempts: Option<u32>,
+    user_profile_analysis_timeout_ms: Option<u32>,
     ai_session_retention_days: Option<u32>,
     web_server_enabled: Option<bool>,
     web_server_port: Option<u16>,
@@ -267,6 +269,23 @@ fn test_example_values_match_the_built_in_defaults() {
 }
 
 #[test]
+fn test_example_ships_the_two_keys_at_defaults() {
+    let after = load_in(
+        &common::unique_temp_dir("analysis-salve-keys"),
+        &example_text(),
+    )
+    .expect("the shipped example must load");
+    assert_eq!(
+        after.user_profile_analysis_retry_attempts, 1,
+        "the example ships the shipped default attempt count"
+    );
+    assert_eq!(
+        after.user_profile_analysis_timeout_ms, 300_000,
+        "the example ships the shipped default timeout"
+    );
+}
+
+#[test]
 fn test_guard_rejects_a_misspelled_key() {
     let text = example_text();
     let mutated = text.replace("\"maxMemories\":", "\"maxMemores\":");
@@ -336,8 +355,8 @@ fn test_every_shipped_key_exists_in_the_production_schema() {
     leaf_paths(&parsed, &mut Vec::new(), &mut paths);
     assert_eq!(
         paths.len(),
-        36,
-        "the example's leaf-key count changed (25 flat + 11 nested = 36) — update the census and the README table"
+        38,
+        "the example's leaf-key count changed (27 flat + 11 nested = 38) — update the census and the README table"
     );
 
     let home = common::unique_temp_dir("key-existence");

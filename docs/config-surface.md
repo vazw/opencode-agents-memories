@@ -1,6 +1,6 @@
 # Configuration Surface Census and Truth
 
-This document establishes the authoritative, rot-proof census of the configuration surface for `opencode-agents-memory` (resolving Issue 49 and Issue 63). It itemizes all 103 fields (87 `Config` fields comprising 80 leaf fields and 7 composite structures, plus 16 nested leaf fields across 7 sub-structures) defined in `crates/mem-core/src/config/schema.rs`.
+This document establishes the authoritative, rot-proof census of the configuration surface for `opencode-agents-memory` (resolving Issue 49 and Issue 63). It itemizes every field defined in `crates/mem-core/src/config/schema.rs`.
 
 A rot-guard integration test in `crates/mem-core/tests/config_census.rs` validates this file on every run, asserting that every schema field is accounted for in the census table under its qualified struct with a non-empty disposition and valid row schema.
 
@@ -23,8 +23,8 @@ The 6-key chat message surface controls chat-mode memory injection and capture b
 
 ## 2. Configuration Surface Census
 
-The table below itemizes all 103 schema fields:
-- `Config`: 87 fields (80 leaf fields + 7 composite structs)
+The table below itemizes every schema field:
+- `Config`: 89 fields (82 leaf fields + 7 composite structs)
 - `MemoryScope`: 1 leaf field
 - `Compaction`: 2 leaf fields
 - `ChatMessage`: 8 leaf fields
@@ -73,7 +73,7 @@ Row format: `| Struct | Field | Status | Reader / Disposition | Upstream Referen
 | Config | opencode_model | live | crates/mem-bridge/src/composition.rs:238 | example/opencode-mem/src/config.ts:364 |
 | Config | opencode_variant | live | crates/mem-bridge/src/engine.rs:1415 | example/opencode-mem/src/config.ts:365 |
 | Config | opencode_base_url | live | crates/mem-bridge/src/engine.rs:1412 | example/opencode-mem/src/config.ts:366 |
-| Config | opencode_timeout_ms | dead | mark inert (issue 128) | example/opencode-mem/src/config.ts:367 |
+| Config | opencode_timeout_ms | live | crates/mem-bridge/src/engine.rs:engine_host_provider | example/opencode-mem/src/config.ts:367 |
 | Config | auto_capture_provider_status | dead | mark inert (issue 128) | example/opencode-mem/src/services/auto-capture.ts |
 | Config | ai_session_retention_days | dead | mark inert (issue 39) | example/opencode-mem/src/config.ts:368 |
 | Config | web_server_enabled | live | crates/mem-web/src/settings.rs:27 | example/opencode-mem/src/config.ts:370 |
@@ -89,6 +89,8 @@ Row format: `| Struct | Field | Status | Reader / Disposition | Upstream Referen
 | Config | deduplication_enabled | live | src/main.rs:223 | example/opencode-mem/src/services/deduplication-service.ts:37 |
 | Config | deduplication_similarity_threshold | live | src/main.rs:224 | example/opencode-mem/src/services/deduplication-service.ts:38 |
 | Config | user_profile_analysis_interval | live | crates/mem-profile/src/profile_store.rs:102 | example/opencode-mem/src/services/user-profile.ts:40 |
+| Config | user_profile_analysis_retry_attempts | live | crates/mem-bridge/src/manual_provider.rs:build_learning_manual_provider | issue 179 (port addition) |
+| Config | user_profile_analysis_timeout_ms | live | crates/mem-bridge/src/manual_provider.rs:build_learning_manual_provider | issue 179 (port addition) |
 | Config | user_profile_max_context_bytes | dead | mark inert (issue 44) | example/opencode-mem/src/services/user-profile.ts:41 |
 | Config | user_profile_display_preferences | dead | mark inert (issue 44) | example/opencode-mem/src/services/user-profile.ts:42 |
 | Config | user_profile_display_patterns | dead | mark inert (issue 44) | example/opencode-mem/src/services/user-profile.ts:43 |
@@ -153,10 +155,10 @@ The initial design concerns audit (2026-10-25, concern C4) reported:
 
 Subsequent verification at `8023dd8` and through HEAD (`5432ee748c1f`) resolved and reconciled the arithmetic:
 1. **Schema Expansion**:
-   - `Config` defines **87 fields**: 80 scalar/option leaves and 7 composite nested structures (`memory`, `compaction`, `chat_message`, `episodic`, `feature_flags`, `sound_memory`, `promotion`).
+   - `Config` defines **89 fields**: 82 scalar/option leaves and 7 composite nested structures (`memory`, `compaction`, `chat_message`, `episodic`, `feature_flags`, `sound_memory`, `promotion`).
    - The +1 leaf additions were `allow_unguarded_open` (issue 45), live in `crates/mem-store/src/db.rs:286`, and `auto_cleanup_interval_seconds` (issue 41), live in `src/main.rs:189`.
    - The 7 nested structs define **16 leaf fields**: `MemoryScope` (1), `Compaction` (2), `ChatMessage` (8), `Episodic` (1), `FeatureFlags` (2), `SoundMemory` (1), `Promotion` (1).
-   - Total fields in schema and census: **103 fields** (96 leaf fields + 7 composite structures).
+   - Total fields in schema and census: **105 fields** (98 leaf fields + 7 composite structures).
 
 2. **10 Fields Landed Readers at `8023dd8`**:
    - `compaction.enabled` (`inject.rs:507`, issue 33)
@@ -175,17 +177,18 @@ Subsequent verification at `8023dd8` and through HEAD (`5432ee748c1f`) resolved 
    - `SoundMemory.raw_context_required` (`capture.rs:1271`), `FeatureFlags.promotion_pipeline` / `sound_memory` (`composition.rs:154, 268`), `Promotion.ttl_fallback_days` (`composition.rs:168`).
    - Live reader correction: `Episodic.consolidation_age_days` (`mem-episodic/src/consolidation.rs:84`) was misclassified as dead by a naive regex pass that missed local binding names; it has always been live.
    - Dedup attribution correction: `deduplication_enabled` and `deduplication_similarity_threshold` gate the manual maintenance endpoint (`crates/mem-web/src/api/maintenance.rs:245`) and are instantiated in `src/main.rs:223-224`.
+   - Live reader correction: `Config.opencode_timeout_ms` is consumed by `engine_host_provider` (`crates/mem-bridge/src/engine.rs:engine_host_provider`), which passes it as the native host call's timeout; it is no longer inert.
 
 4. **Current Status Partition at HEAD**:
-   - Total Schema Fields: **103** (87 `Config` + 16 nested)
-   - Total Leaf Fields: **96** (80 `Config` + 16 nested)
+   - Total Schema Fields: **105** (89 `Config` + 16 nested)
+   - Total Leaf Fields: **98** (82 `Config` + 16 nested)
    - Composite Structures: **7** (all live in composition / schema initialization)
-   - Live Leaf Fields: **77** (62 `Config` + 15 nested)
-   - Dead Leaf Fields: **19** (18 `Config` + 1 `MemoryScope`)
-   - Every one of the 19 dead leaf fields has exactly one disposition: `mark inert (issue <N>)`.
+   - Live Leaf Fields: **80** (65 `Config` + 15 nested)
+   - Dead Leaf Fields: **18** (17 `Config` + 1 `MemoryScope`)
+   - Every one of the 18 dead leaf fields has exactly one disposition: `mark inert (issue <N>)`.
 
 ### 3.2 Dead Field Dispositions and Itemized Forward Declarations
-The 19 dead leaf fields break down into three explicit categories:
+The 18 dead leaf fields break down into three explicit categories:
 1. **Dead Upstream Too (5 fields)**:
    - `Config.max_profile_items`: parsed and never read in upstream `example/opencode-mem/src/config.ts:337`; issue 44.9 explicitly ruled it stays unwired. Disposition: `mark inert (issue 44)`.
    - `Config.user_profile_max_context_bytes`: upstream `services/user-profile.ts` defines but never reads. Disposition: `mark inert (issue 44)`.
@@ -200,13 +203,12 @@ The 19 dead leaf fields break down into three explicit categories:
    - `Config.show_user_profile_toasts`: UI toast notification flag (issue 20). Disposition: `mark inert (issue 20)`.
    - `Config.show_error_toasts`: UI toast notification flag (issue 20). Disposition: `mark inert (issue 20)`.
 
-3. **Inert Engine Knobs Deferred to Issue 128 (9 fields)**:
+3. **Inert Engine Knobs Deferred to Issue 128 (8 fields)**:
    - `Config.auto_capture_max_iterations`: upstream iteration cap unused in Rust state machine. Disposition: `mark inert (issue 128)`.
    - `Config.auto_capture_iteration_timeout`: upstream timeout unused in Rust task loop. Disposition: `mark inert (issue 128)`.
    - `Config.auto_capture_language`: capture prompt language override currently hardcoded to system prompt. Disposition: `mark inert (issue 128)`.
    - `Config.memory_temperature`: remote model temperature override unplumbed to LLM client. Disposition: `mark inert (issue 128)`.
    - `Config.memory_extra_params`: extra payload values unplumbed to LLM client. Disposition: `mark inert (issue 128)`.
-   - `Config.opencode_timeout_ms`: timeout override unplumbed to HTTP client. Disposition: `mark inert (issue 128)`.
    - `Config.auto_capture_provider_status`: status enum override unused. Disposition: `mark inert (issue 128)`.
    - `Config.auto_update`: self-update disabled in containerized Rust engine (ADR-0007 / issue 27). Disposition: `mark inert (issue 27)`.
    - `MemoryScope.default_scope`: default scope fallback unused (issue 128). Disposition: `mark inert (issue 128)`.
@@ -225,7 +227,7 @@ A naive text/grep census over field names is demonstrably inaccurate:
   - `ChatMessage.filter_injected_prompts` and `injection_markers` bound through destructuring in `crates/mem-ai/src/privacy/layer.rs:74-77`.
 
 ### 4.2 AST Call Site Verification
-All 103 fields have been audited against the Rust compiler AST call graph and hand-verified across all 12 crates in the workspace. The error rate of the census table above on hand-checked AST call sites is **0.0%**.
+All fields have been audited against the Rust compiler AST call graph and hand-verified across all 12 crates in the workspace. The error rate of the census table above on hand-checked AST call sites is **0.0%**.
 
 ---
 

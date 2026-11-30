@@ -2,19 +2,24 @@
 //! `src/services/ai/validators/user-profile-validator.ts` plus the PRD's
 //! net-new trait-content bounds (R8).
 //!
-//! Every upstream error sentence is reproduced byte-for-byte. R8 adds a trait
-//! *type* enum ([`TraitType`]) and a 3–500 **character** content bound, both
-//! enforced inside [`UserProfileValidator::validate`] — so a provider payload
-//! that violates them is rejected before any merge — and at
-//! [`validate_analysis_value`], which turns a payload fault into a
-//! [`ProfileError::Payload`] (never carrying a provider message). The round
-//! falls back on it only when it came from the native arm and an external
-//! provider exists.
+//! [`UserProfileValidator::validate`] reproduces every upstream error sentence
+//! byte-for-byte. R8 adds a trait *type* enum ([`TraitType`]) and a 3–500
+//! **character** content bound, both enforced inside `validate` — so a provider
+//! payload that violates them is rejected before any merge.
 //!
-//! The validator is **total**: untrusted model output can never panic it, and
-//! a rejected payload yields no `data`, so nothing downstream can be rewritten
-//! from a partially parsed response.
+//! [`validate_analysis_value`] is **not** a port: it is a deliberate divergence
+//! (issue 179). Upstream rejects the whole response on one bad item; that
+//! discards five valid siblings and re-selects the same prompts forever. Here a
+//! per-item rule pass drops only the offending item into [`ValidatedAnalysis::dropped`]
+//! and keeps the rest. The payload's *shape* faults (non-object, array, empty
+//! object, a null top-level member, a section that is not an array) still fail
+//! the whole value as a [`ProfileError::Payload`] — there is no item to keep in
+//! those cases, and that is the one fault the round's native→external fallback
+//! exists for.
+//!
+//! Both functions are **total**: untrusted model output can never panic them.
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::ProfileError;
@@ -95,30 +100,61 @@ pub fn clamp_trait_description(description: &str) -> String {
     }
 }
 
-/// The stored-profile sanitiser: drops items below `TRAIT_MIN_CHARS`, clamps
-/// items above `TRAIT_MAX_CHARS`, leaves every other field untouched.
-/// Idempotent over `ProfileData`.
+/// The stored-profile sanitiser: the **ceiling** half of the validator's bound.
 ///
-/// The bound covers the three validator-governed kinds only: `learning_paths`,
-/// `steps` and `evidence` carry no bound to reuse (accepted limit).
+/// Every prompt-rendered string is clamped to `TRAIT_MAX_CHARS` — the three
+/// category `description`s, each workflow `steps[]` entry, each `evidence[]`
+/// entry, and each learning path's `topic`/`description`. Nothing is deleted
+/// and there is no floor: a short item is persisted and rendered verbatim
+/// (issue 179 — the writer is not the place to judge content). Every other
+/// field is untouched, including `extra` maps and `centroid`/`anchor`.
+/// Idempotent over `ProfileData`.
 pub fn sanitize_profile_data(data: &ProfileData) -> ProfileData {
-    fn sanitize(items: &[ProfileItem]) -> Vec<ProfileItem> {
+    fn clamp_items(items: &[ProfileItem]) -> Vec<ProfileItem> {
         items
             .iter()
-            .filter(|item| item.description.chars().count() >= TRAIT_MIN_CHARS)
             .map(|item| {
                 let mut item = item.clone();
                 item.description = clamp_trait_description(&item.description);
+                if let Some(steps) = item.steps.as_mut() {
+                    for step in steps {
+                        *step = clamp_trait_description(step);
+                    }
+                }
+                if let Some(evidence) = item.evidence.as_mut() {
+                    for entry in evidence {
+                        *entry = clamp_trait_description(entry);
+                    }
+                }
                 item
             })
             .collect()
     }
 
     ProfileData {
-        preferences: sanitize(&data.preferences),
-        patterns: sanitize(&data.patterns),
-        workflows: sanitize(&data.workflows),
-        learning_paths: data.learning_paths.clone(),
+        preferences: clamp_items(&data.preferences),
+        patterns: clamp_items(&data.patterns),
+        workflows: clamp_items(&data.workflows),
+        learning_paths: data.learning_paths.as_ref().map(|paths| {
+            paths
+                .iter()
+                .map(|path| {
+                    let Some(fields) = path.as_object() else {
+                        return path.clone();
+                    };
+                    let mut fields = fields.clone();
+                    for key in ["topic", "description"] {
+                        if let Some(Value::String(text)) = fields.get(key) {
+                            fields.insert(
+                                key.to_owned(),
+                                Value::String(clamp_trait_description(text)),
+                            );
+                        }
+                    }
+                    Value::Object(fields)
+                })
+                .collect()
+        }),
     }
 }
 
@@ -317,23 +353,258 @@ fn is_non_empty_string(value: Option<&Value>) -> bool {
         .is_some_and(|text| !text.is_empty())
 }
 
-/// Validates one provider payload and hands back the three category updates.
+/// One model-authored item the salve refused, as a stable `(field, rule)` pair.
 ///
-/// A payload fault is [`ProfileError::Payload`]: it is not a provider message,
-/// and the round falls back on it only when the native arm produced it and an
-/// external provider is configured.
-pub fn validate_analysis_value(value: &Value) -> Result<ProfileUpdates, ProfileError> {
-    let result = UserProfileValidator::validate(value);
-    if !result.valid {
-        return Err(ProfileError::Payload(result.errors.join("; ")));
+/// `field` is the dotted path with **no** item index (`preferences.description`,
+/// `workflows.steps[]`); `rule` names the check that failed. The type is
+/// serialized into an engine event, so it is content-free by construction: it
+/// can never carry a description, category, evidence string or raw index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DroppedItem {
+    pub field: &'static str,
+    pub rule: &'static str,
+}
+
+/// What one analysis payload yields: the accepted updates plus what the
+/// per-item salve refused.
+///
+/// The round consumes both halves at once, which is why this is a struct and
+/// not a new [`ProfileError`] variant: an error arm cannot carry the accepted
+/// updates, so every caller would have to treat a "successful error" specially.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedAnalysis {
+    pub updates: ProfileUpdates,
+    /// Empty when every item passed.
+    pub dropped: Vec<DroppedItem>,
+}
+
+/// Validates one provider payload and hands back the accepted updates plus the
+/// items the salve refused.
+///
+/// Deliberate divergence from upstream (issue 179): one out-of-bounds item
+/// drops that item only, never the batch. A **shape** fault — non-object,
+/// array, empty object, a null top-level member, a section that is not an array
+/// — is still [`ProfileError::Payload`], and is the only fault that keeps the
+/// round's native→external fallback: there is no item to keep and no single
+/// field to drop, so the reply as a whole is unusable.
+///
+/// Sections are always `Some(… )` (an absent section is `Some(vec![])`), so a
+/// dropped item is represented only in [`ValidatedAnalysis::dropped`] and never
+/// as `None`.
+pub fn validate_analysis_value(value: &Value) -> Result<ValidatedAnalysis, ProfileError> {
+    let Some(object) = value.as_object() else {
+        let sentence = if value.is_array() {
+            "Response cannot be an array"
+        } else {
+            "Response is not an object"
+        };
+        return Err(ProfileError::Payload(sentence.to_string()));
+    };
+    if object.is_empty() {
+        return Err(ProfileError::Payload(
+            "Response object is empty".to_string(),
+        ));
     }
-    let data = result.data.unwrap_or_default();
-    // Upstream `if (data.preferences)`: an absent section is an empty one.
-    Ok(ProfileUpdates {
-        preferences: Some(data.preferences),
-        patterns: Some(data.patterns),
-        workflows: Some(data.workflows),
+    let nulls: Vec<String> = object
+        .iter()
+        .filter(|(_, member)| member.is_null())
+        .map(|(key, _)| format!("Field '{key}' is null or undefined"))
+        .collect();
+    if !nulls.is_empty() {
+        return Err(ProfileError::Payload(nulls.join("; ")));
+    }
+
+    let mut dropped = Vec::new();
+    let preferences = salvage_section(object.get("preferences"), "preferences", &mut dropped)?;
+    let patterns = salvage_section(object.get("patterns"), "patterns", &mut dropped)?;
+    let workflows = salvage_section(object.get("workflows"), "workflows", &mut dropped)?;
+    Ok(ValidatedAnalysis {
+        updates: ProfileUpdates {
+            preferences: Some(preferences),
+            patterns: Some(patterns),
+            workflows: Some(workflows),
+        },
+        dropped,
     })
+}
+
+/// One section's per-item pass: structure is the caller's, shape is this
+/// function's.
+///
+/// A section that is present but not an array is a shape fault (the whole
+/// reply); an element that is not an object, breaks a rule, or will not
+/// deserialize is one dropped item.
+fn salvage_section(
+    raw: Option<&Value>,
+    section: &'static str,
+    dropped: &mut Vec<DroppedItem>,
+) -> Result<Vec<ProfileItem>, ProfileError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(ProfileError::Payload(format!("{section} must be an array")));
+    };
+    let mut kept = Vec::new();
+    for item in items {
+        let Some(fields) = item.as_object() else {
+            dropped.push(DroppedItem {
+                field: section,
+                rule: "not_object",
+            });
+            continue;
+        };
+        if let Some(broken) = first_broken_rule(section, fields) {
+            dropped.push(broken);
+            continue;
+        }
+        // The rules cover every bound the validator knows; a remaining
+        // deserialization fault (an unmodelled field of the wrong type) is
+        // still an item-level fault, so it drops that item alone.
+        match serde_json::from_value::<ProfileItem>(item.clone()) {
+            Ok(kept_item) => kept.push(kept_item),
+            Err(_) => dropped.push(DroppedItem {
+                field: section,
+                rule: "not_parseable",
+            }),
+        }
+    }
+    Ok(kept)
+}
+
+/// The first rule `fields` breaks, in the rule table's order.
+fn first_broken_rule(
+    section: &'static str,
+    fields: &serde_json::Map<String, Value>,
+) -> Option<DroppedItem> {
+    match section {
+        "workflows" => {
+            if let Some(broken) = description_rule(fields, "workflows") {
+                return Some(broken);
+            }
+            match fields.get("steps") {
+                Some(Value::Array(entries)) => {
+                    if entries.is_empty() {
+                        return Some(DroppedItem {
+                            field: "workflows.steps",
+                            rule: "empty",
+                        });
+                    }
+                    if entries.iter().any(is_over_bound) {
+                        return Some(DroppedItem {
+                            field: "workflows.steps[]",
+                            rule: "too_long",
+                        });
+                    }
+                }
+                _ => {
+                    return Some(DroppedItem {
+                        field: "workflows.steps",
+                        rule: "not_array",
+                    });
+                }
+            }
+            None
+        }
+        "patterns" => {
+            if !is_non_empty_string(fields.get("category")) {
+                return Some(DroppedItem {
+                    field: "patterns.category",
+                    rule: "missing",
+                });
+            }
+            description_rule(fields, "patterns")
+        }
+        _ => {
+            if !is_non_empty_string(fields.get("category")) {
+                return Some(DroppedItem {
+                    field: "preferences.category",
+                    rule: "missing",
+                });
+            }
+            if let Some(broken) = description_rule(fields, "preferences") {
+                return Some(broken);
+            }
+            let confidence_valid = fields
+                .get("confidence")
+                .and_then(Value::as_f64)
+                .is_some_and(|confidence| {
+                    (0.0..=USER_PROFILE_LLM_CONFIDENCE_MAX).contains(&confidence)
+                });
+            if !confidence_valid {
+                return Some(DroppedItem {
+                    field: "preferences.confidence",
+                    rule: "out_of_range",
+                });
+            }
+            match fields.get("evidence") {
+                Some(Value::Array(entries)) => {
+                    if entries.is_empty() {
+                        return Some(DroppedItem {
+                            field: "preferences.evidence",
+                            rule: "empty",
+                        });
+                    }
+                    if entries.iter().any(is_over_bound) {
+                        return Some(DroppedItem {
+                            field: "preferences.evidence[]",
+                            rule: "too_long",
+                        });
+                    }
+                }
+                _ => {
+                    return Some(DroppedItem {
+                        field: "preferences.evidence",
+                        rule: "not_array",
+                    });
+                }
+            }
+            None
+        }
+    }
+}
+
+/// One item's description presence (upstream's falsy = missing) then the R8
+/// bounds.
+fn description_rule(
+    fields: &serde_json::Map<String, Value>,
+    section: &'static str,
+) -> Option<DroppedItem> {
+    let field = match section {
+        "patterns" => "patterns.description",
+        "workflows" => "workflows.description",
+        _ => "preferences.description",
+    };
+    match fields.get("description").and_then(Value::as_str) {
+        Some(description) if !description.is_empty() => {
+            let length = description.chars().count();
+            if length < TRAIT_MIN_CHARS {
+                Some(DroppedItem {
+                    field,
+                    rule: "too_short",
+                })
+            } else if length > TRAIT_MAX_CHARS {
+                Some(DroppedItem {
+                    field,
+                    rule: "too_long",
+                })
+            } else {
+                None
+            }
+        }
+        _ => Some(DroppedItem {
+            field,
+            rule: "missing",
+        }),
+    }
+}
+
+/// A `steps[]` / `evidence[]` element over the ceiling (non-strings are left to
+/// the deserialization pass).
+fn is_over_bound(entry: &Value) -> bool {
+    entry
+        .as_str()
+        .is_some_and(|text| text.chars().count() > TRAIT_MAX_CHARS)
 }
 
 /// Upstream `shouldRunAutomaticProfileCleanup` L15-27.

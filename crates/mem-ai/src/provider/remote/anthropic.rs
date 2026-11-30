@@ -79,7 +79,9 @@ pub(crate) fn build_inner(
     resolver: Arc<dyn SecretResolver>,
     transport: Arc<dyn HttpTransport>,
 ) -> ProviderInner {
-    let client = Arc::new(RemoteHttpClient::new(provider, transport, resolver));
+    let client = Arc::new(
+        RemoteHttpClient::new(provider, transport, resolver).with_retry(config.retry_policy()),
+    );
     inner_with_client(provider, config, client)
 }
 

@@ -15,8 +15,8 @@
 //!   `(ProfileData, now_millis, ProfileRenderCaps)` only; no wall clock, no
 //!   store, no I/O.
 //! - **One escaping funnel:** [`escape_profile_text`] is the only path from a
-//!   profile-derived string into the block; it sanitizes (newlines collapse,
-//!   trim) BEFORE it escapes.
+//!   profile-derived string into the block; it clamps (newlines collapse, trim,
+//!   `TRAIT_MAX_CHARS` ceiling) BEFORE it escapes.
 //! - **Total order:** every ranked section is totally ordered, so identical
 //!   input yields identical bytes; learning paths stay input-ordered, as
 //!   upstream.
@@ -42,6 +42,7 @@ use serde_json::Value as JsonValue;
 
 use crate::decay::MILLIS_PER_DAY;
 use crate::profile_store::{ProfileData, ProfileItem};
+use crate::validation::clamp_trait_description;
 
 /// The block's opening tag (upstream injects the text between the tags).
 pub const PROFILE_BLOCK_OPEN: &str = "<user_profile>";
@@ -112,16 +113,16 @@ fn usize_from(value: u32) -> usize {
 /// the escaping. A per-call-site helper is exactly how two of the three forge
 /// paths get missed.
 ///
-/// `\n`/`\r` collapse to spaces and the result is trimmed BEFORE the three
-/// escapes (so a description cannot manufacture a section header), and the
-/// escape order is load-bearing: `&` first, so an input `&lt;` becomes
-/// `&amp;lt;` (and not the other way round), and `>` last, so nothing
-/// re-escapes the `&amp;`/`&lt;` this function has just produced.
+/// `\n`/`\r` collapse to spaces and the result is trimmed and clamped to
+/// [`TRAIT_MAX_CHARS`] BEFORE the three escapes (so a description cannot
+/// manufacture a section header, and no rendered value can exceed the same
+/// ceiling the validator enforces), and the escape order is load-bearing: `&`
+/// first, so an input `&lt;` becomes `&amp;lt;` (and not the other way round),
+/// and `>` last, so nothing re-escapes the `&amp;`/`&lt;` this function has just
+/// produced.
 pub fn escape_profile_text(value: &str) -> String {
-    value
-        .replace('\n', " ")
-        .replace('\r', "")
-        .trim()
+    let collapsed = value.replace('\n', " ").replace('\r', "");
+    clamp_trait_description(collapsed.trim())
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

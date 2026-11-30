@@ -11,7 +11,7 @@
 //! - `test_create_profile_never_persists_an_over_bound_description` (row 1)
 //! - `test_a_multibyte_description_is_clamped_by_characters_not_bytes` (row 2)
 //! - `test_update_profile_never_persists_an_over_bound_description` (row 3)
-//! - `test_a_below_floor_description_is_not_persisted` (row 4)
+//! - `test_a_below_floor_description_is_persisted_verbatim` (row 4)
 //! - `test_a_bounded_profile_round_trips_byte_identical` (row 5, guard)
 
 mod common;
@@ -209,7 +209,7 @@ async fn test_update_profile_never_persists_an_over_bound_description() {
 }
 
 #[tokio::test]
-async fn test_a_below_floor_description_is_not_persisted() {
+async fn test_a_below_floor_description_is_persisted_verbatim() {
     let dir = common::temp_dir("pd-bound-floor");
     let store = make_store(&dir);
 
@@ -226,10 +226,15 @@ async fn test_a_below_floor_description_is_not_persisted() {
         .expect("create the profile");
 
     let stored = stored(&store).await;
-    assert!(
-        stored.patterns.is_empty(),
-        "a below-floor description is dropped, not truncated: {:?}",
+    assert_eq!(
+        stored.patterns.len(),
+        1,
+        "a below-floor description is persisted, never dropped: {:?}",
         stored.patterns
+    );
+    assert_eq!(
+        stored.patterns[0].description, "ab",
+        "a below-floor description is written and read back byte-identical"
     );
     assert_eq!(
         stored.preferences[0].description, "keep me",

@@ -1486,6 +1486,7 @@ pub fn engine_host_provider(
             probe,
             clock,
             transport,
+            timeout_ms: config.opencode_timeout_ms,
         },
     ))
 }

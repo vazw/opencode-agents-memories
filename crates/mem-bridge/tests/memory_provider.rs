@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use common::TestDir;
 use mem_ai::provider::remote::plumbing::DEFAULT_TIMEOUT;
 use mem_ai::provider::{
-    BoxFuture, CompletionRequest, HttpRequest, HttpResponse, HttpTransport, ProviderConfig,
-    ProviderError, RemoteProviderConfig,
+    AiProviderStructured, BoxFuture, CompletionRequest, HttpRequest, HttpResponse, HttpTransport,
+    ProviderConfig, ProviderError, ProviderRegistry, RemoteProviderConfig, StaticSecretResolver,
 };
 use mem_bridge::host_endpoint::ProcessClock;
 use mem_bridge::host_provider::{HostResolverDeps, LazyHostProvider};
@@ -145,6 +145,7 @@ fn host_provider(state: &Path) -> Arc<LazyHostProvider> {
         probe: Arc::new(HostProbe),
         clock: Arc::new(HostClock),
         transport: Arc::new(UnusedTransport),
+        timeout_ms: 90_000,
     }))
 }
 
@@ -675,4 +676,248 @@ fn test_every_memory_provider_maps_to_a_typed_config() {
     }
     assert_eq!(MEMORY_API_KEY_REF, "memoryApiKey");
     let _: ProviderConfig = provider_config(MemoryProvider::OpenAiChat, remote);
+}
+
+// ---------------------------------------------------------------------------
+// Issue 179 Step 6: the analysis round's attempt budget reaches the wire.
+// ---------------------------------------------------------------------------
+
+/// The stub endpoint every retry fixture carries: the adapters resolve the
+/// endpoint BEFORE the transport, so an empty base URL reads as zero calls and
+/// would redden correct code.
+const STUB_URL: &str = "http://stub.invalid/v1";
+
+/// Answers every request with one fixed status and counts the attempts.
+struct StatusTransport {
+    status: u16,
+    attempts: Mutex<usize>,
+}
+
+impl StatusTransport {
+    fn always(status: u16) -> Arc<Self> {
+        Arc::new(Self {
+            status,
+            attempts: Mutex::new(0),
+        })
+    }
+
+    fn attempts(&self) -> usize {
+        *self.attempts.lock().expect("attempts lock")
+    }
+}
+
+impl HttpTransport for StatusTransport {
+    fn send(
+        &self,
+        _request: HttpRequest,
+    ) -> BoxFuture<'static, Result<HttpResponse, ProviderError>> {
+        *self.attempts.lock().expect("attempts lock") += 1;
+        let status = self.status;
+        Box::pin(std::future::ready(Ok(HttpResponse {
+            status,
+            body: "{}".to_owned(),
+        })))
+    }
+}
+
+/// 503 on the first attempt, an OpenAI-shaped 200 on every one after.
+struct FlakyTransport {
+    attempts: Mutex<usize>,
+}
+
+impl FlakyTransport {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            attempts: Mutex::new(0),
+        })
+    }
+
+    fn attempts(&self) -> usize {
+        *self.attempts.lock().expect("attempts lock")
+    }
+}
+
+impl HttpTransport for FlakyTransport {
+    fn send(
+        &self,
+        _request: HttpRequest,
+    ) -> BoxFuture<'static, Result<HttpResponse, ProviderError>> {
+        let mut attempts = self.attempts.lock().expect("attempts lock");
+        *attempts += 1;
+        let first = *attempts == 1;
+        drop(attempts);
+        Box::pin(std::future::ready(Ok(if first {
+            HttpResponse {
+                status: 503,
+                body: String::new(),
+            }
+        } else {
+            HttpResponse {
+                status: 200,
+                body: r#"{"choices":[{"message":{"content":"{}"}}]}"#.to_owned(),
+            }
+        })))
+    }
+}
+
+fn structured_over(
+    kind: MemoryProvider,
+    model: &str,
+    retry_attempts: u32,
+    transport: Arc<dyn HttpTransport>,
+) -> Arc<dyn AiProviderStructured> {
+    let remote = RemoteProviderConfig {
+        model: model.to_owned(),
+        base_url: STUB_URL.to_owned(),
+        retry_attempts,
+        ..RemoteProviderConfig::default()
+    };
+    let mut registry = ProviderRegistry::new(Arc::new(StaticSecretResolver::new()));
+    registry.register_builtin_with(transport);
+    registry
+        .create_structured(&provider_config(kind, remote))
+        .expect("the kind builds over the stub transport")
+}
+
+/// The bare default carries the capture-parity budget (3), and an adapter that
+/// never hears about `retry_attempts` still makes exactly three attempts.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_remote_provider_config_defaults_to_three_attempts() {
+    assert_eq!(
+        RemoteProviderConfig::default().retry_attempts,
+        3,
+        "capture parity: the default budget is three attempts"
+    );
+
+    let transport = StatusTransport::always(503);
+    let provider = structured_over(MemoryProvider::OpenAiChat, "m", 3, transport.clone());
+    let _ = provider
+        .complete_structured(
+            CompletionRequest::new("m"),
+            serde_json::json!({ "type": "object" }),
+        )
+        .await;
+    assert_eq!(
+        transport.attempts(),
+        3,
+        "an always-503 endpoint is tried exactly three times"
+    );
+}
+
+/// Six reachable kinds, four construction sites: a kind whose site omitted
+/// `.with_retry` makes one call where two were asked for.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_every_threaded_adapter_honors_configured_retry_attempts() {
+    // `orcarouter` rejects any model without a `/` BEFORE the transport, and
+    // every kind resolves its endpoint before the transport too — so both
+    // literals are load-bearing, not decoration.
+    let kinds = [
+        (MemoryProvider::OpenAiChat, "m"),
+        (MemoryProvider::OpenAiResponses, "m"),
+        (MemoryProvider::Anthropic, "m"),
+        (MemoryProvider::Minimax, "m"),
+        (MemoryProvider::AtlasCloud, "m"),
+        (MemoryProvider::OrcaRouter, "orcarouter/auto"),
+    ];
+    for (kind, model) in kinds {
+        for attempts in 1..=2u32 {
+            let transport = StatusTransport::always(503);
+            let provider = structured_over(kind, model, attempts, transport.clone());
+            let result = provider
+                .complete_structured(
+                    CompletionRequest::new(model),
+                    serde_json::json!({ "type": "object" }),
+                )
+                .await;
+            assert_eq!(
+                transport.attempts(),
+                attempts as usize,
+                "{kind:?} with retry_attempts={attempts} must make exactly that many calls"
+            );
+            if attempts == 1 {
+                assert!(
+                    result.is_err(),
+                    "{kind:?}: one attempt against 503 must fail"
+                );
+            }
+        }
+    }
+}
+
+/// The learner's configured budget reaches the transport: one attempt fails,
+/// two succeed on the second call.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_retry_attempts_reach_the_learning_provider() {
+    let body = MANUAL_ONLY.replace(
+        "\"memoryApiKey\"",
+        "\"userProfileAnalysisRetryAttempts\": 1,\n  \"memoryApiKey\"",
+    );
+    let home = TestDir::new("memory-provider-learning-retry-1-home");
+    let config = load_config(home.path(), &body, &[]);
+    let transport = FlakyTransport::new();
+    let provider = build_learning_manual_provider(&config, transport.clone())
+        .expect("the block builds")
+        .expect("the block is configured");
+    let result = provider
+        .complete_structured(
+            CompletionRequest::new(MEMORY_MODEL),
+            serde_json::json!({ "type": "object" }),
+        )
+        .await;
+    assert_eq!(
+        transport.attempts(),
+        1,
+        "one attempt means the 503 is not retried"
+    );
+    assert!(result.is_err(), "one attempt against 503 must fail");
+
+    let body = MANUAL_ONLY.replace(
+        "\"memoryApiKey\"",
+        "\"userProfileAnalysisRetryAttempts\": 2,\n  \"memoryApiKey\"",
+    );
+    let home = TestDir::new("memory-provider-learning-retry-2-home");
+    let config = load_config(home.path(), &body, &[]);
+    let transport = FlakyTransport::new();
+    let provider = build_learning_manual_provider(&config, transport.clone())
+        .expect("the block builds")
+        .expect("the block is configured");
+    let _ = provider
+        .complete_structured(
+            CompletionRequest::new(MEMORY_MODEL),
+            serde_json::json!({ "type": "object" }),
+        )
+        .await;
+    assert_eq!(
+        transport.attempts(),
+        2,
+        "two attempts ride the second call to the 200"
+    );
+}
+
+/// The configured timeout, not the shipped constant, is the learner's budget.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_configured_analysis_timeout_reaches_the_manual_transport() {
+    let body = MANUAL_ONLY.replace(
+        "\"memoryApiKey\"",
+        "\"userProfileAnalysisTimeoutMs\": 250000,\n  \"memoryApiKey\"",
+    );
+    let home = TestDir::new("memory-provider-learning-timeout-home");
+    let config = load_config(home.path(), &body, &[]);
+    let transport = RecordingTransport::new();
+    let provider = build_learning_manual_provider(&config, transport.clone())
+        .expect("the block builds")
+        .expect("the block is configured");
+    let _ = provider
+        .complete_structured(
+            CompletionRequest::new(MEMORY_MODEL),
+            serde_json::json!({ "type": "object" }),
+        )
+        .await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].timeout,
+        std::time::Duration::from_millis(250_000),
+        "the configured analysis timeout is the per-attempt budget"
+    );
 }

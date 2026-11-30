@@ -12,6 +12,7 @@
 //! never caches a failure.
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use mem_core::env::EnvSource;
 use mem_core::logging::log;
@@ -52,6 +53,8 @@ pub struct HostResolverDeps {
     pub clock: Arc<dyn ProcessClock>,
     /// The host transport every resolved provider dials through.
     pub transport: Arc<dyn HostTransport>,
+    /// `opencodeTimeoutMs`: the request budget of every native host call.
+    pub timeout_ms: u64,
 }
 
 struct LazyState {
@@ -112,7 +115,7 @@ impl LazyHostProvider {
                 model: wiring.model_id.clone(),
                 authorization: wiring.authorization,
                 variant: deps.variant.clone(),
-                ..Default::default()
+                timeout: Duration::from_millis(deps.timeout_ms),
             },
             deps.transport.clone(),
         ));

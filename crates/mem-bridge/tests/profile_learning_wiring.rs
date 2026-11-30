@@ -202,12 +202,12 @@ enum Failure {
     InvalidJson,
     /// Answers each batch with the marker of its single prompt (T1 only).
     PromptMarker,
-    /// A native reply missing `confidence` and `evidence` on its one
-    /// preference (two validation errors).
+    /// A native reply whose `preferences` member is not an array (one
+    /// structural sentence: the reply as a whole is unusable).
     SchemaIncomplete,
-    /// A native reply whose one preference has a 501-char description (one
-    /// validation error).
-    OverlongDescription,
+    /// A native reply whose `preferences` member is null (one structural
+    /// sentence naming the member).
+    NullMember,
 }
 
 /// A gateway that counts native calls and optionally parks inside one.
@@ -295,11 +295,11 @@ impl SpyGateway {
         })
     }
 
-    fn overlong_description() -> Arc<Self> {
+    fn null_member() -> Arc<Self> {
         Arc::new(Self {
             native_calls: AtomicUsize::new(0),
             canary_calls: AtomicUsize::new(0),
-            failure: Failure::OverlongDescription,
+            failure: Failure::NullMember,
             entered: None,
             release: None,
         })
@@ -339,26 +339,18 @@ fn marker_reply(prompts: &[UserPrompt]) -> Result<String, AnalysisError> {
 /// exactly two validation sentences, the first about `confidence`.
 fn schema_incomplete_reply() -> String {
     json!({
-        "preferences": [{
-            "category": "workflow",
-            "description": "Iterates a plan through numbered revisions",
-        }],
+        "preferences": 5,
         "patterns": [],
         "workflows": []
     })
     .to_string()
 }
 
-/// A native reply whose one preference has a 501-char description (over the
-/// 500 bound, at least the 3-char floor): exactly one validation sentence.
-fn overlong_description_reply() -> String {
+/// A native reply with a null top-level member: exactly one structural
+/// sentence (`Field 'preferences' is null or undefined`).
+fn null_member_reply() -> String {
     json!({
-        "preferences": [{
-            "category": "workflow",
-            "description": "x".repeat(501),
-            "confidence": 0.5,
-            "evidence": ["synthetic evidence"]
-        }],
+        "preferences": null,
         "patterns": [],
         "workflows": []
     })
@@ -392,7 +384,7 @@ impl AnalysisGateway for SpyGateway {
                 }
                 Failure::InvalidJson => Ok("not json".to_string()),
                 Failure::SchemaIncomplete => Ok(schema_incomplete_reply()),
-                Failure::OverlongDescription => Ok(overlong_description_reply()),
+                Failure::NullMember => Ok(null_member_reply()),
                 Failure::PromptMarker => marker_reply(&context.prompts),
                 Failure::None => {
                     Ok(r#"{"preferences":[],"patterns":[],"workflows":[]}"#.to_string())
@@ -1632,19 +1624,13 @@ async fn test_analysis_failure_event_carries_provider_and_kind_only() {
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
 async fn test_payload_failure_event_carries_error_count_and_first_field_path() {
-    // Two payload faults, two `(errors, first)` pairs: a hardcoded pair cannot
-    // satisfy both, and the full validation message never reaches the sink.
+    // Two structural payload faults, two `(errors, first)` pairs: a hardcoded
+    // pair cannot satisfy both, and the full validation message never reaches
+    // the sink. Item-level faults no longer fail the round (issue 179): the
+    // salve refuses them alone and the round completes.
     for (gateway, expected_errors, expected_first) in [
-        (
-            SpyGateway::schema_incomplete(),
-            2,
-            "preferences[0].confidence",
-        ),
-        (
-            SpyGateway::overlong_description(),
-            1,
-            "preferences[0].description",
-        ),
+        (SpyGateway::schema_incomplete(), 1, "preferences"),
+        (SpyGateway::null_member(), 1, "Field"),
     ] {
         let dir = common::TestDir::new("profile-learning-payload-detail");
         let sink = Arc::new(SpySink::default());
@@ -1674,7 +1660,8 @@ async fn test_payload_failure_event_carries_error_count_and_first_field_path() {
             "the detail carries the count and the leading field path only"
         );
         assert!(
-            !sink.all_text().contains("must be"),
+            !sink.all_text().contains("must be an array")
+                && !sink.all_text().contains("null or undefined"),
             "the full validation message never enters the event"
         );
     }

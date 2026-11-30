@@ -6,9 +6,11 @@ mod normalize;
 mod schema;
 
 pub use normalize::{
-    DEFAULT_INJECTION_MARKERS, OPENCODE_TIMEOUT_MS_DEFAULT, OPENCODE_TIMEOUT_MS_MAX,
+    DEFAULT_INJECTION_MARKERS, DEFAULT_USER_PROFILE_ANALYSIS_RETRY_ATTEMPTS,
+    DEFAULT_USER_PROFILE_ANALYSIS_TIMEOUT_MS, OPENCODE_TIMEOUT_MS_DEFAULT, OPENCODE_TIMEOUT_MS_MAX,
     OPENCODE_TIMEOUT_MS_MIN, OPENCODE_TIMEOUT_OUTER_MARGIN_MS, QWEN3_EMBEDDING_QUERY_PREFIX,
     embedding_dimensions_for_model, embedding_model_preset, expand_path,
+    normalize_analysis_retry_attempts, normalize_analysis_timeout_ms,
     normalize_auto_capture_max_context_bytes, normalize_auto_cleanup_interval,
     normalize_auto_cleanup_retention_days, normalize_embedding_dimensions,
     normalize_embedding_dtype, normalize_embedding_max_tokens,
@@ -518,6 +520,12 @@ impl Config {
             user_profile_analysis_interval: file
                 .user_profile_analysis_interval
                 .unwrap_or(DEFAULTS.user_profile_analysis_interval),
+            user_profile_analysis_retry_attempts: normalize_analysis_retry_attempts(
+                file.user_profile_analysis_retry_attempts,
+            )?,
+            user_profile_analysis_timeout_ms: normalize_analysis_timeout_ms(
+                file.user_profile_analysis_timeout_ms,
+            )?,
             user_profile_max_context_bytes: file
                 .user_profile_max_context_bytes
                 .unwrap_or(DEFAULTS.user_profile_max_context_bytes),

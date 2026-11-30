@@ -28,6 +28,7 @@ use mem_bridge::capture_prompt::{CaptureSummarizer, ProviderCaptureSummarizer};
 use mem_bridge::capture_provider::{HostStructured, StructuredCapture};
 use mem_bridge::host_endpoint::ProcessClock;
 use mem_bridge::host_provider::{HostResolverDeps, LazyHostProvider};
+use mem_core::config::{Config, ConfigPaths};
 use mem_core::env::EnvSource;
 use mem_episodic::store::EpisodicStore;
 use mem_store::platform::ProcessProbe;
@@ -159,6 +160,7 @@ fn lazy_provider(
         probe,
         clock: Arc::new(NoClock),
         transport,
+        timeout_ms: 90_000,
     }))
 }
 
@@ -418,5 +420,56 @@ async fn test_issue_111_the_assembled_host_prompt_fits_the_capture_budget() {
     assert!(
         slack <= 64,
         "the clamp fills the budget rather than over-reserving: {slack} bytes unused"
+    );
+}
+
+/// Issue 179 Step 7: `opencodeTimeoutMs` is the native host call's budget.
+///
+/// Driven through `engine_host_provider` — the production wiring — so a body
+/// that keeps `..Default::default()` (90 000 ms) is caught here.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_opencode_timeout_reaches_the_native_transport() {
+    let home = TestDir::new("host-capture-provider-timeout");
+    let config_dir = home.path().join(".config").join("opencode");
+    std::fs::create_dir_all(&config_dir).expect("create the config dir");
+    std::fs::write(
+        config_dir.join("opencode-mem.json"),
+        r#"{
+  "opencodeProvider": "opencode-go",
+  "opencodeModel": "beam-free",
+  "opencodeTimeoutMs": 12345
+}"#,
+    )
+    .expect("write the config");
+
+    let state = home.path().join("state");
+    write_service(&state, 4041);
+    let env: BTreeMap<String, String> = [
+        ("XDG_STATE_HOME".to_string(), state.display().to_string()),
+        ("HOME".to_string(), home.path().display().to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let config = Config::load(&ConfigPaths::standard(home.path()), &env).expect("the config loads");
+
+    let transport = FakeHost::new(None);
+    let structured = HostStructured::new(mem_bridge::engine::engine_host_provider(
+        &config,
+        Arc::new(env) as Arc<dyn EnvSource + Send + Sync>,
+        Arc::new(AliveProbe),
+        Arc::new(NoClock),
+        transport.clone(),
+    ));
+    structured
+        .complete_structured(prompt_request(), capture_schema())
+        .await
+        .expect("the fake host answers");
+
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].timeout,
+        std::time::Duration::from_millis(12_345),
+        "the configured opencodeTimeoutMs is the native call's budget"
     );
 }
