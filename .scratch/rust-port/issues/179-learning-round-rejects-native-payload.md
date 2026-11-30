@@ -224,3 +224,72 @@ Acceptance: on the first byte copy taken **after a completed learning round** fo
 for `jakkaphat.j` against `userProfileAnalysisInterval` 10 at the wave-2 measurement, so the row may
 legitimately stay at 509 until a round runs; report the pending counts beside the length rather than
 claiming a heal that has had no round. **Result: not yet measured** (owner restart outstanding).
+
+### Live outcome (measured 2026-11-30T10:29Z, read-only byte copies, `PRAGMA integrity_check` ok)
+
+Deployed `ec6a7c020f945476` (pid 6469, started 16:47:26 +07). The first learning round after the restart ran
+at **09:55:17Z** and healed the row.
+
+| identity | version | last round (UTC) | `preferences[0].description` | pending |
+|---|---|---|---|---|
+| `vaz@siamstr.com` | 203 | 09:55:17 | **500** | 3 (was 8) |
+| `jakkaphat.j@bangmod.co.th` | 62 | 08:43:28 | 198 | 4 |
+
+MEASURED: the live profile row and the v203 changelog snapshot both carry 500; the pending backlog drained
+8 → 3 for `vaz`, consuming the two oversized orchestrator rows in the same round. The five earlier snapshots
+(v198–v202) still carry 509 — history is not rewritten, by design. Zero `"level":"error"` lines since the
+restart. **Residual 3 is closed as measured, not predicted**; the 509 landmine is gone from the current row.
+
+## Wave 4 — the restore block says what it is (blueprint r3 `0d4dfe49f616`, landed `fa213bc`)
+
+Symptom, reported from a live session: after a compaction the session received `## Restored Session Memory`
+followed by entries narrating completed actions ("dispatching ingestor to process it") and read them as a live
+instruction, nearly re-dispatching finished work. `crates/mem-bridge/src/compaction.rs::render` emitted a bare
+heading for both modes, while the chat-path block has carried a guard since issue 50.
+
+Change: one short ASCII guard line per mode between the heading and the first `### Memory n` entry —
+`Restore` says check files, processes and running subagents before repeating anything below; `Ingest` says keep
+the entries in the summary and do not act on them. Neither sentence is a substring of the other, so the
+distinctness mutant discriminates. `inject.rs` is untouched: `FRAME_OPEN/HEADER/SAFETY/CLOSE` and
+`wrapper_frame_bytes()` stay byte-identical (issue 50 D-26-5). Ten pinned literals across five files moved to
+the new exact bytes; none loosened to a prefix or `contains` match.
+
+Gate history (three fresh `syseng` sessions): r1 `c9e24b9525bc` rejected — the deploy gate asserted an equality
+that cannot hold after `mv -f` and never captured the pre-step hash, and §A's "after" literals did not compile
+(`"…" + GUARD` is E0369, `concat!` rejects a `const`). r2 `869a6273c6d3` rejected — `readlink | grep -q '(deleted)$' && exit 1`
+exits 1 on the healthful state; the "mtime-newer main binary" clause is inverted because `cp` stamps the backup
+at copy time while `rename(2)` keeps the build mtime; `pgrep -x` never matches (comm is 15 chars); and the Step 8
+observable queried `session_v2.text`, which does not exist on this host. r3 approved, with `sha256sum /proc/<pid>/exe`
+measured working, the deleted-inode branch built in scratch, and the query's pass branch demonstrated.
+
+Verification: seven gates green (fmt, both clippy, `compaction_render` 10/10, `compaction_capture_chain` 8/8,
+`inject_profile` 15/15, `capture_inject_e2e` 1/1, plugin `node --test` 30/30); at HEAD 8 failed / 2 passed with
+`left` no-guard vs `right` with-guard and no compile error; six mutants killed (guard after the last entry,
+Ingest unlabelled, heading in place of the guard, per-row, guard before the heading, extra blank line); ten
+literals byte-identical Rust↔JS; `cargo audit` rc=0.
+
+### Live re-measurement (pending the owner's restart + the next compaction)
+
+The engine log cannot prove this: `COMPACTION_MEMORY_INJECTED` logs `session_id` and `memory_count` only. The
+observable is the host store — `$HOME/.local/share/opencode/opencode.db`, table `part`, text at
+`json_extract(part.data,'$.text')`:
+
+```
+sqlite3 -readonly <copy of opencode.db> "with latest as (select p.time_created, json_extract(p.data,'$.text') as t
+ from part p where json_extract(p.data,'$.text') like '## Restored Session Memory%' order by p.time_created desc limit 1)
+ select (select count(*) from latest) as rows_found,
+        coalesce((select case when t like '%Recovered history from storage after compaction%' then 1 else 0 end from latest), -1) as has_guard,
+        replace(substr((select t from latest),1,200), char(10), '\n') as sample;"
+```
+
+Pass `has_guard=1`; refuting `has_guard=0`; inconclusive `rows_found=0` (no compaction since the restart). The
+discriminator is the guard phrase, not the heading — seven stale rows carry the old heading and would otherwise
+pass. Measured on the old binary: `1|0|`. **Result: not yet measured.**
+
+### Residual, wave 4 — not fixed
+
+- **R7, placement.** Restore genuinely lands mid-turn: the wrapper's async `session.compacted` handler writes a
+  synthetic message (`plugin/src/plugin.js`, `handleCompacted`; `plugin/src/v2/adapter.js:222` records
+  "Compaction is mid-turn"). A label tells the model what the text is; it does not change when the text arrives.
+  Smallest named follow-up: stash the block and push it once onto `event.system` at the next `context` hook.
+  Settling observation: a restore block that appears as the first content of a turn rather than after tool results.
