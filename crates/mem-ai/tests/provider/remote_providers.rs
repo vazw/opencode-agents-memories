@@ -1,6 +1,6 @@
 //! Remote provider adapter contract (W2.2 / US 4.1 clients).
 //!
-//! Ports the upstream behavioural contracts (`anthropic-provider`,
+//! Ports the upstream behavioural reference (`anthropic-provider`,
 //! `openai-chat-completion-provider`, `minimax-provider`,
 //! `atlas-cloud-provider`, `orcarouter-provider`, plus the OpenAI responses and
 //! Gemini adapters) onto the W2.1 trait seam: provider name, endpoint/model

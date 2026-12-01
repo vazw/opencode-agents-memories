@@ -1,7 +1,7 @@
 //! mem-portability — the portable, versioned memory bundle (W6.4).
 //!
 //! Upstream's `src/services/memory-portability-service.ts` +
-//! `src/shared/api/portability-schemas.ts` are the behavioural contract.
+//! `src/shared/api/portability-schemas.ts` are the behavioural reference.
 //! The port keeps the same JSON document and adds the two operations the
 //! blueprint names: a **replace mode** and a **dry run**.
 //!

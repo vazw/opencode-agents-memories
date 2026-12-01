@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mem_ai::privacy::PrivacyConfig;
-use mem_ai::provider::{AiProviderStructured, ChatMessage, CompletionRequest};
+use mem_ai::provider::{AiProviderStructured, ChatMessage, CompletionRequest, HttpTransport};
 use mem_core::config::Config;
 use mem_core::sync::lock_or_recover;
 use mem_store::db::BoxFuture;
@@ -345,20 +345,20 @@ impl ProfileLearning {
 /// - Arm 3 — neither: `None` (the caller emits one text-free event).
 ///
 /// `manual_override` is the test seam: production passes `None` and the manual
-/// provider is built from `config`.
+/// provider is built from `config`. `transport` is the manual arm's HTTP seam —
+/// production passes [`mem_ai::provider::ReqwestTransport`], tests pass a
+/// recording one. It is only consulted when `manual_override` is `None`.
 pub fn build_learning_gateway(
     config: &Config,
     host: Option<Arc<LazyHostProvider>>,
     manual_override: Option<Arc<dyn AiProviderStructured>>,
+    transport: Arc<dyn HttpTransport>,
 ) -> Option<Arc<dyn mem_profile::learning_service::AnalysisGateway>> {
     let manual = match manual_override {
         Some(provider) => Some(provider),
-        None => crate::manual_provider::build_learning_manual_provider(
-            config,
-            Arc::new(mem_ai::provider::ReqwestTransport::new()),
-        )
-        .ok()
-        .flatten(),
+        None => crate::manual_provider::build_learning_manual_provider(config, transport)
+            .ok()
+            .flatten(),
     };
     let model = config.memory_model.clone().unwrap_or_default();
     let manual_completion: Option<Arc<dyn StructuredCompletion>> = manual.map(|provider| {
@@ -405,7 +405,12 @@ pub fn build_profile_learning(
         return None;
     }
     // Cloned so the same event sink is both the round's sink and the learner's.
-    let gateway = build_learning_gateway(config, host, None);
+    let gateway = build_learning_gateway(
+        config,
+        host,
+        None,
+        Arc::new(mem_ai::provider::ReqwestTransport::new()),
+    );
     let Some(gateway) = gateway else {
         events.emit("profile.learning_no_provider", serde_json::json!({}));
         return None;

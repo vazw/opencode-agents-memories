@@ -2,7 +2,7 @@
 //! `<user_profile>` block the injector prepends ahead of the episodic history
 //! block.
 //!
-//! Upstream reference (READ-ONLY behavioural contract):
+//! Upstream reference (READ-ONLY behavioural reference):
 //! `example/opencode-mem/src/services/user-profile/profile-context.ts` (the
 //! four sections, `dedupByCategory`, `scoreByRecency`, `escapeContextText`)
 //! and `example/opencode-mem/src/utils/profile.ts` (`isFrozen`,

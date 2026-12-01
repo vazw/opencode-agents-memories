@@ -13,6 +13,7 @@
 //! - `test_unknown_identity_builds_no_learner`
 //! - `test_composition_passes_an_explicit_identity`
 //! - `test_manual_only_arm_makes_the_manual_provider_native`
+//! - `test_learning_gateway_binds_the_learning_constructor`
 //! - `test_concurrent_round_drives_are_serialized_by_the_round_flag`
 //! - `test_learning_canary_never_enters_any_log_channel`
 //! - `test_round_failures_are_typed_not_panics`
@@ -1016,7 +1017,8 @@ async fn test_manual_only_arm_makes_the_manual_provider_native() {
     let manual = mem_bridge::manual_provider::build_manual_provider(&config, transport.clone())
         .expect("the complete block builds")
         .expect("the block is claimed");
-    let gateway = build_learning_gateway(&config, None, Some(manual)).expect("the arm exists");
+    let gateway = build_learning_gateway(&config, None, Some(manual), transport.clone())
+        .expect("the arm exists");
     assert!(
         !gateway.external_configured(),
         "with no host the manual provider IS the native arm"
@@ -1051,7 +1053,94 @@ async fn test_manual_only_arm_makes_the_manual_provider_native() {
     // No manual block ⇒ no arm at all.
     let home = common::TestDir::new("profile-learning-manual-home-empty");
     let empty = load_config(home.path());
-    assert!(build_learning_gateway(&empty, None, None).is_none());
+    assert!(
+        build_learning_gateway(&empty, None, None, Arc::new(RecordingTransport::default()))
+            .is_none()
+    );
+}
+
+/// Records every outbound request and refuses it with a 503, so the attempt
+/// count is observable without waiting out a ceiling.
+#[derive(Default)]
+struct RefusingTransport {
+    calls: Mutex<Vec<HttpRequest>>,
+}
+
+impl RefusingTransport {
+    fn calls(&self) -> Vec<HttpRequest> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+impl HttpTransport for RefusingTransport {
+    fn send(
+        &self,
+        request: HttpRequest,
+    ) -> BoxFuture<'static, Result<HttpResponse, ProviderError>> {
+        self.calls.lock().expect("calls lock").push(request);
+        Box::pin(std::future::ready(Ok(HttpResponse {
+            status: 503,
+            body: "{\"error\":\"down\"}".to_owned(),
+        })))
+    }
+}
+
+/// The gateway is built from the caller's transport only when it binds the
+/// LEARNING constructor: the configured analysis ceiling and attempt budget
+/// must reach the wire. A source-text mention of the constructor name cannot
+/// tell the two constructors apart; the request can.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_learning_gateway_binds_the_learning_constructor() {
+    let home = common::TestDir::new("profile-learning-gateway-binding");
+    let mut config = load_config(home.path());
+    with_manual_block(&mut config);
+    config.user_profile_analysis_retry_attempts = 2;
+    config.user_profile_analysis_timeout_ms = 123_456;
+
+    let transport = Arc::new(RefusingTransport::default());
+    let gateway = build_learning_gateway(&config, None, None, transport.clone())
+        .expect("a complete manual block is the native arm");
+
+    assert!(
+        !gateway.external_configured(),
+        "arm 2 has no external fallback to synthesize"
+    );
+    let context = AnalysisContext {
+        prompts: Vec::new(),
+        existing_profile: None,
+        lang_name: "English".to_string(),
+        user_prompt: "PROMPT-SENTINEL".to_string(),
+        system_prompt_json: "JSON-MODE-SENTINEL".to_string(),
+        system_prompt_tool: "TOOL-MODE-SENTINEL".to_string(),
+    };
+    assert!(
+        gateway.native_complete(&context).await.is_err(),
+        "a 503 is a provider fault"
+    );
+    let calls = transport.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "the configured analysis attempt budget is the learner's"
+    );
+    assert_eq!(
+        calls[0].timeout,
+        std::time::Duration::from_millis(123_456),
+        "the configured analysis ceiling is the learner's request budget"
+    );
+    let body = calls[0]
+        .body
+        .as_ref()
+        .map(|body| body.to_string())
+        .unwrap_or_default();
+    assert!(
+        body.contains("JSON-MODE-SENTINEL"),
+        "the JSON-mode prompt is the native one"
+    );
+    assert!(
+        !body.contains("TOOL-MODE-SENTINEL"),
+        "the tool-call prompt belongs to the absent external arm"
+    );
 }
 
 #[mem_store::tokio::test(
@@ -1417,23 +1506,6 @@ fn test_identity_scan_strips_comments_but_reds_on_code() {
     assert!(
         !SRC.contains("r#\"") && !SRC.contains("br#\""),
         "extend the scanner before adding r#…"
-    );
-}
-
-#[test]
-fn test_learning_gateway_builds_the_raised_ceiling_provider() {
-    let code = code_only(SRC);
-    assert!(
-        code.contains("build_learning_manual_provider"),
-        "the learner calls the tested raised-ceiling constructor"
-    );
-    assert!(
-        !code.contains("manual_capture_provider"),
-        "capture's constructor must not serve the learner"
-    );
-    assert!(
-        !code.contains("build_manual_provider"),
-        "nor may the learner fall back to the 60 s capture constructor"
     );
 }
 

@@ -1,6 +1,6 @@
 //! Issue 44 — the identity-gated `<user_profile>` injection tier.
 //!
-//! Upstream reference (READ-ONLY behavioural contract):
+//! Upstream reference (READ-ONLY behavioural reference):
 //! `example/opencode-mem/src/services/user-profile/profile-context.ts` (the
 //! renderer this file's seams feed) and `example/opencode-mem/src/services/tags.ts`
 //! (`getTags`, the identity the scope carries). Each case traces to one

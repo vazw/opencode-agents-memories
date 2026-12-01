@@ -1,7 +1,7 @@
 //! mem-skills — the skills manager (W6.4).
 //!
 //! Upstream `src/services/skills/skills-manager.ts` + `types.ts` are the
-//! behavioural contract: a `skills.db` table plus one `SKILL.md` content
+//! behavioural reference: a `skills.db` table plus one `SKILL.md` content
 //! file per **enabled** skill, written under
 //! `{storage_path}/skills-content/{id}/SKILL.md`.
 //!

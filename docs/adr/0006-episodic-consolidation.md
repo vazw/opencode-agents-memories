@@ -1,6 +1,6 @@
 # 0006 — Episodic consolidation: milestones, promotion and the retained source summaries
 
-- **Status:** Accepted
+- **Status:** Accepted — **amended in part 2026-11-30:** owner ruling 2026-11-30 (issue 179 Q11) abandoned upstream parity, so upstream is a behavioural reference, not a contract; the parity sentence at :248 is the historical record.
 - **Date:** 2026-10-20
 - **Wave:** W4.3 (episodic consolidation & compaction; issue 17 — US 1.3 compaction half, US 1.5)
 - **Amends:** nothing. **Builds on:** `docs/adr/0005-episodic-storage-model.md` (the `episodic.db` storage model, ADR-0005 D-1 … D-17).

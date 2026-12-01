@@ -4,7 +4,7 @@
 //! The upstream Node/Bun module-resolution shim cases (binding path probing,
 //! `require` redirection, pinned `onnxruntime-node` root) are N-A in the Rust
 //! port: `ort` statically links ONNX Runtime, so there is no binding file to
-//! locate. What survives as a behavioral contract is (a) exactly one
+//! locate. What survives as a behavioural requirement is (a) exactly one
 //! environment per process — the rc.14 `CURRENT_ENV` rule our `OnceLock`
 //! exists to satisfy — and (b) the actionable init-error message that tells an
 //! operator to switch to the remote provider instead.

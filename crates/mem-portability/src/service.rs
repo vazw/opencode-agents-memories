@@ -1,7 +1,7 @@
 //! The portability service: export, import, and the bundle file I/O.
 //!
 //! Upstream's `MemoryPortabilityService` (and the issue-22 CLI that calls
-//! it) is the behavioural contract. The port keeps the same two operations
+//! it) is the behavioural reference. The port keeps the same two operations
 //! and adds the two the blueprint names: a **replace mode** and a
 //! **dry run**.
 //!

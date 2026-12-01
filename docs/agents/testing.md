@@ -1,6 +1,6 @@
 # Testing conventions
 
-The upstream suite (`example/opencode-mem/tests/` at `9086c65`, v2.39.0) is the behavioral contract for this port: every upstream test file receives exactly one of three dispositions, making coverage explicit and auditable. Each ported mirror's mapping is recorded in the [mapping registry](#mapping-registry) below; the pin is `docs/agents/upstream-tests-9086c65.txt`, and `scripts/check-parity-matrix.sh` gates exactly one disposition and one repo-grounded evidence cell per file in the clone at HEAD, its header carrying the command that derives the list. `docs/agents/upstream-tests-906038e.txt` is retained as the pre-re-pin record (110 files, v2.31.3 @ `906038e`).
+The upstream suite (`example/opencode-mem/tests/` at `9086c65`, v2.39.0) is a **behavioural reference, not a contract**: owner ruling 2026-11-30 (issue 179 Q11) abandoned upstream parity. Each upstream test file keeps exactly one recorded disposition, so where this port diverges — and on whose ruling — stays auditable in the [mapping registry](#mapping-registry) below. The pin is `docs/agents/upstream-tests-9086c65.txt`, and `scripts/check-parity-matrix.sh` gates exactly one disposition and one repo-grounded evidence cell per file in the clone at HEAD, its header carrying the command that derives the list. `docs/agents/upstream-tests-906038e.txt` is retained as the pre-re-pin record (110 files, v2.31.3 @ `906038e`).
 
 ## Where tests live
 

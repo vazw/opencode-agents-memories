@@ -64,8 +64,9 @@ Full process: `docs/agents/workflow.md`.
   `docs/agents/testing.md`.)
 - **Read-only reference:** never edit it, never `git add -f` it. All of this project's work lands in this repo's code.
 - Its `AGENTS.md` governs only that subtree (Bun tooling, Conventional Commits); those rules do not apply.
-- The upstream suite is the behavioural contract, but not every file is mirrored: each takes exactly one
-  disposition — `port`, `covered-by` or `N-A` — per `docs/agents/testing.md`.
+- Upstream is a **behavioural reference, not a contract**: owner ruling 2026-11-30 (issue 179 Q11) abandoned
+  parity. Each upstream test file keeps one recorded disposition — `port`, `covered-by` or `N-A` — as
+  provenance, per `docs/agents/testing.md`.
 
 ## Current state & stack
 

@@ -467,6 +467,58 @@ async function probeDecisions(t, inject_on, indices) {
   return new Map(JSON.parse(fs.readFileSync(resultPath, "utf8")));
 }
 
+// Issue 179 R8: `shouldRefresh` is not a host hook, so it is a non-enumerable
+// own property. A V1 host that enumerates, for-in loops or spreads the hook
+// object must never receive it. The observation is the hook object's shape,
+// taken in the driver; the control key proves enumeration ran and is not empty.
+const HOOK_SHAPE_DRIVER = `import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+process.env.OPENCODE_MEM_STORAGE_ROOT = process.env.DRIVER_STORAGE_ROOT;
+const { server } = await import(pathToFileURL(path.join(process.argv[2], "dist/plugin.js")).href);
+const { hooks } = await server({ client: {}, directory: "/work/project" });
+const desc = Object.getOwnPropertyDescriptor(hooks, "shouldRefresh");
+const v1Copy = { ...hooks };
+const v1ForIn = {};
+for (const key in hooks) v1ForIn[key] = true;
+const shape = {
+  typeof_value: typeof hooks.shouldRefresh,
+  own_keys_has: Reflect.ownKeys(hooks).includes("shouldRefresh"),
+  descriptor_enumerable: desc === undefined ? null : desc.enumerable,
+  object_keys_has: Object.keys(hooks).includes("shouldRefresh"),
+  forin_has: "shouldRefresh" in v1ForIn,
+  spread_has: "shouldRefresh" in v1Copy,
+  control_has_chat_message: Object.keys(hooks).includes("chat.message"),
+};
+fs.writeFileSync(process.env.RESULT, JSON.stringify(shape));
+process.exit(0);
+`;
+
+test("test_v1_enumeration_never_sees_should_refresh", { timeout: 30000 }, async () => {
+  const tmp = tempRoot("om-hook-shape-");
+  const pkgDir = stagePackageTree(tmp);
+  const resultPath = path.join(tmp, "shape.json");
+  const driverPath = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(driverPath, HOOK_SHAPE_DRIVER);
+  const run = await runDriver(driverPath, [pkgDir], {
+    ...process.env, DRIVER_STORAGE_ROOT: path.join(tmp, "storage"), RESULT: resultPath,
+  });
+  assert.equal(run.code, 0, run.stderr);
+  const shape = JSON.parse(fs.readFileSync(resultPath, "utf8"));
+  // Control: enumeration works and is not empty, so a false below is a fact
+  // about the property, not about a hook object with no keys at all.
+  assert.equal(shape.control_has_chat_message, true, "the hook object must enumerate its host hooks");
+  // The property EXISTS and is an own property: Reflect.ownKeys reports
+  // non-enumerable own keys, Object.keys does not.
+  assert.equal(shape.typeof_value, "function", "shouldRefresh must exist as a callable");
+  assert.equal(shape.own_keys_has, true, "shouldRefresh must be an own property of the hook object");
+  assert.equal(shape.descriptor_enumerable, false, "shouldRefresh must be non-enumerable");
+  // The V1 consequence: no enumeration path a host can use sees it.
+  assert.equal(shape.object_keys_has, false, "Object.keys must not report shouldRefresh");
+  assert.equal(shape.forin_has, false, "a for-in loop must not report shouldRefresh");
+  assert.equal(shape.spread_has, false, "a spread copy must not carry shouldRefresh");
+});
+
 test("test_refresh_rule_first_mode_never_fires_on_turn_count", { timeout: 30000 }, async (t) => {
   // The refresh policy is not turn-based, at any turn index. At runtime
   // `turnIndex === 0` with a live cache is unreachable (the single `contexts`

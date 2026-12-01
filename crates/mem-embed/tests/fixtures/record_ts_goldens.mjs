@@ -1,6 +1,6 @@
 // Records the nomic-embed-text-v1 golden vectors for `golden_vectors.rs` using
 // the upstream JS stack (transformers.js + onnxruntime-node) — the exact
-// runtime the behavioural contract is measured against.
+// runtime the behavioural reference is measured against.
 //
 // NOT run by cargo. Run once, deliberately, from a scratch dir OUTSIDE the
 // repo (no node_modules may ever land in the tree). See README.md for the full

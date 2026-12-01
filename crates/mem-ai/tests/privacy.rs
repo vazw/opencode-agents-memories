@@ -1,6 +1,6 @@
 //! Privacy integration suite (blueprint W2.3 / issue 11).
 //!
-//! Mirrors the upstream behavioral contracts under a single test binary:
+//! Mirrors the upstream behavioural reference cases under a single test binary:
 //! - `privacy.test.ts`                   → `privacy/privacy_tags.rs`
 //! - `privacy-malformed-tags.test.ts`    → `privacy/malformed_tags.rs`
 //! - (new) multi-byte slice safety       → `privacy/unicode_boundaries.rs`

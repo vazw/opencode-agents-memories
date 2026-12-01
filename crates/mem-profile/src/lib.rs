@@ -21,7 +21,7 @@
 //!
 //! Upstream reference: `example/opencode-mem/src/services/user-prompt/*`,
 //! `src/services/user-profile/*`, `src/services/user-memory-learning.ts`
-//! (READ-ONLY behavioural contract).
+//! (READ-ONLY behavioural reference).
 
 /// Stable crate identifier for composition checks.
 pub const CRATE_NAME: &str = "mem-profile";

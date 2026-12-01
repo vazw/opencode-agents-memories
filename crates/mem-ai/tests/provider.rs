@@ -1,6 +1,6 @@
 //! Provider seam integration suite (blueprint W2.1 / US 4.1).
 //!
-//! Mirrors the upstream behavioural contracts under a single test binary:
+//! Mirrors the upstream behavioural reference cases under a single test binary:
 //! - `ai-provider-config.test.ts`  → `provider/ai_provider_config.rs`
 //! - `opencode-provider.test.ts`   → `provider/opencode_provider.rs`
 //!
