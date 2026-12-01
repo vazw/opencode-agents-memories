@@ -614,23 +614,6 @@ fn memory_row(
                         <span data-testid="memory-created">{row.created_at}</span>
                     </CardHeaderDescription>
                 </CardHeader>
-                <div class="memory-content" data-testid="memory-content">{body}</div>
-                {has_rest
-                    .then(move || {
-                        view! {
-                            <Button
-                                class=MEMORY_TOGGLE_CLASS
-                                appearance=ButtonAppearance::Subtle
-                                size=Signal::derive(|| ButtonSize::Small)
-                                button_type=ButtonType::Button
-                                attr:data-testid=MEMORY_TOGGLE_TESTID
-                                attr:aria-expanded=move || if expanded.get() { "true" } else { "false" }
-                                on_click=move |_| expanded.update(|open| *open = !*open)
-                            >
-                                {move || memory_toggle_label(expanded.get())}
-                            </Button>
-                        }
-                    })}
                 <div class="memory-card-tags" data-testid="memory-tags">
                     {shown
                         .iter()
@@ -669,6 +652,23 @@ fn memory_row(
                             .into_any()
                     }}
                 </div>
+                <div class="memory-content" data-testid="memory-content">{body}</div>
+                {has_rest
+                    .then(move || {
+                        view! {
+                            <Button
+                                class=MEMORY_TOGGLE_CLASS
+                                appearance=ButtonAppearance::Subtle
+                                size=Signal::derive(|| ButtonSize::Small)
+                                button_type=ButtonType::Button
+                                attr:data-testid=MEMORY_TOGGLE_TESTID
+                                attr:aria-expanded=move || if expanded.get() { "true" } else { "false" }
+                                on_click=move |_| expanded.update(|open| *open = !*open)
+                            >
+                                {move || memory_toggle_label(expanded.get())}
+                            </Button>
+                        }
+                    })}
                 {(!is_prompt)
                     .then(move || {
                         view! {

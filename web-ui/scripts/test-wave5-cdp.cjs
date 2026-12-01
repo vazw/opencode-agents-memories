@@ -335,6 +335,14 @@ const cases = {
       return {length: pills.length, label: pills.at(-1).getAttribute('aria-label')};
     })()`);
     if (last.label !== 'Filter by tag: fifth') throw Error(`the revealed chip is ${JSON.stringify(last.label)}`);
+    // Measurement only (no assertion): the move must not change the card's
+    // height. Compared across the pre/post runs by the caller, never to a
+    // pinned numeral.
+    const geometry = await evaluate(`({
+      viewport: innerWidth + 'x' + innerHeight,
+      cardHeights: [...document.querySelectorAll('.memory-card')].map(c => c.getBoundingClientRect().height),
+      docScrollHeight: document.documentElement.scrollHeight,
+    })`);
     const beforeCalls = await evaluate(`window.__requests.filter(r => r.url.includes('tags=fifth')).length`);
     await evaluate(`(() => {
       const row = ${tagRow};
@@ -343,7 +351,7 @@ const cases = {
     })()`);
     const filtered = await waitFor(`window.__requests.filter(r => r.url.includes('tags=fifth')).length > ${beforeCalls}`, 5000);
     if (!filtered) throw Error('clicking the revealed chip issued no tags=fifth request');
-    return {pills: [before.pills, last.length], last: last.label, filtered: true};
+    return {pills: [before.pills, last.length], last: last.label, filtered: true, geometry};
   },
 
   async agents_select_has_accessible_name() {
@@ -371,6 +379,51 @@ const cases = {
       throw Error(`the accessibility tree names the picker ${JSON.stringify(ax ? ax.name : null)}; expected "Project"`);
     }
     return {tag: seen.tag, labels: seen.labels, label: seen.label, axRole: ax.role, axName: ax.name};
+  },
+
+  // The tag block moved from the card's foot to directly after the header.
+  // Order matters: the first two assertions already hold at HEAD, the third is
+  // the discriminator (at HEAD the tag block's previous sibling is the
+  // `memory-content` div, because this row's 12-char body leaves no toggle).
+  async memory_card_tags_under_header() {
+    await navigate('/project-memories', 'cards');
+    await ready(CARD_READY);
+    const seen = await evaluate(`(() => {
+      const row = ${tagRow};
+      if (!row) return null;
+      const content = row.querySelector('[data-testid="memory-content"]');
+      const tags = row.querySelector('[data-testid="memory-tags"]');
+      const more = row.querySelector('[data-testid="memory-tag-more"]');
+      const prev = tags ? tags.previousElementSibling : null;
+      const describe = el => el
+        ? el.tagName + (el.getAttribute('data-testid') ? '[data-testid="' + el.getAttribute('data-testid') + '"]' : '')
+        : 'null';
+      return {
+        tagBlocks: row.querySelectorAll('[data-testid="memory-tags"]').length,
+        sameParent: !!tags && !!content && tags.parentElement === content.parentElement,
+        prev: describe(prev),
+        prevHoldsCreated: !!(prev && prev.querySelector('[data-testid="memory-created"]')),
+        moreInside: !!more && !!tags && tags.contains(more),
+        pills: tags ? tags.querySelectorAll('[data-testid="memory-tag-pill"]').length : 0,
+      };
+    })()`);
+    if (!seen) throw Error('FIXTURE: the five-tag row never rendered');
+    if (seen.tagBlocks !== 1) {
+      throw Error(`the card carries ${seen.tagBlocks} tag blocks, expected 1 (the block was copied, not moved)`);
+    }
+    if (!seen.sameParent) {
+      throw Error('the tag block is not a sibling of the memory-content div (wrapped, or inside the header grid)');
+    }
+    if (!seen.prevHoldsCreated) {
+      throw Error(`the tag block's previous element sibling is ${seen.prev}, not the card header holding [data-testid="memory-created"]`);
+    }
+    if (!seen.moreInside) {
+      throw Error('the +N reveal control did not move with the tag block');
+    }
+    if (seen.pills !== 4) {
+      throw Error(`${seen.pills} tag pills inside the moved block before activation, expected 4`);
+    }
+    return {prev: seen.prev, pills: seen.pills};
   },
 };
 
