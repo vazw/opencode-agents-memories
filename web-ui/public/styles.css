@@ -1544,3 +1544,80 @@ body {
   color: var(--warn-text);
   font-size: 0.85rem;
 }
+
+/* ---------------------------------------------------------------------------
+ * Vault (W8d) — the read-only vault screen
+ *
+ * The screen wrapper. The panel's own hooks (`vault-toolbar`, `vault-list`,
+ * `vault-row`, …) land with the full markup; the non-ready states reuse
+ * `.state-block` and its `state-*` modifiers, which already have rules.
+ * ------------------------------------------------------------------------- */
+.vault-screen {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem 0;
+}
+
+/* The picker + hint row. */
+.vault-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.vault-toolbar select {
+  min-width: 14rem;
+  padding: 0.35rem 0.5rem;
+}
+
+.vault-hint {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.vault-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.vault-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.vault-hash {
+  display: block;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.85rem;
+}
+
+.vault-meta {
+  display: block;
+  color: var(--muted);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.vault-detail {
+  margin-top: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.vault-content {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.85rem;
+}

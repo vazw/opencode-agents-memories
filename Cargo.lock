@@ -2346,6 +2346,7 @@ name = "opencode-agents-memory"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "libc",
  "mem-ai",
  "mem-bridge",

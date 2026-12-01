@@ -3,7 +3,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen_test::wasm_bindgen_test;
-use web_ui::nav::{NavEntry, ScreenState, nav_entries, nav_icon};
+use web_ui::nav::{NavEntry, ScreenState, nav_entries, nav_icon, state_for};
 use web_ui::routes::{Owner, ROUTES, RouteId};
 
 fn entry_for(route: RouteId) -> NavEntry {
@@ -149,6 +149,8 @@ fn test_nav_only_marks_the_landed_routes_ready_or_live() {
             RouteId::Agents,
             // This wave: the stats screen.
             RouteId::Stats,
+            // W8d: the read-only vault screen.
+            RouteId::Vault,
         ]
     );
 }
@@ -238,5 +240,23 @@ fn test_nav_icon_is_injective() {
         .iter()
         .map(|route| nav_icon(*route) as *const _ as usize)
         .collect();
-    assert_eq!(pointers.len(), 10);
+    assert_eq!(pointers.len(), 11);
+}
+
+#[wasm_bindgen_test]
+fn test_vault_screen_is_live_and_consumes_the_vault_endpoints() {
+    // W8d: the vault screen renders its own panel and fetches the two vault
+    // routes. Mutant: leaving it out of `state_for`'s live arm (a planned
+    // placeholder would render instead of the panel).
+    assert_eq!(
+        state_for(RouteId::Vault),
+        ScreenState::Live {
+            owner: Owner::ThisWave,
+            endpoints: web_ui::paths::endpoints_for(RouteId::Vault),
+        }
+    );
+    assert_eq!(
+        web_ui::paths::endpoints_for(RouteId::Vault),
+        &["/api/vault", "/api/vault/{id}"]
+    );
 }

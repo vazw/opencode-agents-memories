@@ -86,7 +86,7 @@ pub mod store;
 pub(crate) mod ids;
 pub(crate) mod key;
 
-pub use entry::{VaultEntry, VaultRecord};
+pub use entry::{VaultCursor, VaultEntry, VaultListRow, VaultPage, VaultRecord};
 pub use store::VaultStore;
 
 /// The vault-tier error surface.

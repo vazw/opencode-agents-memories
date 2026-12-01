@@ -83,6 +83,10 @@ pub struct ComposedRuntime {
     /// creates no `facts.db`). It is the SAME handle the cross-tier task
     /// writes through.
     pub facts: Option<Arc<mem_facts::store::FactsStore>>,
+    /// W8d: the vault store the web read surface serves. The SAME handle the
+    /// capture feeder writes through, so both see one scope map and one key
+    /// cache. The root crate wraps it in its `VaultPort` adapter.
+    pub vault: Arc<mem_vault::VaultStore>,
     pub episodic_config: mem_core::config::Episodic,
     /// The shared in-flight consolidation gate (set by the scheduler's RAII
     /// guard; read by the injector to skip only the tier-1 leg).
@@ -215,9 +219,13 @@ pub async fn build_composed_runtime(
         Arc::new(mem_store::db::turso_connect_factory()),
     ));
     // W8a: vault store + feeder. VaultStore opens lazily via ready; construction
-    // touches no disk.
+    // touches no disk. W8d clones the Arc for `ComposedRuntime`: the web read
+    // surface and the capture feeder then share one store (one scope map, one
+    // key cache), so a read and a write see the same opened handle.
     let vault_store = Arc::new(mem_vault::VaultStore::new(store_config.clone()));
-    let vault_feeder = Arc::new(crate::vault_feeder::VaultFeeder::new(vault_store));
+    let vault_feeder = Arc::new(crate::vault_feeder::VaultFeeder::new(Arc::clone(
+        &vault_store,
+    )));
     // Issue 69: the skills manager the bridge's `skills` method reads. It opens
     // `skills.db` lazily on the first request; the web surface keeps its own
     // manager (separate connection, same file) — see R2.
@@ -405,6 +413,7 @@ pub async fn build_composed_runtime(
         profile,
         skills,
         facts,
+        vault: Arc::clone(&vault_store),
         embedder,
         episodic_config: config.episodic,
         consolidation_active,

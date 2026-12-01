@@ -48,11 +48,12 @@ pub enum RouteId {
     SessionHistory,
     Agents,
     Stats,
+    Vault,
 }
 
 impl RouteId {
     /// Every declared route, in route-table order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Home,
         Self::ProjectMemories,
         Self::Tags,
@@ -63,6 +64,7 @@ impl RouteId {
         Self::SessionHistory,
         Self::Agents,
         Self::Stats,
+        Self::Vault,
     ];
 
     /// A stable, human-readable identifier (used by tests and labels only).
@@ -78,6 +80,7 @@ impl RouteId {
             Self::SessionHistory => "session-history",
             Self::Agents => "agents",
             Self::Stats => "stats",
+            Self::Vault => "vault",
         }
     }
 }
@@ -156,6 +159,13 @@ pub const ROUTES: &[RouteSpec] = &[
         label: "Stats",
         owner: Owner::ThisWave,
     },
+    // W8d: the read-only vault screen (no upstream counterpart).
+    RouteSpec {
+        id: RouteId::Vault,
+        path: "/vault",
+        label: "Vault",
+        owner: Owner::ThisWave,
+    },
 ];
 
 /// Compile-time totality: one row per `RouteId`, in declaration order, and
@@ -163,7 +173,7 @@ pub const ROUTES: &[RouteSpec] = &[
 /// error in `paths::endpoints_for` and `nav::state_for` (both match
 /// exhaustively), so no separate tripwire is needed here.
 const _: () = {
-    assert!(ROUTES.len() == RouteId::Stats as usize + 1);
+    assert!(ROUTES.len() == RouteId::Vault as usize + 1);
     assert!(RouteId::ALL.len() == ROUTES.len());
     let mut i: usize = 0;
     while i < ROUTES.len() {

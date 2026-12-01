@@ -25,13 +25,16 @@ use mem_embed::embedder::EmbedTask;
 use mem_episodic::milestone::{Contributor, Milestone};
 use serde_json::{Value, json};
 
-use mem_web::api::dto::{MilestoneItemDto, ProjectRowDto};
+use mem_web::api::dto::{
+    MilestoneItemDto, ProjectRowDto, VaultCursorDto, VaultEntryDetailDto, VaultEntryDto,
+    VaultListDto,
+};
 use mem_web::api::ports::{
     ApiServices, CatalogEntry, CleanupApplied, CleanupPreview, DedupReport, EmbedPort,
     MaintenancePort, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate, MigrationReport,
     MigrationRunReport, MilestonePort, NewMemory, NewSkill, PortError, ProfileChangelog,
     ProfileErasure, ProfilePort, ProfileRecord, PromptErasure, PromptPort, PromptRow, SearchHit,
-    SessionPort, ShardRef, Skill, SkillPatch, SkillPort, TagMigrationReport, TagRow,
+    SessionPort, ShardRef, Skill, SkillPatch, SkillPort, TagMigrationReport, TagRow, VaultPort,
 };
 
 /// The seeded project scope hash (16 lowercase hex).
@@ -61,6 +64,17 @@ pub const CHANGELOG_ID: &str = "probe";
 pub const USER_ID: &str = "probe@example.com";
 /// The second identity [`FakeBackend::seed_second_profile`] adds.
 pub const SECOND_USER_ID: &str = "second@example.com";
+/// The vault entry hash the fake holds (64 lowercase hex, the route's shape).
+pub const FAKE_VAULT_HASH: &str =
+    "abababababababababababababababababababababababababababababababab";
+/// A 64-lowercase-hex hash the fake does **not** hold (the 404 arm).
+pub const FAKE_MISSING_VAULT_HASH: &str =
+    "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+/// The second seeded vault row's hash.
+pub const FAKE_VAULT_HASH_SECOND: &str =
+    "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
+/// Base64 of the fake detail payload (never decoded by the route cases).
+const FAKE_VAULT_CONTENT_BASE64: &str = "dmF1bHQtY29udGVudA==";
 
 const NOW: i64 = 1_700_000_000_000;
 
@@ -124,6 +138,40 @@ pub struct FakeBackend {
     state: Mutex<FakeState>,
     migrator: Arc<Mutex<TagMigrator>>,
     calls: Mutex<Vec<String>>,
+    /// The arguments of the last vault `list` call (the clamp case reads it).
+    vault_list: Mutex<Option<RecordedVaultList>>,
+    /// When set, the vault `list` answers this error (the 503/501 cases).
+    vault_list_error: Mutex<Option<PortError>>,
+}
+
+/// The recorded arguments of one vault `list` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedVaultList {
+    pub scope: String,
+    pub limit: usize,
+    pub cursor: Option<VaultCursorDto>,
+}
+
+/// The two rows the fake vault `list` serves (newest first).
+pub fn seeded_vault_rows() -> Vec<VaultEntryDto> {
+    vec![
+        VaultEntryDto {
+            hash: FAKE_VAULT_HASH.to_string(),
+            source_ref: "manual:probe".to_string(),
+            mime_type: Some("text/plain".to_string()),
+            size_bytes: 12,
+            created_at: NOW,
+            created_by: "agent".to_string(),
+        },
+        VaultEntryDto {
+            hash: FAKE_VAULT_HASH_SECOND.to_string(),
+            source_ref: "manual:older".to_string(),
+            mime_type: None,
+            size_bytes: 5,
+            created_at: NOW - 1,
+            created_by: "agent".to_string(),
+        },
+    ]
 }
 
 impl FakeBackend {
@@ -270,6 +318,23 @@ impl FakeBackend {
             }),
             migrator: Arc::new(Mutex::new(TagMigrator::new())),
             calls: Mutex::new(Vec::new()),
+            vault_list: Mutex::new(None),
+            vault_list_error: Mutex::new(None),
+        }
+    }
+
+    /// The arguments of the last vault `list` call.
+    pub fn recorded_vault_list(&self) -> Option<RecordedVaultList> {
+        self.vault_list
+            .lock()
+            .map(|recorded| recorded.clone())
+            .unwrap_or(None)
+    }
+
+    /// Makes the vault `list` answer `error` (the two failure arms).
+    pub fn fail_vault_list(&self, error: PortError) {
+        if let Ok(mut slot) = self.vault_list_error.lock() {
+            *slot = Some(error);
         }
     }
 
@@ -546,7 +611,7 @@ pub fn seeded_milestone() -> MilestoneItemDto {
     }
 }
 
-/// Wraps a fresh backend in the eight-port bundle.
+/// Wraps a fresh backend in the nine-port bundle.
 pub fn fake_services() -> (Arc<FakeBackend>, ApiServices) {
     let backend = Arc::new(FakeBackend::new());
     let services = ApiServices {
@@ -558,6 +623,7 @@ pub fn fake_services() -> (Arc<FakeBackend>, ApiServices) {
         maintenance: backend.clone(),
         sessions: backend.clone(),
         milestones: backend.clone(),
+        vault: backend.clone(),
     };
     (backend, services)
 }
@@ -1424,6 +1490,70 @@ impl MilestonePort for FakeBackend {
         } else {
             Ok(Vec::new())
         }
+    }
+}
+
+#[async_trait]
+impl VaultPort for FakeBackend {
+    async fn list(
+        &self,
+        scope: &str,
+        limit: usize,
+        cursor: Option<VaultCursorDto>,
+    ) -> Result<VaultListDto, PortError> {
+        self.record(format!(
+            "vault_list:{scope}:{limit}:{}",
+            cursor
+                .as_ref()
+                .map(|value| value.hash.as_str())
+                .unwrap_or("")
+        ));
+        if let Ok(mut recorded) = self.vault_list.lock() {
+            *recorded = Some(RecordedVaultList {
+                scope: scope.to_string(),
+                limit,
+                cursor,
+            });
+        }
+        if let Some(error) = self
+            .vault_list_error
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or(None)
+        {
+            return Err(error);
+        }
+        let rows = seeded_vault_rows();
+        let has_more = rows.len() > limit;
+        let entries: Vec<VaultEntryDto> = rows.into_iter().take(limit).collect();
+        let next_cursor = if has_more {
+            entries.last().map(|row| VaultCursorDto {
+                created_at: row.created_at,
+                hash: row.hash.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(VaultListDto {
+            entries,
+            has_more,
+            next_cursor,
+        })
+    }
+
+    async fn open(
+        &self,
+        scope: &str,
+        hash: &str,
+    ) -> Result<Option<VaultEntryDetailDto>, PortError> {
+        self.record(format!("vault_open:{scope}:{hash}"));
+        let Some(entry) = seeded_vault_rows().into_iter().find(|row| row.hash == hash) else {
+            return Ok(None);
+        };
+        Ok(Some(VaultEntryDetailDto {
+            entry,
+            content_base64: FAKE_VAULT_CONTENT_BASE64.to_string(),
+        }))
     }
 }
 

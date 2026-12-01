@@ -41,6 +41,34 @@ pub struct VaultEntry {
     pub created_by: String,
 }
 
+/// One metadata-only row from [`crate::VaultStore::list`].
+///
+/// It carries no payload: only the identity, provenance, timestamp and the
+/// stored byte count (`length(content)`), so a list page cannot leak content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultListRow {
+    pub content_hash: String,
+    pub source_ref: String,
+    pub mime_type: Option<String>,
+    pub created_at: i64,
+    pub created_by: String,
+    pub size_bytes: i64,
+}
+
+/// The keyset position [`crate::VaultStore::list`] resumes after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultCursor {
+    pub created_at: i64,
+    pub content_hash: String,
+}
+
+/// One page of [`crate::VaultStore::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPage {
+    pub rows: Vec<VaultListRow>,
+    pub has_more: bool,
+}
+
 /// The row returned by [`crate::VaultStore::get`].
 pub struct VaultRecord {
     pub content_hash: String,

@@ -53,6 +53,8 @@ pub enum EndpointId {
     ListUserProfiles,
     ListProjects,
     CleanupStatus,
+    ListVaultEntries,
+    GetVaultEntry,
 }
 
 /// One pinned endpoint: its identity, its HTTP method and its path template.
@@ -258,6 +260,17 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "GET",
         template: "/api/cleanup/status",
     },
+    // W8d: the read-only vault surface (port-only; no upstream counterpart).
+    EndpointSpec {
+        id: EndpointId::ListVaultEntries,
+        method: "GET",
+        template: "/api/vault",
+    },
+    EndpointSpec {
+        id: EndpointId::GetVaultEntry,
+        method: "GET",
+        template: "/api/vault/{id}",
+    },
 ];
 
 /// Compile-time totality: one row per `EndpointId`, in declaration order.
@@ -306,9 +319,11 @@ const _: () = {
         | EndpointId::ListProjectMilestones
         | EndpointId::ListUserProfiles
         | EndpointId::ListProjects
-        | EndpointId::CleanupStatus => {}
+        | EndpointId::CleanupStatus
+        | EndpointId::ListVaultEntries
+        | EndpointId::GetVaultEntry => {}
     }
-    assert!(ENDPOINTS.len() == EndpointId::CleanupStatus as usize + 1);
+    assert!(ENDPOINTS.len() == EndpointId::GetVaultEntry as usize + 1);
     let mut i: usize = 0;
     while i < ENDPOINTS.len() {
         assert!(ENDPOINTS[i].id as usize == i);
@@ -382,6 +397,10 @@ const SESSION_PATHS: &[&str] = &[
 
 const STATS_PATHS: &[&str] = &["/api/stats"];
 
+/// W8d: the tag's page, then one entry's payload. `/api/vault` first — the
+/// panel resolves the tag from `/api/tags` before either of these.
+const VAULT_PATHS: &[&str] = &["/api/vault", "/api/vault/{id}"];
+
 const AGENT_PATHS: &[&str] = &[
     // Issue 116: the picker's roster, then the chosen project's milestones.
     "/api/projects",
@@ -405,6 +424,7 @@ pub fn endpoints_for(route: RouteId) -> &'static [&'static str] {
         RouteId::SessionHistory => SESSION_PATHS,
         RouteId::Agents => AGENT_PATHS,
         RouteId::Stats => STATS_PATHS,
+        RouteId::Vault => VAULT_PATHS,
     }
 }
 

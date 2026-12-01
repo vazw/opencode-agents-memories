@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use mem_core::config::{Config, ConfigPaths};
 use mem_core::env::ProcessEnv;
 use mem_core::scope::Scope;
@@ -2333,5 +2335,182 @@ fn test_audit_escaping_symlink_at_episodic_is_refused() {
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false),
         "post-state: the audit repaired nothing (the link is still a link)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W8d — the vault read surface through the binary's own wiring
+// ---------------------------------------------------------------------------
+
+/// The vault read routes' container tag (its 16-hex segment IS the vault scope).
+const VAULT_TAG: &str = "mem_project_0123456789abcdef";
+/// The vault scope hash behind [`VAULT_TAG`].
+const VAULT_SCOPE: &str = "0123456789abcdef";
+/// The exact `503` body an encryption-off configuration answers.
+const VAULT_DISABLED_BODY: &str =
+    r#"{"success":false,"error":"vault unavailable: encryption disabled in this configuration"}"#;
+
+/// Puts one vault row through a real `VaultStore` and answers its hash.
+///
+/// The store and its runtime are dropped before the child spawns, so no open
+/// connection survives into the engine (the `seed_rows` discipline).
+fn seed_vault_row(store_config: &StoreConfig, payload: &[u8]) -> String {
+    let runtime = mem_store::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the vault seed's own current_thread runtime builds");
+    runtime.block_on(async {
+        let store = mem_vault::VaultStore::new(store_config.clone());
+        store
+            .put(
+                VAULT_SCOPE,
+                mem_vault::VaultEntry {
+                    content: payload.to_vec(),
+                    mime_type: Some("text/plain".to_string()),
+                    source_ref: "manual:wiring".to_string(),
+                    created_by: "agent".to_string(),
+                },
+            )
+            .await
+            .expect("seed the vault row")
+    })
+}
+
+/// The sorted object keys of a JSON object.
+fn sorted_keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// The default configuration (no sandbox config file) leaves encryption off, so
+/// the vault read route answers its own `503` class — never the unwired `501`.
+#[test]
+fn test_production_wiring_answers_503_for_the_vault_read_route() {
+    let _lock = serial();
+    let root = scratch_dir("vault-503");
+    let home = root.join("home");
+    let storage = root.join("storage");
+    let dist = root.join("dist");
+    std::fs::create_dir_all(&home).expect("create the sandbox home");
+    std::fs::create_dir_all(&storage).expect("create storage root");
+    write_shell(&dist);
+
+    let stderr_path = root.join("engine.err");
+    let port = free_port();
+    let _child = spawn_engine_with_home(&storage, port, &dist, &stderr_path, &home);
+    wait_for_port(port);
+
+    let (status, raw) = http_get(port, "/api/vault", None);
+    assert_eq!(
+        status, 401,
+        "a token-less vault request must answer 401 (and write the token): {raw}"
+    );
+    let token = wait_for_token(&storage.join(".auth-token"));
+
+    let (status, raw) = http_get(port, &format!("/api/vault?tag={VAULT_TAG}"), Some(&token));
+    assert_eq!(
+        status, 503,
+        "the binary wires the vault port and the default config leaves encryption off: {raw}"
+    );
+    assert_eq!(
+        response_body(&raw),
+        VAULT_DISABLED_BODY,
+        "the fixed 503 body"
+    );
+    assert!(
+        !storage.join("vault").exists() && !storage.join("vault-keys").exists(),
+        "a refused read mints no key material and no vault directory"
+    );
+}
+
+/// Encryption on: one seeded row is served by the list route, and its payload
+/// never rides the wire in any encoding.
+#[test]
+fn test_vault_list_never_carries_the_entry_payload() {
+    let _lock = serial();
+    let root = scratch_dir("vault-leak");
+    let home = root.join("home");
+    let storage = root.join("storage");
+    let dist = root.join("dist");
+    std::fs::create_dir_all(&home).expect("create the sandbox home");
+    std::fs::create_dir_all(&storage).expect("create storage root");
+    write_shell(&dist);
+    write_config(&home, "{\"databaseEncryptionEnabled\": true}");
+
+    // The store config is DERIVED from the same resolved config the child
+    // loads, with only `storage_path` overridden (Decision 5): `from_core`
+    // carries the sandbox default path, while the child is spawned with
+    // `--storage-root={storage}`.
+    let mut store_config = mem_store::config::from_core(&resolve_sandbox_config(&home));
+    store_config.storage_path = storage.clone();
+    assert!(
+        store_config.database_encryption_enabled,
+        "fixture precondition: the sandbox config turns encryption on"
+    );
+    let payload = format!("vault-leak-sentinel-{}-end", "z".repeat(64)).into_bytes();
+    let hash = seed_vault_row(&store_config, &payload);
+
+    let stderr_path = root.join("engine.err");
+    let port = free_port();
+    let _child = spawn_engine_with_home(&storage, port, &dist, &stderr_path, &home);
+    wait_for_port(port);
+
+    let (status, raw) = http_get(port, "/api/vault", None);
+    assert_eq!(status, 401, "a token-less request answers 401: {raw}");
+    let token = wait_for_token(&storage.join(".auth-token"));
+
+    let (status, raw) = http_get(port, &format!("/api/vault?tag={VAULT_TAG}"), Some(&token));
+    assert_eq!(status, 200, "the seeded row is served: {raw}");
+    let body = response_body(&raw);
+
+    // (i) the row's identity and its byte count are on the wire.
+    assert!(body.contains(&hash), "the row's hash is listed: {body}");
+    assert!(
+        body.contains(&format!("\"sizeBytes\":{}", payload.len())),
+        "the row's byte count is listed: {body}"
+    );
+
+    // (ii) none of the payload's three encodings.
+    let plain = String::from_utf8(payload.clone()).expect("the sentinel is ASCII");
+    let encoded = STANDARD.encode(&payload);
+    let hex: String = payload.iter().fold(String::new(), |mut acc, byte| {
+        acc.push_str(&format!("{byte:02x}"));
+        acc
+    });
+    for (name, form) in [
+        ("raw", plain.as_str()),
+        ("base64", encoded.as_str()),
+        ("hex", hex.as_str()),
+    ] {
+        assert!(
+            !body.contains(form),
+            "the payload must not ride the list response as {name}: {body}"
+        );
+    }
+
+    // (iii) the page's key sets are exact, so a `Vec<u8>` field (a numeric
+    // array) or any other extra field is caught whatever its type.
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("the list answers JSON");
+    assert_eq!(parsed["success"], serde_json::Value::Bool(true), "{body}");
+    assert_eq!(
+        sorted_keys(&parsed["data"]),
+        vec!["entries", "hasMore", "nextCursor"],
+        "the page object carries exactly its three keys: {body}"
+    );
+    assert_eq!(
+        sorted_keys(&parsed["data"]["entries"][0]),
+        vec![
+            "createdAt",
+            "createdBy",
+            "hash",
+            "mimeType",
+            "sizeBytes",
+            "sourceRef"
+        ],
+        "the entry object carries exactly its six keys: {body}"
     );
 }

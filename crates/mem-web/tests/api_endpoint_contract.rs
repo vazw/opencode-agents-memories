@@ -31,8 +31,8 @@ fn router_with_fakes() -> (std::sync::Arc<common::fakes::FakeBackend>, axum::Rou
 async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
     assert_eq!(
         ROUTE_TABLE.len(),
-        43,
-        "the pinned table is 43 rows (issue 41 adds `GET /api/cleanup/status`)"
+        45,
+        "the pinned table is 45 rows (W8d adds the two vault read rows)"
     );
 
     let mut keys: Vec<(&str, &str)> = ROUTE_TABLE
@@ -52,8 +52,8 @@ async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
         .filter(|row| row.path.starts_with("/api/"))
         .count();
     assert_eq!(
-        api_rows, 41,
-        "33 upstream API entries + 2 session stubs + 1 port-only row + the W6.6 milestone row          + the 2 port-only rows of issues 115 (`GET /api/user-profiles`) and 116          (`GET /api/projects`) + issue 43 W6c's `GET /api/prompts/{{id}}/erasure`          + issue 41's `GET /api/cleanup/status`"
+        api_rows, 43,
+        "33 upstream API entries + 2 session stubs + 1 port-only row + the W6.6 milestone row          + the 2 port-only rows of issues 115 (`GET /api/user-profiles`) and 116          (`GET /api/projects`) + issue 43 W6c's `GET /api/prompts/{{id}}/erasure`          + issue 41's `GET /api/cleanup/status`          + W8d's `GET /api/vault` and `GET /api/vault/{{id}}`"
     );
 
     let catalog_rows = ROUTE_TABLE

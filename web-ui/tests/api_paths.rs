@@ -56,6 +56,9 @@ fn test_pinned_endpoints_are_the_exact_rest_set() {
         ("GET", "/api/projects"),
         // Issue 141: the maintenance section's auto-cleanup status row.
         ("GET", "/api/cleanup/status"),
+        // W8d: the read-only vault surface.
+        ("GET", "/api/vault"),
+        ("GET", "/api/vault/{id}"),
     ]
     .into_iter()
     .collect();
@@ -113,8 +116,8 @@ fn test_agents_route_consumes_the_project_and_milestone_endpoints() {
     // milestone template (the pre-picker screen).
     assert_eq!(
         ENDPOINTS.len(),
-        38,
-        "the pinned REST table grew by the project-roster row and the issue-141 cleanup-status row"
+        40,
+        "the pinned REST table grew by the two W8d vault read rows"
     );
     let expected: &[&str] = &["/api/projects", "/api/projects/{project_id}/milestones"];
     assert_eq!(
@@ -122,4 +125,19 @@ fn test_agents_route_consumes_the_project_and_milestone_endpoints() {
         expected,
         "Agents consumes the project roster and the milestone projection"
     );
+}
+
+#[wasm_bindgen_test]
+fn test_vault_route_consumes_the_two_vault_endpoints() {
+    // W8d: the screen reads the tag's page, then one entry's payload — two
+    // templates, in that order. Mutant: a single `/api/vault` template (the
+    // detail request's `fill` would then have nothing to fill).
+    let expected: &[&str] = &["/api/vault", "/api/vault/{id}"];
+    assert_eq!(endpoints_for(RouteId::Vault), expected);
+    let detail = endpoint(EndpointId::GetVaultEntry);
+    assert_eq!(detail.method, "GET");
+    assert_eq!(detail.template, "/api/vault/{id}");
+    let list = endpoint(EndpointId::ListVaultEntries);
+    assert_eq!(list.method, "GET");
+    assert_eq!(list.template, "/api/vault");
 }

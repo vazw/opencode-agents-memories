@@ -38,6 +38,7 @@ use crate::paths::{EndpointId, encode_component, project_path};
 use crate::routes::{Owner, RouteId};
 use crate::skill_library::SkillLibraryPanel;
 use crate::state_block::{BlockKind, SessionState, StateBlock, session_state};
+use crate::vault::VaultPanel;
 use thaw::{Badge, BadgeAppearance, BadgeColor, Button, ButtonType, Card};
 
 /// The pure placeholder description for a screen state.
@@ -94,6 +95,7 @@ pub fn ScreenBody(route: RouteId, state: ScreenState) -> impl IntoView {
             RouteId::SkillLibrary => view! { <SkillLibraryPanel/> }.into_any(),
             RouteId::ExportImport => view! { <ExportImportPanel/> }.into_any(),
             RouteId::Stats => view! { <StatsPanel/> }.into_any(),
+            RouteId::Vault => view! { <VaultPanel/> }.into_any(),
         },
     }
 }

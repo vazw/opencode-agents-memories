@@ -63,6 +63,10 @@ pub fn state_for(id: RouteId) -> ScreenState {
             owner: spec.owner,
             endpoints: endpoints_for(id),
         },
+        RouteId::Vault => ScreenState::Live {
+            owner: spec.owner,
+            endpoints: endpoints_for(id),
+        },
         RouteId::ExportImport => ScreenState::Live {
             owner: spec.owner,
             endpoints: endpoints_for(id),
@@ -114,5 +118,6 @@ pub fn nav_icon(route: RouteId) -> icondata_core::Icon {
         RouteId::SessionHistory => icondata_ai::AiHistoryOutlined,
         RouteId::Agents => icondata_ai::AiTeamOutlined,
         RouteId::Stats => icondata_ai::AiBarChartOutlined,
+        RouteId::Vault => icondata_ai::AiLockOutlined,
     }
 }

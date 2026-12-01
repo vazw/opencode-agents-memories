@@ -1181,6 +1181,10 @@ pub struct WebStoreDeps {
     /// The root crate passes it to `episodic_milestone_port(..)` for
     /// `.with_milestones(..)`.
     pub facts: Option<Arc<mem_facts::store::FactsStore>>,
+    /// W8d: the vault store (the same handle the capture feeder writes
+    /// through). The root crate wraps it in its `VaultPort` adapter for
+    /// `.with_vault(..)`.
+    pub vault: Arc<mem_vault::VaultStore>,
     /// The engine's embedder, wrapped by the root into the mem-web embed port.
     pub embedder: Arc<dyn mem_embed::embedder::Embedder>,
 }
@@ -1729,6 +1733,7 @@ pub async fn run_in_runtime(
         profile: runtime.profile.clone(),
         episodic: runtime.store.clone(),
         facts: runtime.facts.clone(),
+        vault: runtime.vault.clone(),
         embedder: runtime.embedder.clone(),
     });
     let web = match launcher

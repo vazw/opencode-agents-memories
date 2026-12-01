@@ -55,6 +55,7 @@ use opencode_agents_memory::cleanup_tick::CleanupTrigger;
 use opencode_agents_memory::portability_backend::ProductionPortabilityFactory;
 #[cfg(feature = "shard-consolidation")]
 use opencode_agents_memory::shard_consolidation;
+use opencode_agents_memory::vault_port;
 use opencode_agents_memory::web_dist::{self, ResolvedDist};
 
 /// The workspace crates in composition order — printed by
@@ -258,7 +259,10 @@ impl WebLauncher for RootWebLauncher {
                     .with_milestones(episodic_milestone_port(
                         deps.episodic.clone(),
                         deps.facts.clone(),
-                    ));
+                    ))
+                    // W8d: the vault read surface serves the SAME store the
+                    // capture feeder writes through.
+                    .with_vault(vault_port::vault_port(deps.vault.clone()));
                     Arc::new(match maintenance.as_ref() {
                         Some(port) => builder.with_maintenance(Arc::clone(port)),
                         None => builder,

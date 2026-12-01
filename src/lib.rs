@@ -19,5 +19,6 @@ pub mod cleanup_tick;
 pub mod portability_backend;
 #[cfg(feature = "shard-consolidation")]
 pub mod shard_consolidation;
+pub mod vault_port;
 pub mod web_dist;
 pub mod web_identity;

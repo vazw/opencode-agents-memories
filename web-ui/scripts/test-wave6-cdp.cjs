@@ -42,7 +42,7 @@ async function readyMemories() {
   return evaluate(`new Promise((resolve,reject)=>{const start=Date.now();const timer=setInterval(()=>{const el=document.querySelector('[data-testid="memories-range"]');if(el&&/of 6221$/.test(el.textContent.trim())){clearInterval(timer);resolve(Date.now()-start)}else if(Date.now()-start>20000){clearInterval(timer);reject(Error('memories readiness timeout | '+document.body.innerText.slice(0,120)))}},100)})`);
 }
 function install(scenario) {
-  return `(()=>{const f=${JSON.stringify(fixture)};window.__scenario=${JSON.stringify(scenario)};window.__requests=[];window.__OPENCODE_MEM_TOKEN__='synthetic-wave6-marker';const original=window.fetch.bind(window);window.fetch=async(input,options={})=>{const u=new URL(typeof input==='string'?input:input.url,location.href);if(!u.pathname.startsWith('/api/'))return original(input,options);const method=options.method||'GET';const headers=new Headers(options.headers);let data,status=200;if(u.pathname==='/api/memories')data=f.memories;else if(u.pathname==='/api/search')data=f.search;else if(u.pathname==='/api/tags')data=f.tags;else if(u.pathname==='/api/stats')data=f.stats;else if(u.pathname==='/api/projects')data=f.projects;else if(u.pathname==='/api/health')data=f.health;else if(u.pathname==='/api/user-profile')data=f.profile;else if(u.pathname==='/api/user-profiles')data=f.roster;else if(u.pathname==='/api/cleanup/status'&&method==='GET'){if(window.__scenario==='degraded'){status=501;data={success:false,error:'the endpoint is not available in this build'}}else data=window.__ranOnce?f.cleanupStatus:window.__scenario==='never'?f.cleanupStatusNever:window.__scenario==='auto-running'?f.cleanupStatusRunning:f.cleanupStatus}else if(u.pathname==='/api/cleanup'&&method==='POST'){window.__ranOnce=true;data=f.cleanupReport}else{status=404;data={success:false}}window.__requests.push({path:u.pathname,query:u.search,method,tokenPresent:headers.get('x-opencode-mem-token')==='synthetic-wave6-marker',status});await new Promise(r=>setTimeout(r,30));return new Response(JSON.stringify(u.pathname==='/api/health'?data:{success:true,data}),{status,headers:{'Content-Type':'application/json'}})};})()`;
+  return `(()=>{const f=${JSON.stringify(fixture)};window.__scenario=${JSON.stringify(scenario)};window.__requests=[];window.__OPENCODE_MEM_TOKEN__='synthetic-wave6-marker';const VA='mem_project_aaaaaaaaaaaaaaaa',VB='mem_project_bbbbbbbbbbbbbbbb';const rowOf=t=>({hash:(t===VA?'a':'b').repeat(64),sourceRef:'manual:'+(t===VA?'tag-a':'tag-b'),mimeType:'text/plain',sizeBytes:5,createdAt:1700000000000,createdBy:'agent'});const original=window.fetch.bind(window);window.fetch=async(input,options={})=>{const u=new URL(typeof input==='string'?input:input.url,location.href);if(!u.pathname.startsWith('/api/'))return original(input,options);const method=options.method||'GET';const headers=new Headers(options.headers);let data,raw,status=200;if(u.pathname==='/api/memories')data=f.memories;else if(u.pathname==='/api/search')data=f.search;else if(u.pathname==='/api/tags')data=window.__scenario==='two-tags'?{project:[{tag:VA,projectName:'A'},{tag:VB,projectName:'B'}],user:[]}:f.tags;else if(u.pathname==='/api/stats')data=f.stats;else if(u.pathname==='/api/projects')data=f.projects;else if(u.pathname==='/api/health')data=f.health;else if(u.pathname==='/api/user-profile')data=f.profile;else if(u.pathname==='/api/user-profiles')data=f.roster;else if(u.pathname==='/api/cleanup/status'&&method==='GET'){if(window.__scenario==='degraded'){status=501;data={success:false,error:'the endpoint is not available in this build'}}else data=window.__ranOnce?f.cleanupStatus:window.__scenario==='never'?f.cleanupStatusNever:window.__scenario==='auto-running'?f.cleanupStatusRunning:f.cleanupStatus}else if(u.pathname==='/api/cleanup'&&method==='POST'){window.__ranOnce=true;data=f.cleanupReport}else if(u.pathname==='/api/vault'){if(window.__scenario==='two-tags'){const t=u.searchParams.get('tag');data={entries:t===VA||t===VB?[rowOf(t)]:[],hasMore:false,nextCursor:null}}else{status=503;raw='{"success":false,"error":"vault unavailable: encryption disabled in this configuration"}'}}else if(u.pathname.startsWith('/api/vault/')&&window.__scenario==='two-tags'){const t=u.pathname.endsWith('a'.repeat(64))?VA:VB;data={...rowOf(t),contentBase64:btoa('payload-of-'+(t===VA?'tag-a':'tag-b'))}}else{status=404;data={success:false}}window.__requests.push({path:u.pathname,query:u.search,method,tokenPresent:headers.get('x-opencode-mem-token')==='synthetic-wave6-marker',status});await new Promise(r=>setTimeout(r,30));return new Response(raw??JSON.stringify(u.pathname==='/api/health'?data:{success:true,data}),{status,headers:{'Content-Type':'application/json'}})};})()`;
 }
 async function navigate(route, scenario = 'normal', width = 1280, theme = 'light') {
   pageErrors = [];
@@ -392,6 +392,46 @@ const cases = {
     assert.ok(state.requests.every(r => r.status < 400), `non-2xx request(s): ${JSON.stringify(state.requests.filter(r => !(r.status < 400)))}`);
     assert.ok(state.rows > 0, `no .stats-day rows rendered (rows=${state.rows})`);
     return { n: state.requests.length, stats: state.requests.filter(r => r.path === '/api/stats').map(r => r.status), rows: state.rows, pageErrors: pageErrors.length };
+  },
+  // --- W8d: the vault screen ----------------------------------------------
+  async vault_screen_mounts_and_reports_the_stub_status() {
+    await navigate('/vault');
+    const block = await evaluate(`new Promise((resolve,reject)=>{const start=Date.now();const timer=setInterval(()=>{const el=document.querySelector('.vault-screen .state-block');if(el){clearInterval(timer);resolve({cls:el.className,testid:el.getAttribute('data-testid'),text:el.innerText})}else if(Date.now()-start>20000){clearInterval(timer);reject(Error('vault mount timeout | '+document.body.innerText.slice(0,160)))}},100)})`);
+    assert.ok(block.cls.split(' ').includes('state-error'), 'the 503 answers the panel failed arm: ' + block.cls);
+    assert.ok(/cannot be read/i.test(block.text), 'the arm is EncryptionDisabled, not a generic failure: ' + block.text);
+    assert.ok(!/server error 503/.test(block.text), 'the arm renders the panel copy, not ApiError Display: ' + block.text);
+    assert.equal(block.testid, 'vault-state', 'the block carries the panel testid');
+    const link = await evaluate(`(()=>{const a=document.querySelector('a.thaw-nav-item[href="/vault"]');return a?{current:a.getAttribute('aria-current')}:null})()`);
+    assert.ok(link && link.current === 'page', 'the nav entry exists and is selected: ' + JSON.stringify(link));
+    const calls = await evaluate(`window.__requests.filter(r=>r.path==='/api/vault')`);
+    assert.equal(calls.length, 1, 'one fetch per resolved tag: ' + JSON.stringify(calls));
+    assert.equal(calls[0].status, 503, 'the request reached the envelope path at the stubbed 503');
+    const tag = calls[0].query.match(/(?:^|\?)tag=([^&]+)/);
+    assert.ok(tag && tag[1].length > 0, 'the request carries a non-empty ?tag=: ' + calls[0].query);
+    assert.equal(pageErrors.length, 0, 'no page error: ' + JSON.stringify(pageErrors));
+    return { state: block.cls, requests: 1 };
+  },
+  // The picker replaces the page; Load more is the only append path. A switch
+  // that appends leaves tag A's row under tag B's selection, and one that keeps
+  // the open detail renders tag A's payload under tag B.
+  async vault_tag_switch_replaces_the_page_and_drops_the_detail() {
+    await navigate('/vault', 'two-tags');
+    const waitRows = n => evaluate(`new Promise((resolve,reject)=>{const start=Date.now();const timer=setInterval(()=>{const rows=document.querySelectorAll('.vault-row');if(rows.length===${n}){clearInterval(timer);resolve(rows.length)}else if(Date.now()-start>15000){clearInterval(timer);reject(Error('rows timeout, got '+rows.length))}},100)})`);
+    await waitRows(1);
+    await click('.vault-row button'); // open tag A's payload
+    await evaluate(`new Promise((resolve,reject)=>{const start=Date.now();const timer=setInterval(()=>{if(document.querySelector('.vault-detail')){clearInterval(timer);resolve(true)}else if(Date.now()-start>15000){clearInterval(timer);reject(Error('detail timeout'))}},100)})`);
+    await evaluate(`(()=>{const s=document.querySelector('.vault-toolbar select');s.value='mem_project_bbbbbbbbbbbbbbbb';s.dispatchEvent(new Event('change',{bubbles:true}))})()`);
+    // Settles on the wanted state, but a timeout resolves too: the assertions
+    // below then report the defect itself instead of a timeout.
+    await evaluate(`new Promise(resolve=>{const start=Date.now();const timer=setInterval(()=>{const rows=document.querySelectorAll('.vault-row');if((rows.length===1&&/tag-b/.test(rows[0].textContent))||Date.now()-start>15000){clearInterval(timer);resolve(rows.length)}},100)})`);
+    const after = await evaluate(`(()=>({rows:Array.from(document.querySelectorAll('.vault-row')).map(r=>r.textContent.trim()),detail:!!document.querySelector('.vault-detail'),calls:window.__requests.filter(r=>r.path==='/api/vault').map(r=>r.query)}))()`);
+    assert.equal(after.rows.length, 1, 'switch appends instead of replacing: ' + JSON.stringify(after.rows));
+    assert.ok(/tag-b/.test(after.rows[0]) && !/tag-a/.test(after.rows[0]), "the surviving row is not tag B's: " + after.rows[0]);
+    assert.equal(after.detail, false, "the previous tag's detail survived the switch");
+    assert.equal(after.calls.length, 2, 'exactly one list fetch per tag: ' + JSON.stringify(after.calls));
+    assert.ok(/\?tag=mem_project_bbbb/.test(after.calls[1]), 'second fetch is not tag B: ' + after.calls[1]);
+    assert.equal(pageErrors.length, 0, 'no page error: ' + JSON.stringify(pageErrors));
+    return { rows: after.rows, detail: after.detail, calls: after.calls };
   },
 };
 (async () => {

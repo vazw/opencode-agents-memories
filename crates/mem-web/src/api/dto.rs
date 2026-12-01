@@ -792,3 +792,44 @@ pub struct PromotedFactDto {
     pub content: String,
     pub created_at: i64,
 }
+
+/// One `GET /api/vault` row: metadata only, never the payload.
+///
+/// The field is `hash`, not the vault's own column name: only `mem-vault` may
+/// name the store's entry id, and the wire name is `hash`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultEntryDto {
+    pub hash: String,
+    pub source_ref: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: i64,
+    pub created_at: i64,
+    pub created_by: String,
+}
+
+/// The keyset position a `GET /api/vault` page resumes after.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultCursorDto {
+    pub created_at: i64,
+    pub hash: String,
+}
+
+/// One `GET /api/vault` page.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultListDto {
+    pub entries: Vec<VaultEntryDto>,
+    pub has_more: bool,
+    pub next_cursor: Option<VaultCursorDto>,
+}
+
+/// One `GET /api/vault/{id}` row: the list projection plus the base64 payload.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultEntryDetailDto {
+    #[serde(flatten)]
+    pub entry: VaultEntryDto,
+    pub content_base64: String,
+}

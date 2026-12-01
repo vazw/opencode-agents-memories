@@ -1,11 +1,11 @@
 //! The REST surface: the pinned route table and the router that registers it.
 //!
 //! Upstream `web-server.ts` dispatches 33 API method+path entries; the pinned
-//! table holds **43 rows** (41 of them `/api/*`, 2 OpenCode catalog paths).
+//! table holds **45 rows** (43 of them `/api/*`, 2 OpenCode catalog paths).
 //! `/api/health` is row 1 and is registered by
-//! [`crate::server::build_router`] (W6.1 shipped it); [`api_router`] makes 35
-//! `.route(…)` calls in this file (`grep -c '^\s*\.route('
-//! crates/mem-web/src/api/mod.rs` = 35), plus the two route-layer `DELETE`
+//! [`crate::server::build_router`] (W6.1 shipped it); [`api_router`] makes
+//! 37 `.route(…)` calls in this file (`grep -c '^\s*\.route('
+//! crates/mem-web/src/api/mod.rs` = 37), plus the two route-layer `DELETE`
 //! branches on the static `bulk-delete` paths (upstream's `"Invalid ID"`
 //! branch — see the static-shadowing note below).
 //!
@@ -44,6 +44,7 @@ pub mod skills;
 pub mod stats;
 pub mod store_adapter;
 pub mod tags;
+pub mod vault;
 
 use std::sync::Arc;
 
@@ -89,11 +90,11 @@ pub struct RouteSpec {
     pub expectation: RouteExpectation,
 }
 
-/// The pinned REST surface (43 rows): upstream's rows plus the port's own
+/// The pinned REST surface (45 rows): upstream's rows plus the port's own
 /// additions.
 ///
 /// Both the contract test and the auth walk iterate this constant.
-pub const ROUTE_TABLE: [RouteSpec; 43] = [
+pub const ROUTE_TABLE: [RouteSpec; 45] = [
     RouteSpec {
         method: "GET",
         path: "/api/health",
@@ -398,6 +399,21 @@ pub const ROUTE_TABLE: [RouteSpec; 43] = [
         module: "api/projects.rs",
         expectation: RouteExpectation::Success,
     },
+    // W8d — port-only: the vault read surface (no upstream counterpart).
+    RouteSpec {
+        method: "GET",
+        path: "/api/vault",
+        upstream_line: "n/a — port-only (vault read slice)",
+        module: "api/vault.rs",
+        expectation: RouteExpectation::Success,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/vault/{id}",
+        upstream_line: "n/a — port-only (vault read slice)",
+        module: "api/vault.rs",
+        expectation: RouteExpectation::Success,
+    },
     // Issue 48.14 — port-only (47.1-B2′): no upstream counterpart. Appended
     // LAST so the shared-router envelope walk is not perturbed by the fake
     // profile being deleted before the other profile rows are probed.
@@ -415,7 +431,7 @@ pub fn is_catalog_path(path: &str) -> bool {
     path == "/skills/index.json" || (path.starts_with("/skills/") && path.ends_with(".md"))
 }
 
-/// Builds the API router (the 40 non-health table paths + the two static
+/// Builds the API router (the 42 non-health table paths + the two static
 /// `DELETE` route-layer branches).
 ///
 /// The 1 MiB body cap is layered here, so it applies to every API method and
@@ -517,6 +533,9 @@ pub fn api_router() -> Router<Arc<AppState>> {
             "/api/projects/{project_id}/milestones",
             get(milestones::list_milestones),
         )
+        // W8d: the read-only vault surface (port-only; no upstream counterpart).
+        .route("/api/vault", get(vault::list_vault_entries))
+        .route("/api/vault/{id}", get(vault::get_vault_entry))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
 }
 
@@ -687,6 +706,17 @@ pub fn port_failure(endpoint: &'static str, error: ports::PortError) -> Response
                 .unwrap_or(axum::http::StatusCode::SERVICE_UNAVAILABLE),
             envelope::error("shard storage is temporarily unavailable — the shard file is missing"),
         ),
+        // W8d: the vault read lane's two typed refusals. Both bodies are FIXED
+        // strings (no path, no size, no tag), and the encryption refusal is a
+        // "not reachable here" 503, not a fault.
+        ports::PortError::VaultEncryptionDisabled => envelope::json(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            envelope::error(ports::VAULT_ENCRYPTION_DISABLED),
+        ),
+        ports::PortError::VaultEntryTooLarge => envelope::json(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            envelope::error(ports::VAULT_ENTRY_TOO_LARGE),
+        ),
     }
 }
 
@@ -706,6 +736,9 @@ fn response_status(error: &ports::PortError) -> u16 {
         // Issue 130: the read lane's typed refusal for a missing registered
         // shard file — temporarily unavailable, not broken.
         ports::PortError::ShardFileMissing { .. } => StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        // W8d: the vault read lane's two refusals.
+        ports::PortError::VaultEncryptionDisabled => StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        ports::PortError::VaultEntryTooLarge => StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
     }
 }
 
@@ -721,6 +754,8 @@ fn error_variant_token(error: &ports::PortError) -> &'static str {
         ports::PortError::ModelMismatch(_) => "ModelMismatch",
         ports::PortError::Busy => "Busy",
         ports::PortError::ShardFileMissing { .. } => "ShardFileMissing",
+        ports::PortError::VaultEncryptionDisabled => "VaultEncryptionDisabled",
+        ports::PortError::VaultEntryTooLarge => "VaultEntryTooLarge",
     }
 }
 

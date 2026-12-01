@@ -25,7 +25,7 @@ use mem_store::schema_migrations::{MigrationOptions, apply_schema_migrations};
 use mem_store::tokio::sync::OnceCell;
 
 use crate::VaultError;
-use crate::entry::{VaultEntry, VaultRecord};
+use crate::entry::{VaultCursor, VaultEntry, VaultListRow, VaultPage, VaultRecord};
 use crate::key;
 
 /// The migration label (tracing only).
@@ -33,6 +33,17 @@ pub(crate) const VAULT_MIGRATION_LABEL: &str = "vault";
 
 /// Highest `vault.db` schema version this build knows (ADR-0021).
 pub(crate) const VAULT_MAX_KNOWN: i64 = 1;
+
+/// One metadata page, keyset-ordered by `(created_at, content_hash)` descending.
+///
+/// The second key makes the order total: `created_at` alone leaves equal-key
+/// rows in engine-decided order, so paging across a tie could repeat or skip.
+const LIST_VAULT_SQL: &str = "\
+SELECT content_hash, source_ref, mime_type, created_at, created_by, length(content) AS size_bytes \
+  FROM vault_entries \
+ WHERE (?1 IS NULL OR created_at < ?1 OR (created_at = ?1 AND content_hash < ?2)) \
+  ORDER BY created_at DESC, content_hash DESC \
+  LIMIT ?3";
 
 /// One scope's lazy state: one manager (hence one key) and one open handle.
 ///
@@ -259,6 +270,16 @@ impl VaultStore {
         scope: &str,
         content_hash: &str,
     ) -> Result<Option<VaultRecord>, VaultError> {
+        // Same prologue as `list`: validate, refuse when encryption is
+        // disabled, and answer an absent vault without opening it — `ready`
+        // would mint the key and create the database on a read.
+        let db_path = self.db_path(scope)?;
+        if !self.config.database_encryption_enabled {
+            return Err(VaultError::EncryptionRequired);
+        }
+        if !db_path.exists() {
+            return Ok(None);
+        }
         let db = self.ready(scope).await?;
         let rows = db
             .query(
@@ -282,6 +303,64 @@ impl VaultStore {
             created_by: row.text("created_by").unwrap_or_default(),
         };
         Ok(Some(record))
+    }
+
+    /// One metadata page of a scope's vault, newest first.
+    ///
+    /// The order is `validate_scope` → refuse when encryption is disabled →
+    /// existence → open (ADR-0012 D-3): a read never mints key material, and a
+    /// scope with no vault answers an empty page. The projection carries only
+    /// metadata plus `length(content)`; the payload never leaves the file.
+    pub async fn list(
+        &self,
+        scope: &str,
+        limit: usize,
+        cursor: Option<&VaultCursor>,
+    ) -> Result<VaultPage, VaultError> {
+        let db_path = self.db_path(scope)?;
+        if !self.config.database_encryption_enabled {
+            return Err(VaultError::EncryptionRequired);
+        }
+        if !db_path.exists() {
+            return Ok(VaultPage {
+                rows: Vec::new(),
+                has_more: false,
+            });
+        }
+        let limit = limit.clamp(1, 200);
+        // Selecting `limit + 1` makes `has_more` exact at the boundary.
+        let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
+        let db = self.ready(scope).await?;
+        let (bound_at, bound_hash) = match cursor {
+            Some(cursor) => (
+                mem_store::db::Value::Integer(cursor.created_at),
+                mem_store::db::Value::Text(cursor.content_hash.clone()),
+            ),
+            None => (mem_store::db::Value::Null, mem_store::db::Value::Null),
+        };
+        let rows = db
+            .query(
+                LIST_VAULT_SQL,
+                vec![bound_at, bound_hash, mem_store::db::Value::Integer(fetch)],
+            )
+            .await?;
+        let mut page: Vec<VaultListRow> = rows
+            .iter()
+            .map(|row| VaultListRow {
+                content_hash: row.text("content_hash").unwrap_or_default(),
+                source_ref: row.text("source_ref").unwrap_or_default(),
+                mime_type: row.text("mime_type"),
+                created_at: row.i64("created_at").unwrap_or(0),
+                created_by: row.text("created_by").unwrap_or_default(),
+                size_bytes: row.i64("size_bytes").unwrap_or(0),
+            })
+            .collect();
+        let has_more = page.len() > limit;
+        page.truncate(limit);
+        Ok(VaultPage {
+            rows: page,
+            has_more,
+        })
     }
 
     /// Builds the per-scope manager.

@@ -1,11 +1,11 @@
-//! The eight port seams behind the REST surface.
+//! The nine port seams behind the REST surface.
 //!
 //! Upstream `api-handlers.ts` reaches the process-wide singletons
 //! (`tursoShardManager`, `tursoConnectionManager`, `tursoVectorSearch`,
 //! `embeddingService`, `userPromptManager`, `userProfileManager`,
 //! `skillsManager`, the cleanup/deduplication/migration services). The port
 //! keeps the same boundaries but makes them injectable: every handler talks to
-//! one of the eight object-safe traits below, never to a store type. The
+//! one of the nine object-safe traits below, never to a store type. The
 //! production adapters live in [`super::store_adapter`]; the tests inject
 //! in-memory fakes.
 //!
@@ -24,7 +24,9 @@ use mem_embed::embedder::EmbedTask;
 use mem_store::error::ShardModelMismatch;
 use serde_json::Value;
 
-use super::dto::{MilestoneItemDto, ProjectRowDto};
+use super::dto::{
+    MilestoneItemDto, ProjectRowDto, VaultCursorDto, VaultEntryDetailDto, VaultListDto,
+};
 
 /// A resolved shard (upstream `ShardInfo`, minus the registry bookkeeping the
 /// handlers do not read).
@@ -476,7 +478,29 @@ pub enum PortError {
         /// The shard file's own name component, for diagnostics. Log-only.
         file_name: String,
     },
+    /// The vault read lane cannot answer because database encryption is
+    /// disabled in this configuration. Answered `503` with a fixed body: the
+    /// vault is not reachable here, not broken here. Carries no data at all.
+    #[error("{}", VAULT_ENCRYPTION_DISABLED)]
+    VaultEncryptionDisabled,
+    /// A vault entry's payload is past the display cap. Answered `413` with a
+    /// fixed body; the size itself is not echoed.
+    #[error("{}", VAULT_ENTRY_TOO_LARGE)]
+    VaultEntryTooLarge,
 }
+
+/// The vault read lane's `503` body (D-3: an encryption-off configuration).
+pub const VAULT_ENCRYPTION_DISABLED: &str =
+    "vault unavailable: encryption disabled in this configuration";
+
+/// The vault detail lane's `413` body (an entry past the display cap).
+pub const VAULT_ENTRY_TOO_LARGE: &str = "vault entry is too large to display";
+
+/// The largest `?limit` the vault list handler forwards.
+pub const VAULT_LIST_LIMIT_MAX: usize = 200;
+
+/// The `?limit` the vault list handler uses when the query omits it.
+pub const VAULT_LIST_LIMIT_DEFAULT: usize = 50;
 
 /// The memory store seam.
 #[async_trait]
@@ -789,7 +813,7 @@ pub trait SessionPort: Send + Sync {
     /// milestones, newest activity first, bounded by `limit`.
     ///
     /// It lives on this port because the session side of the union is the
-    /// episodic store's, and splitting it into a ninth port would duplicate the
+    /// episodic store's, and splitting it into an extra port would duplicate the
     /// same handle.
     async fn projects(&self, limit: usize) -> Result<Vec<ProjectRowDto>, PortError>;
 }
@@ -810,7 +834,29 @@ pub trait MilestonePort: Send + Sync {
     ) -> Result<Vec<MilestoneItemDto>, PortError>;
 }
 
-/// The eight ports bundled into the shared state.
+/// The W8d vault read seam.
+///
+/// `mem-web` may not depend on `mem-vault` (`tests/workspace_deps.rs`); the
+/// production adapter lives in the root crate and is injected through
+/// [`ApiServices::with_vault`]. Reads only: nothing here writes, erases,
+/// rotates or searches.
+#[async_trait]
+pub trait VaultPort: Send + Sync {
+    /// One metadata page of `scope`'s vault, newest first. `cursor: None` is
+    /// the first page.
+    async fn list(
+        &self,
+        scope: &str,
+        limit: usize,
+        cursor: Option<VaultCursorDto>,
+    ) -> Result<VaultListDto, PortError>;
+
+    /// One entry's list projection plus its base64 payload. `None` is a miss.
+    async fn open(&self, scope: &str, hash: &str)
+    -> Result<Option<VaultEntryDetailDto>, PortError>;
+}
+
+/// The nine ports bundled into the shared state.
 #[derive(Clone)]
 pub struct ApiServices {
     pub memory: Arc<dyn MemoryPort>,
@@ -821,6 +867,7 @@ pub struct ApiServices {
     pub maintenance: Arc<dyn MaintenancePort>,
     pub sessions: Arc<dyn SessionPort>,
     pub milestones: Arc<dyn MilestonePort>,
+    pub vault: Arc<dyn VaultPort>,
 }
 
 impl ApiServices {
@@ -835,7 +882,8 @@ impl ApiServices {
             embed: unavailable.clone(),
             maintenance: unavailable.clone(),
             sessions: unavailable.clone(),
-            milestones: unavailable,
+            milestones: unavailable.clone(),
+            vault: unavailable,
         }
     }
 
@@ -863,6 +911,7 @@ impl ApiServices {
             maintenance: Arc::new(UnavailablePort),
             sessions: Arc::new(UnavailablePort),
             milestones: Arc::new(UnavailablePort),
+            vault: Arc::new(UnavailablePort),
         }
     }
 
@@ -881,6 +930,12 @@ impl ApiServices {
     /// W6.6 injects the episodic milestone projection.
     pub fn with_milestones(mut self, milestones: Arc<dyn MilestonePort>) -> Self {
         self.milestones = milestones;
+        self
+    }
+
+    /// W8d injects the vault read adapter (the root crate's `vault_port`).
+    pub fn with_vault(mut self, vault: Arc<dyn VaultPort>) -> Self {
+        self.vault = vault;
         self
     }
 
@@ -1195,6 +1250,26 @@ impl MilestonePort for UnavailablePort {
         _project_id: &str,
         _limit: usize,
     ) -> Result<Vec<MilestoneItemDto>, PortError> {
+        Err(PortError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl VaultPort for UnavailablePort {
+    async fn list(
+        &self,
+        _scope: &str,
+        _limit: usize,
+        _cursor: Option<VaultCursorDto>,
+    ) -> Result<VaultListDto, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    async fn open(
+        &self,
+        _scope: &str,
+        _hash: &str,
+    ) -> Result<Option<VaultEntryDetailDto>, PortError> {
         Err(PortError::Unavailable)
     }
 }
