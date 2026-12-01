@@ -192,10 +192,11 @@ bytes) silently yields 168 chars from one.
 
 ### Residuals, wave 3
 
-1. **R1 (live, unfixed).** A model-authored over-long description still fails `validate_analysis_value`
-   and the round still retries the same batch. Needs a new decision (truncate-and-re-validate versus
-   accept-and-mark); not a validator relaxation. Settled by reading `first` beside the stored row length
-   in the same DB copy: a `first` naming a description with an in-bound stored row is R1, not Fix B.
+1. **R1 (dissolved by measurement, 2026-12-01 — see "R1 closed" at the end of this file).** A model-authored
+   over-long description still fails `validate_analysis_value` and the round still retries the same batch.
+   Needed a decision (truncate-and-re-validate versus accept-and-mark); not a validator relaxation. Settled
+   by reading `first` beside the stored row length in the same DB copy: a `first` naming a description with
+   an in-bound stored row is R1, not Fix B.
 2. **R2.** Workflow `steps` strings are still embedded verbatim and unbounded; only
    `userProfileMaxContextBytes` caps the whole context.
 3. **R3.** `<user_profile>` injection keeps rendering a stored over-bound description until a round heals
@@ -482,3 +483,49 @@ owner's, and it activates both waves together — W1's salve and keys, W2's `Req
 changed its failure mode from a discarded round to a per-item drop with a ` · N skipped` suffix, which is what
 Q1/Q4 decided, but the over-long proposal itself still costs a usable item. R2 and R6 are bounded by W1's
 `TRAIT_MAX_CHARS` ceiling on `steps[]`, `evidence[]` and learning-path topic/description.
+
+### R1 closed — dissolved by measurement (2026-12-01)
+
+**Method (READ, not inferred).** The learner's only production event sink is `mem_core::logging::log`
+(`crates/mem-bridge/src/composition.rs:430-432`), which writes `~/.opencode-mem/opencode-mem.log` plus
+`opencode-mem-YYYY-MM-DD.log` rotations. The live directory was never touched: the log and every rotation were
+copied to `.tmp/scratch/` and the copies were grepped for `profile.learning_items_dropped`, with each event's
+`dropped[]` array aggregated by `(field, rule)`.
+
+**Result.** Two events exist, both 2026-12-01, both on the native arm:
+
+| ts (+07:00) | session | accepted | dropped |
+|---|---|---|---|
+| 16:08:28 | `ses_dcf45ce6…` | 8 | 9 |
+| 16:31:45 | `ses_dcf1cf64…` | 2 | 3 |
+
+Rules that fired, across every retained log:
+
+| field | rule | count |
+|---|---|---|
+| `preferences.confidence` | `out_of_range` | 8 |
+| `preferences.evidence` | `not_array` | 3 |
+| `workflows.steps` | `not_array` | 1 |
+| any | `too_long` | **0** |
+
+**Decision: R1 is not built.** The splitter design (sentence-boundary split, `TRAIT_MAX_CHARS` hard cut,
+`TRAIT_MIN_CHARS` floor, a `userProfile*` cap defaulting to 4, replace-the-last-part past the cap, rejoin on
+render) repairs exactly the `too_long` rule, which has fired zero times in any retained log. Every observed drop
+is a shape fault — a confidence outside `0.0..=1.0` (`USER_PROFILE_LLM_CONFIDENCE_MAX`, `validation.rs:30`, with
+the prompt asking 0.3-0.5 and the schema declaring `minimum: 0, maximum: 1`) or a scalar where the schema declares
+an array. A string splitter cannot repair either. Per the repo workflow this is the *neither* outcome: a
+measurement that dissolves the work, closed as measurement rather than as a deliverable.
+
+**What the measurement surfaced instead.** The salve suppresses the external-provider fallback for the native
+arm's partially-invalid replies. `learning_service.rs` calls `external_complete` at two sites only — `:419`
+(native transport fault) and `:443` (`parse_analysis` returning `Payload`) — while `dropped` (`:456`) is consumed
+solely by the event at `:463-480` and a count at `:515`, never by a fallback decision. Before W1 the same reply
+raised `ProfileError::Payload` and the external arm ran; after W1 the round merges the survivors and ends. The
+external arm is not free (154–220 s on the production body), so the policy is a trade-off rather than a fix:
+fall back only when `accepted == 0`, fall back when drops exceed accepted, or keep the salve and accept the loss.
+All three are pinnable with a fake gateway and no live model. Recorded as a `bug-pattern` memory, not as work.
+
+**Limits.** n=2 rounds, one native model, one hour. Enough to refute "the over-long proposal dominates", not
+enough to characterise the model's error rate or to price a 2× latency change. The number that would settle the
+fallback question is the drop rate per round over a day of ticks.
+
