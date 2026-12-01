@@ -35,8 +35,8 @@ use web_ui::core_screens::{
     memories_request, memories_view, memory_body, memory_preview, memory_tag_more_label,
     memory_toggle_label, page_after_shrink, pin_memory_spec, profile_counts_line,
     profile_identity_control, profile_view, range_text, search_debounce_step, search_spec,
-    settings_view, sorted_shards, stats_spec, tags_json, tags_view, unpin_memory_spec,
-    visible_tags,
+    settings_view, shard_scope_label, sorted_shards, stats_spec, tags_json, tags_view,
+    unpin_memory_spec, visible_tags,
 };
 use web_ui::paths::{ENDPOINTS, EndpointId, encode_component};
 
@@ -1876,4 +1876,94 @@ fn test_buckets_total_sums_all_buckets() {
     ];
     assert_eq!(buckets_total(&buckets), 7, "the badge is the SUM");
     assert_eq!(buckets_total(&[]), 0, "no buckets, no errors");
+}
+
+// -------------------------------------------------------------------------
+// Scope-cell project name (ours, additive: `projectName`)
+// -------------------------------------------------------------------------
+
+#[wasm_bindgen_test]
+fn test_shard_scope_label_prefers_project_name() {
+    let view = ShardStatsView {
+        project_name: Some("demo-app".to_string()),
+        scope_hash: "c1c2c3d4e5f67890".to_string(),
+        ..ShardStatsView::default()
+    };
+    assert_eq!(shard_scope_label(&view), "demo-app");
+}
+
+#[wasm_bindgen_test]
+fn test_shard_scope_label_falls_back_to_the_8_char_hash() {
+    let no_name = ShardStatsView {
+        scope_hash: "c1c2c3d4e5f67890".to_string(),
+        ..ShardStatsView::default()
+    };
+    assert_eq!(shard_scope_label(&no_name), "c1c2c3d4");
+
+    let no_hash = ShardStatsView::default();
+    assert_eq!(shard_scope_label(&no_hash), "—");
+}
+
+#[wasm_bindgen_test]
+fn test_shard_scope_label_never_renders_a_path() {
+    let path_shaped = ShardStatsView {
+        project_name: Some("/home/x/proj/".to_string()),
+        scope_hash: "c1c2c3d4e5f67890".to_string(),
+        ..ShardStatsView::default()
+    };
+    assert_eq!(shard_scope_label(&path_shaped), "proj");
+
+    let blank = ShardStatsView {
+        project_name: Some("   ".to_string()),
+        scope_hash: "c1c2c3d4e5f67890".to_string(),
+        ..ShardStatsView::default()
+    };
+    assert_eq!(shard_scope_label(&blank), "c1c2c3d4");
+}
+
+#[wasm_bindgen_test]
+fn test_sorted_shards_ignores_the_project_name() {
+    // Same scope, same memory count: the shard index decides, and a name is
+    // never part of the sort key (a name-dependent order would reorder the
+    // table between two loads of the same data).
+    let shards = vec![
+        ShardStatsView {
+            scope: "project".to_string(),
+            memory_count: 5,
+            shard_index: 0,
+            project_name: Some("zzz".to_string()),
+            ..ShardStatsView::default()
+        },
+        ShardStatsView {
+            scope: "project".to_string(),
+            memory_count: 5,
+            shard_index: 1,
+            project_name: Some("aaa".to_string()),
+            ..ShardStatsView::default()
+        },
+    ];
+    let sorted = sorted_shards(&shards);
+    let keys: Vec<(&str, u32)> = sorted
+        .iter()
+        .map(|s| (s.project_name.as_deref().unwrap_or(""), s.shard_index))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![("zzz", 0), ("aaa", 1)],
+        "index asc, never the name"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_shard_stats_view_decodes_without_project_name() {
+    let legacy: ShardStatsView =
+        serde_json::from_str(r#"{"scope":"user","scopeHash":"c1c2c3d4e5f67890"}"#)
+            .expect("a payload without projectName still decodes");
+    assert_eq!(legacy.project_name, None);
+
+    let named: ShardStatsView = serde_json::from_str(
+        r#"{"scope":"project","scopeHash":"c1c2c3d4e5f67890","projectName":"demo-app"}"#,
+    )
+    .expect("the additive field decodes");
+    assert_eq!(named.project_name.as_deref(), Some("demo-app"));
 }

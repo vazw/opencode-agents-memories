@@ -232,6 +232,11 @@ pub struct ShardStatsDto {
     pub duplicate_tag_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Our addition (not upstream): the shard's resolved project name, bare
+    /// directory name only — never a path (D-9). Absent when no walked row
+    /// carried one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 
 /// The profile summary of `GET /api/stats` (upstream `ProfileStats`) — counts

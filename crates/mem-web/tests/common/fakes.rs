@@ -621,6 +621,7 @@ impl MemoryPort for FakeBackend {
                 memory_type: row.memory_type.clone(),
                 created_at: row.created_at,
                 tags: row.tags.clone(),
+                project_name: row.project_name.clone(),
             })
             .collect())
     }

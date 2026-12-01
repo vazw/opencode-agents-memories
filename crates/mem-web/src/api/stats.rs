@@ -82,6 +82,15 @@ pub async fn stats(
 /// goes to `tracing` only — upstream echoes `error.message`; we must not.
 const SHARD_QUERY_FAILED: &str = "shard query failed";
 
+/// D-9: the wire carries a bare directory name, never a path. `project_name`
+/// is already a basename in this store; this normalizes a stray path to its
+/// last non-empty segment and treats whitespace-only as absent.
+fn project_basename(raw: &str) -> Option<&str> {
+    raw.trim()
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+}
+
 /// Collects registered shard health while preserving the existing stats
 /// totals (upstream `collectShardStats`, walked over the memory port).
 ///
@@ -121,6 +130,7 @@ pub(crate) async fn collect_shard_stats(
             newest_created_at: None,
             duplicate_tag_count: 0,
             error: None,
+            project_name: None,
         };
 
         if !dto.file_exists {
@@ -140,10 +150,20 @@ pub(crate) async fn collect_shard_stats(
         let mut oldest: Option<i64> = None;
         let mut newest: Option<i64> = None;
         let mut tag_groups: BTreeMap<String, u64> = BTreeMap::new();
+        let mut project_name: Option<String> = None;
 
         match state.api.memory.stats_memories(&shard).await {
             Ok(rows) => {
                 for row in &rows {
+                    // First non-empty name in row order wins; one slot, never a
+                    // map, so no iteration order can influence the label.
+                    if project_name.is_none() {
+                        project_name = row
+                            .project_name
+                            .as_deref()
+                            .and_then(project_basename)
+                            .map(str::to_string);
+                    }
                     if row.container_tag.contains(USER_MARKER) {
                         local_user += 1;
                     } else if row.container_tag.contains(PROJECT_MARKER) {
@@ -166,6 +186,7 @@ pub(crate) async fn collect_shard_stats(
                     .values()
                     .map(|count| count.saturating_sub(1))
                     .sum();
+                dto.project_name = project_name;
 
                 // The whole walk succeeded: commit the local contribution.
                 total_user += local_user;
@@ -803,5 +824,19 @@ mod parse_tests {
             && day.profile_injections == 0
             && day.compaction_injections == 0
             && day.errors.is_empty()));
+    }
+
+    /// D-9: the Scope cell carries a bare directory name. Whitespace-only and
+    /// separator-only inputs are absent, not labels.
+    #[test]
+    fn test_project_basename_matrix() {
+        assert_eq!(project_basename("proj"), Some("proj"));
+        assert_eq!(project_basename("  proj  "), Some("proj"));
+        assert_eq!(project_basename("a/b/"), Some("b"));
+        assert_eq!(project_basename("/home/x/proj"), Some("proj"));
+        assert_eq!(project_basename("a\\b"), Some("b"));
+        assert_eq!(project_basename(""), None);
+        assert_eq!(project_basename("   "), None);
+        assert_eq!(project_basename("/"), None);
     }
 }

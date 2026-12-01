@@ -151,6 +151,7 @@ fn stats_memory_row(row: &Row) -> MemoryStatsRow {
         memory_type: row.text("type"),
         created_at: row.i64("created_at").unwrap_or(0),
         tags: row.text("tags"),
+        project_name: row.text("project_name"),
     }
 }
 

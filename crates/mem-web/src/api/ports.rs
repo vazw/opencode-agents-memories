@@ -67,13 +67,17 @@ pub struct MemoryRow {
     pub has_tags_vector: bool,
 }
 
-/// Stats Candidate A narrow projection row (container_tag, type, created_at, tags).
+/// Stats Candidate A narrow projection row (container_tag, type, created_at,
+/// tags, project_name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryStatsRow {
     pub container_tag: String,
     pub memory_type: Option<String>,
     pub created_at: i64,
     pub tags: Option<String>,
+    /// Ours (additive): the Stats page's Scope cell label. A bare directory
+    /// name only — never a path (D-9); `None` when the store carries none.
+    pub project_name: Option<String>,
 }
 
 impl From<MemoryRow> for MemoryStatsRow {
@@ -83,6 +87,7 @@ impl From<MemoryRow> for MemoryStatsRow {
             memory_type: row.memory_type,
             created_at: row.created_at,
             tags: row.tags,
+            project_name: row.project_name,
         }
     }
 }

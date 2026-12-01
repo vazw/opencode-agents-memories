@@ -903,6 +903,7 @@ async fn test_stats_memories_default_fallback() {
     r.memory_type = Some("note".to_string());
     r.created_at = 42;
     r.tags = Some("t".to_string());
+    r.project_name = Some("fallback-proj".to_string());
     let port = DefaultPort { rows: vec![r] };
     let out: Vec<MemoryStatsRow> = port.stats_memories(&shard).await.expect("stats");
     assert_eq!(out.len(), 1);
@@ -910,6 +911,11 @@ async fn test_stats_memories_default_fallback() {
     assert_eq!(out[0].memory_type, Some("note".to_string()));
     assert_eq!(out[0].created_at, 42);
     assert_eq!(out[0].tags, Some("t".to_string()));
+    assert_eq!(
+        out[0].project_name.as_deref(),
+        Some("fallback-proj"),
+        "the default projection must carry the row's project name"
+    );
 }
 
 #[tokio::test]
@@ -960,4 +966,105 @@ async fn test_stats_by_type_skips_empty_kind() {
     );
     assert_eq!(user_stats["oldestCreatedAt"], "1970-01-01T00:00:01.000Z");
     assert_eq!(user_stats["newestCreatedAt"], "1970-01-01T00:00:03.000Z");
+}
+
+// -------------------------------------------------------------------------
+// Scope-cell project name (ours, additive: `projectName`)
+// -------------------------------------------------------------------------
+
+/// Backs the project shard with a real (empty) file and seeds one memory row
+/// per `names` entry, in order. Repointing `db_path` first means the canonical
+/// fixture row (still owned by the old ref) drops out of the walk, so the walk
+/// sees exactly `names`.
+fn project_shard_with_names(
+    backend: &common::fakes::FakeBackend,
+    dir: &TempDir,
+    names: &[Option<&str>],
+) -> ShardRef {
+    let project_db = dir.path().join("project_bbbbbbbbbbbbbbbb_shard_0.db");
+    std::fs::write(&project_db, b"").expect("the project db file is writable");
+    backend.set_shard_db_path(Scope::Project, PROJECT_HASH, project_db);
+    let shard = backend.project_shard();
+    for (index, name) in names.iter().enumerate() {
+        let mut seeded = memory_row(&format!("name_row_{index}"), PROJECT_TAG);
+        seeded.project_name = name.map(str::to_string);
+        backend.seed_memory(&shard, seeded);
+    }
+    shard
+}
+
+/// One shard row of the answer, by scope.
+fn shard_row<'a>(data: &'a Value, scope: &str) -> &'a Value {
+    data["shards"]
+        .as_array()
+        .expect("shards is an array")
+        .iter()
+        .find(|shard| shard["scope"] == scope)
+        .unwrap_or_else(|| panic!("the {scope} shard is present"))
+}
+
+#[tokio::test]
+async fn test_stats_shard_reports_the_first_non_empty_project_name() {
+    let dir = TempDir::new("stats-first-project-name");
+    let log_dir = dir.path().join("logs");
+    std::fs::create_dir_all(&log_dir).expect("the log dir is creatable");
+    let (backend, _) = fake_services();
+    project_shard_with_names(
+        &backend,
+        &dir,
+        &[None, Some(""), Some("alpha"), Some("beta")],
+    );
+
+    let (status, body) = get_stats(stats_router(backend, log_dir), "").await;
+    assert_eq!(status, 200, "{body}");
+    let project = shard_row(&body["data"], "project");
+    assert_eq!(
+        project["projectName"],
+        serde_json::json!("alpha"),
+        "first non-empty name in row order wins: {project}"
+    );
+}
+
+#[tokio::test]
+async fn test_stats_shard_omits_project_name_when_no_row_carries_one() {
+    let dir = TempDir::new("stats-no-project-name");
+    let log_dir = dir.path().join("logs");
+    std::fs::create_dir_all(&log_dir).expect("the log dir is creatable");
+    let (backend, _) = fake_services();
+
+    // The user shard is walked over one row whose `project_name` is None; the
+    // project shard's db file is missing, so no walk runs for it at all.
+    let user_db = dir.path().join("user_aaaaaaaaaaaaaaaa_shard_0.db");
+    std::fs::write(&user_db, b"").expect("the user db file is writable");
+    backend.set_shard_db_path(Scope::User, USER_HASH, user_db);
+    let user = backend.user_shard();
+    backend.seed_memory(&user, memory_row("no_name_user_row", USER_TAG));
+
+    let (status, body) = get_stats(stats_router(backend, log_dir), "").await;
+    assert_eq!(status, 200, "{body}");
+    for scope in ["user", "project"] {
+        let shard = shard_row(&body["data"], scope);
+        assert!(
+            shard.get("projectName").is_none(),
+            "`projectName` must be absent, not null (and never the db file name): {shard}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_stats_shard_project_name_is_the_last_path_segment() {
+    let dir = TempDir::new("stats-project-name-basename");
+    let log_dir = dir.path().join("logs");
+    std::fs::create_dir_all(&log_dir).expect("the log dir is creatable");
+    let (backend, _) = fake_services();
+    project_shard_with_names(&backend, &dir, &[Some("/home/x/proj/")]);
+
+    let (status, body) = get_stats(stats_router(backend, log_dir), "").await;
+    assert_eq!(status, 200, "{body}");
+    let project = shard_row(&body["data"], "project");
+    assert_eq!(
+        project["projectName"],
+        serde_json::json!("proj"),
+        "D-9: a bare directory name, never a path: {project}"
+    );
 }

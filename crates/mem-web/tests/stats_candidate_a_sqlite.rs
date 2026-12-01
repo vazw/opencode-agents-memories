@@ -48,24 +48,30 @@ async fn seeded_project_shard(label: &str) -> (RealStore, ShardInfo) {
     let shard = create_shard(&store, Scope::Project, HASH, 0).await;
 
     // Insert three memories with out-of-order timestamps and a duplicate tag.
-    for (id, created_at, memory_type, tags) in [
+    // The fifth element is the row's `project_name`: only `m1` carries one, so
+    // a wrong adapter column read reds the assertion instead of passing on a
+    // fixture-wide literal.
+    for (id, created_at, memory_type, tags, project_name) in [
         (
             "m1",
             1500i64,
             Some("note".to_string()),
             Some("shared-tag".to_string()),
+            Some("candidate-a".to_string()),
         ),
         (
             "m2",
             3000i64,
             Some("note".to_string()),
             Some("shared-tag".to_string()),
+            None,
         ),
         (
             "m3",
             1000i64,
             Some("fact".to_string()),
             Some("other-tag".to_string()),
+            None,
         ),
     ] {
         let db = store
@@ -91,7 +97,7 @@ async fn seeded_project_shard(label: &str) -> (RealStore, ShardInfo) {
                 user_name: None,
                 user_email: None,
                 project_path: None,
-                project_name: None,
+                project_name,
                 git_repo_url: None,
                 source_prompt_created_at: None,
             },
@@ -145,6 +151,9 @@ async fn test_stats_candidate_a_sqlite_e2e_parity() {
     assert_eq!(s["newestCreatedAt"], json!("1970-01-01T00:00:03.000Z"));
     assert_eq!(s["duplicateTagCount"], json!(1));
     assert_eq!(s["fileExists"], json!(true));
+    // The only test that proves SQL column -> adapter `row.text("project_name")`
+    // -> DTO: a wrong column name reds this while the fake-store tests stay green.
+    assert_eq!(s["projectName"], json!("candidate-a"));
 }
 
 /// Issue 130 at the ADAPTER layer: `stats.rs:108`'s `db_path.exists()`

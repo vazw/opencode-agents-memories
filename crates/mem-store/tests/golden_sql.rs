@@ -431,8 +431,9 @@ mod frozen {
     pub const FROZEN_GET_SHARD_METADATA_VALUE: &str =
         r#"SELECT value FROM shard_metadata WHERE key = ?"#;
     /// Stats Candidate A narrow projection (no ORDER BY, no content/vector).
+    /// `project_name` is ours (additive) — the Stats page's Scope cell.
     pub const FROZEN_GET_STATS_MEMORIES: &str =
-        r#"SELECT container_tag, type, created_at, tags FROM memories"#;
+        r#"SELECT container_tag, type, created_at, tags, project_name FROM memories"#;
 }
 
 use mem_store::config::{Platform, StoreConfig};

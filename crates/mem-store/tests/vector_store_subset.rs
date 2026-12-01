@@ -502,6 +502,12 @@ async fn test_get_stats_memories_narrow_projection_no_order_by() {
     assert!(row.text("type").is_some());
     assert!(row.i64("created_at").is_some());
     assert!(row.text("tags").is_some());
+    // The stats walk's Scope cell needs the shard's project name: the narrow
+    // projection carries it (the `record` fixture inserts `AggregateProject`).
+    assert_eq!(
+        row.text("project_name").as_deref(),
+        Some("AggregateProject")
+    );
 
     // Narrow projection: content and vector must be absent.
     assert!(row.text("content").is_none());

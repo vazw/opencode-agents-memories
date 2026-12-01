@@ -1846,6 +1846,9 @@ pub struct ShardStatsView {
     pub duplicate_tag_count: u64,
     #[serde(default)]
     pub error: Option<String>,
+    /// Our addition: the resolved project name, bare directory name only.
+    #[serde(default)]
+    pub project_name: Option<String>,
 }
 
 /// One day of the 14-day daily series (upstream `StatsDaily`).
@@ -2296,6 +2299,27 @@ fn stats_daily_table(daily: &[DailyStatsView]) -> AnyView {
     .into_any()
 }
 
+/// The Scope cell's second line: the shard's project name when the store
+/// carries one, else the 8-char scope hash, else an em dash.
+pub fn shard_scope_label(shard: &ShardStatsView) -> String {
+    let name = shard
+        .project_name
+        .as_deref()
+        .map(str::trim)
+        .and_then(|raw| raw.rsplit(['/', '\\']).find(|segment| !segment.is_empty()));
+    match name {
+        Some(name) => name.to_string(),
+        None => {
+            let hash = shard.scope_hash.chars().take(8).collect::<String>();
+            if hash.is_empty() {
+                "—".to_string()
+            } else {
+                hash
+            }
+        }
+    }
+}
+
 /// The shards table, [`sorted_shards`] order: scope, file, vectors, dates,
 /// duplicates and the per-shard error.
 fn stats_shards_table(shards: &[ShardStatsView]) -> AnyView {
@@ -2305,8 +2329,7 @@ fn stats_shards_table(shards: &[ShardStatsView]) -> AnyView {
     let rows: Vec<_> = sorted_shards(shards)
         .into_iter()
         .map(|shard| {
-            let hash = shard.scope_hash.chars().take(8).collect::<String>();
-            let hash = if hash.is_empty() { "—".to_string() } else { hash };
+            let scope_label = shard_scope_label(&shard);
             let file_state = if shard.file_exists { "present" } else { "missing" };
             let active = if shard.is_active { "active" } else { "inactive" };
             let mismatch = (shard.memory_count != shard.registered_vector_count).then(|| {
@@ -2319,7 +2342,7 @@ fn stats_shards_table(shards: &[ShardStatsView]) -> AnyView {
                 <TableRow class="stats-shard-row">
                     <TableCell>
                         <p>{shard.scope.clone()}</p>
-                        <p class="stats-hash">{hash}</p>
+                        <p class="stats-hash">{scope_label}</p>
                     </TableCell>
                     <TableCell>
                         <p>{shard.file_name.clone()}</p>
