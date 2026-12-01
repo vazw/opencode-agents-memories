@@ -429,3 +429,56 @@ ceiling test green without binding anything; (c) `docs/agents/testing.md` and
 `docs/agents/upstream-tests-9086c65.txt` still claim one disposition per upstream test file and that upstream is
 the behavioural contract — Q11 abandons parity, so both claims are now false and must be amended rather than
 left.
+
+## Wave W2 of the residuals — test honesty and the parity ruling (landed `85b1d02`)
+
+The three items Q10 left for this wave, all measured at HEAD before and after.
+
+Blueprint: `.tmp/blueprints/blueprint-20261201-0429-179-w2-test-honesty-r2.md`, body `9ccbcc6f5113`, 17 files.
+Review: `.tmp/progress/179-w2-test-honesty.review-1.md`. Ledger: `.tmp/progress/179-w2-test-honesty.ledger.md`.
+
+**R8 closed.** `plugin/src/plugin.js:1552-1565` defines `shouldRefresh` with `Object.defineProperty(…,
+enumerable: false)`, and nothing asserted it — the reviewer's descriptor-enumerable mutant once scored a full
+green. The new case asserts presence (`Reflect.ownKeys`), the descriptor flag, and the V1 consequence
+(`Object.keys`, for-in, spread), so it reddens both for `enumerable: true` and for a definition that disappears;
+it stays green when only the value function changes. Run by name (`19/19` in file, `301/301` suite), `plugin/src`
+and `plugin/dist` untouched, `dist-sync` 2/2.
+
+**The name-pin decoy is deleted, not supplemented.** `test_learning_gateway_builds_the_raised_ceiling_provider`
+asserted that the learner's source text contains `build_learning_manual_provider` — green even if the gateway
+never reaches that constructor. The replacement injects a transport into `build_learning_gateway` (a 4th
+parameter; production still passes `ReqwestTransport`, `profile_learning.rs:408-413`) and asserts the wire: the
+configured attempt budget, the configured timeout, Arm 2 binding a provider, and the native arm's JSON-mode
+prompt. The seam is necessary because no existing parameter observes construction. Mutants: M2a and M2b red on the
+budget assertion (`:1121`), M2d reds at `provider_gateway.rs:131` — the seam the shipped test actually drives —
+and M2c was not re-run, under a three-per-review cap.
+
+**Parity amended by deletion.** Owner ruling 2026-11-30 (Q11) abandons parity, so "the upstream suite is the
+behavioural contract" is removed from `docs/agents/testing.md` and `AGENTS.md` rather than softened, and the 11
+file-header doc comments that repeated it now say reference. ADR-0006 carries `amended in part` on its `Status:`
+line at `:3`, edited in place so `gold-worksheet.md`'s `L17-22`/`L30-36` citations still land; `:248` is retained
+as ADR history and is the single survivor of the inventory. The 140-row registry and its pin stay as provenance:
+`scripts/check-parity-matrix.sh` prints `140/140 rows (port 93, covered-by 17, N-A 30)` and exits 0, registry-row
+diff 0, scoped `ITEM3_PATHS` digest `16 15` over 14 files.
+
+**Two gate rounds, both on verification scope.** r1 was rejected because its delta digest (`-- docs AGENTS.md
+crates`) included Item 2's two files, so a faithful implementation measured `90 39` over 16 files against a
+declared `16 15`/14 — the tenth instance in this issue of a check a correct implementation fails. r2 rescoped both
+commands to an explicit 14-path list, added `git diff --name-only -- plugin/src plugin/dist` must be empty
+(`dist-sync` passes when both are edited alike, so it cannot catch a live-activation write), and corrected a
+claim that the manifest header drops the pin.
+
+**Deviations.** M2d was applied in `crates/mem-profile/src/provider_gateway.rs` rather than mem-bridge because that
+is where the JSON-vs-tool prompt is chosen; the reviewer confirmed the shipped test drives that seam
+(`native_complete` → `:1093`). A rustfmt-introduced trailing comma at the `:1054` call site was removed as
+formatting fallout. File count is 17, not the 16 the orchestrator's dispatch said — the blueprint's file structure
+was right.
+
+**Deploy.** Engine rebuilt and restaged as `abc1dd6b0d2c1bcd` (84,331,504 B), backup
+`opencode-agents-memory.pre-179-w2-20261130T2138Z`. `pid 25178` still runs the pre-W1 inode; the restart is the
+owner's, and it activates both waves together — W1's salve and keys, W2's `ReqwestTransport`-preserving signature.
+
+**Still open.** R1's decision (truncate-and-re-validate versus accept-and-mark) was not taken in either wave: W1
+changed its failure mode from a discarded round to a per-item drop with a ` · N skipped` suffix, which is what
+Q1/Q4 decided, but the over-long proposal itself still costs a usable item. R2 and R6 are bounded by W1's
+`TRAIT_MAX_CHARS` ceiling on `steps[]`, `evidence[]` and learning-path topic/description.
