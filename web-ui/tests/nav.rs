@@ -151,6 +151,8 @@ fn test_nav_only_marks_the_landed_routes_ready_or_live() {
             RouteId::Stats,
             // W8d: the read-only vault screen.
             RouteId::Vault,
+            // Memory Explorer Graph: the hub screen.
+            RouteId::Graph,
         ]
     );
 }
@@ -240,7 +242,7 @@ fn test_nav_icon_is_injective() {
         .iter()
         .map(|route| nav_icon(*route) as *const _ as usize)
         .collect();
-    assert_eq!(pointers.len(), 11);
+    assert_eq!(pointers.len(), 12);
 }
 
 #[wasm_bindgen_test]
@@ -258,5 +260,32 @@ fn test_vault_screen_is_live_and_consumes_the_vault_endpoints() {
     assert_eq!(
         web_ui::paths::endpoints_for(RouteId::Vault),
         &["/api/vault", "/api/vault/{id}"]
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_routes_nav_paths_include_graph() {
+    let id = web_ui::routes::resolve("/graph").expect("/graph must resolve");
+    let entry = entry_for(id);
+    assert_eq!(entry.path, "/graph");
+    assert_eq!(entry.label, "Graph");
+    assert_eq!(
+        entry.state,
+        ScreenState::Live {
+            owner: Owner::ThisWave,
+            endpoints: &[
+                "/api/tags",
+                "/api/user-profile",
+                "/api/projects",
+                "/api/graph"
+            ],
+        }
+    );
+    assert_eq!(nav_icon(id), icondata_ai::AiNodeIndexOutlined);
+    assert!(
+        web_ui::paths::ENDPOINTS
+            .iter()
+            .any(|e| e.method == "GET" && e.template == "/api/graph"),
+        "ENDPOINTS must contain GET /api/graph"
     );
 }

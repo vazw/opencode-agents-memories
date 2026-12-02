@@ -55,6 +55,7 @@ pub enum EndpointId {
     CleanupStatus,
     ListVaultEntries,
     GetVaultEntry,
+    GetGraph,
 }
 
 /// One pinned endpoint: its identity, its HTTP method and its path template.
@@ -271,6 +272,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "GET",
         template: "/api/vault/{id}",
     },
+    // Memory Explorer Graph: the scoped bucket projection.
+    EndpointSpec {
+        id: EndpointId::GetGraph,
+        method: "GET",
+        template: "/api/graph",
+    },
 ];
 
 /// Compile-time totality: one row per `EndpointId`, in declaration order.
@@ -321,9 +328,10 @@ const _: () = {
         | EndpointId::ListProjects
         | EndpointId::CleanupStatus
         | EndpointId::ListVaultEntries
-        | EndpointId::GetVaultEntry => {}
+        | EndpointId::GetVaultEntry
+        | EndpointId::GetGraph => {}
     }
-    assert!(ENDPOINTS.len() == EndpointId::GetVaultEntry as usize + 1);
+    assert!(ENDPOINTS.len() == EndpointId::GetGraph as usize + 1);
     let mut i: usize = 0;
     while i < ENDPOINTS.len() {
         assert!(ENDPOINTS[i].id as usize == i);
@@ -401,6 +409,16 @@ const STATS_PATHS: &[&str] = &["/api/stats"];
 /// panel resolves the tag from `/api/tags` before either of these.
 const VAULT_PATHS: &[&str] = &["/api/vault", "/api/vault/{id}"];
 
+/// Memory Explorer Graph: the initial tag comes from the tag list, the
+/// non-memory spokes reuse the profile and project rosters, and the memory
+/// buckets come from the one scoped graph read.
+const GRAPH_PATHS: &[&str] = &[
+    "/api/tags",
+    "/api/user-profile",
+    "/api/projects",
+    "/api/graph",
+];
+
 const AGENT_PATHS: &[&str] = &[
     // Issue 116: the picker's roster, then the chosen project's milestones.
     "/api/projects",
@@ -425,6 +443,7 @@ pub fn endpoints_for(route: RouteId) -> &'static [&'static str] {
         RouteId::Agents => AGENT_PATHS,
         RouteId::Stats => STATS_PATHS,
         RouteId::Vault => VAULT_PATHS,
+        RouteId::Graph => GRAPH_PATHS,
     }
 }
 

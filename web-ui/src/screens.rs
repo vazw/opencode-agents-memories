@@ -33,6 +33,7 @@ use crate::core_screens::{
     MemoriesPanel, ProfilePanel, SettingsPanel, StatsPanel, StatsView, TagsPanel,
 };
 use crate::export_import::ExportImportPanel;
+use crate::graph::GraphPanel;
 use crate::nav::ScreenState;
 use crate::paths::{EndpointId, encode_component, project_path};
 use crate::routes::{Owner, RouteId};
@@ -96,6 +97,7 @@ pub fn ScreenBody(route: RouteId, state: ScreenState) -> impl IntoView {
             RouteId::ExportImport => view! { <ExportImportPanel/> }.into_any(),
             RouteId::Stats => view! { <StatsPanel/> }.into_any(),
             RouteId::Vault => view! { <VaultPanel/> }.into_any(),
+            RouteId::Graph => view! { <GraphPanel/> }.into_any(),
         },
     }
 }

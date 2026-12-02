@@ -833,3 +833,30 @@ pub struct VaultEntryDetailDto {
     pub entry: VaultEntryDto,
     pub content_base64: String,
 }
+
+/// One leaf in a Memory Explorer Graph bucket.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphLeafDto {
+    pub id: String,
+    pub shard_index: u32,
+    pub created_at: i64,
+    pub label: String,
+}
+
+/// One bucket in the Memory Explorer Graph response.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphBucketDto {
+    pub total: u64,
+    pub leaves: Vec<GraphLeafDto>,
+}
+
+/// `GET /api/graph` response.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphResponseDto {
+    pub facts: GraphBucketDto,
+    pub decisions: GraphBucketDto,
+    pub other: GraphBucketDto,
+}

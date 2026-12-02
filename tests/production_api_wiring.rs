@@ -2514,3 +2514,52 @@ fn test_vault_list_never_carries_the_entry_payload() {
         "the entry object carries exactly its six keys: {body}"
     );
 }
+
+#[test]
+fn test_production_wiring_serves_graph_buckets() {
+    let _lock = serial();
+    let root = scratch_dir("graph-buckets");
+    let storage = root.join("storage");
+    let dist = root.join("dist");
+    std::fs::create_dir_all(&storage).expect("create storage root");
+    write_shell(&dist);
+
+    let core_config =
+        mem_core::config::Config::load_default(&ProcessEnv).expect("the resolved config loads");
+    let mut store_config = mem_store::config::from_core(&core_config);
+    store_config.storage_path = storage.clone();
+    seed_row(&storage, &store_config);
+
+    let port = free_port();
+    let stderr_path = root.join("engine.err");
+    let _child = spawn_engine(&storage, port, &dist, &stderr_path);
+    wait_for_port(port);
+
+    let (status, raw) = http_get(port, "/api/graph", None);
+    assert_eq!(status, 401, "token-less /api/graph must answer 401: {raw}");
+    let token = wait_for_token(&storage.join(".auth-token"));
+
+    let (status, raw) = http_get(port, &format!("/api/graph?tag={PROJECT_TAG}"), Some(&token));
+    assert_eq!(
+        status, 200,
+        "the binary's own composition root must serve /api/graph: {raw}"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(response_body(&raw)).expect("the graph answers JSON");
+    assert_eq!(body["success"], serde_json::Value::Bool(true), "{body}");
+    let data = &body["data"];
+    for key in ["facts", "decisions", "other"] {
+        assert!(data.get(key).is_some(), "missing key {key}: {body}");
+        assert!(data[key]["total"].is_u64(), "{key}.total: {body}");
+        assert!(data[key]["leaves"].is_array(), "{key}.leaves: {body}");
+    }
+    assert_eq!(
+        data["other"]["total"], 1,
+        "seeded note row in other: {body}"
+    );
+    let leaves = data["other"]["leaves"].as_array().expect("leaves array");
+    assert!(
+        leaves.iter().any(|leaf| leaf["id"] == MEMORY_ID),
+        "seeded row present: {body}"
+    );
+}

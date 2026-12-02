@@ -26,6 +26,7 @@ fn test_pinned_endpoints_are_the_exact_rest_set() {
         ("POST", "/api/memories/{id}/pin"),
         ("POST", "/api/memories/{id}/unpin"),
         ("GET", "/api/search"),
+        ("GET", "/api/graph"),
         ("GET", "/api/stats"),
         ("POST", "/api/cleanup"),
         ("POST", "/api/deduplicate"),
@@ -116,8 +117,8 @@ fn test_agents_route_consumes_the_project_and_milestone_endpoints() {
     // milestone template (the pre-picker screen).
     assert_eq!(
         ENDPOINTS.len(),
-        40,
-        "the pinned REST table grew by the two W8d vault read rows"
+        41,
+        "the pinned REST table grew by the two W8d vault read rows + graph"
     );
     let expected: &[&str] = &["/api/projects", "/api/projects/{project_id}/milestones"];
     assert_eq!(

@@ -1,6 +1,6 @@
 # mem-web
 
-**Purpose:** axum web explorer backend: upstream REST contract + the new session-history, milestone and roster endpoints (41 pinned `api::ROUTE_TABLE` rows).
+**Purpose:** axum web explorer backend: upstream REST contract + the new session-history, milestone and roster endpoints (46 pinned `api::ROUTE_TABLE` rows).
 
 **Ubiquitous language:**
 - **Gate** — the ordered request middleware in front of every route and of the SPA fallback. Its order is fixed: (0) the Host allowlist, (1) the Origin gate, (2) the `OPTIONS` preflight short-circuit, (3) Basic auth, (4) the API-token / local-token gate for `/api/*`, (5) the route. The gate is the only place where a request is admitted or refused; a route never re-implements a gate rule.

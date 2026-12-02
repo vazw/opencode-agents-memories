@@ -1,11 +1,11 @@
 //! The REST surface: the pinned route table and the router that registers it.
 //!
 //! Upstream `web-server.ts` dispatches 33 API method+path entries; the pinned
-//! table holds **45 rows** (43 of them `/api/*`, 2 OpenCode catalog paths).
+//! table holds **46 rows** (44 of them `/api/*`, 2 OpenCode catalog paths).
 //! `/api/health` is row 1 and is registered by
 //! [`crate::server::build_router`] (W6.1 shipped it); [`api_router`] makes
-//! 37 `.route(…)` calls in this file (`grep -c '^\s*\.route('
-//! crates/mem-web/src/api/mod.rs` = 37), plus the two route-layer `DELETE`
+//! 38 `.route(…)` calls in this file (`grep -c '^\s*\.route('
+//! crates/mem-web/src/api/mod.rs` = 38), plus the two route-layer `DELETE`
 //! branches on the static `bulk-delete` paths (upstream's `"Invalid ID"`
 //! branch — see the static-shadowing note below).
 //!
@@ -31,6 +31,7 @@ pub mod client;
 pub mod deduplication;
 pub mod dto;
 pub mod envelope;
+pub mod graph;
 pub mod guard;
 pub mod maintenance;
 pub mod memories;
@@ -90,11 +91,11 @@ pub struct RouteSpec {
     pub expectation: RouteExpectation,
 }
 
-/// The pinned REST surface (45 rows): upstream's rows plus the port's own
+/// The pinned REST surface (46 rows): upstream's rows plus the port's own
 /// additions.
 ///
 /// Both the contract test and the auth walk iterate this constant.
-pub const ROUTE_TABLE: [RouteSpec; 45] = [
+pub const ROUTE_TABLE: [RouteSpec; 46] = [
     RouteSpec {
         method: "GET",
         path: "/api/health",
@@ -414,6 +415,14 @@ pub const ROUTE_TABLE: [RouteSpec; 45] = [
         module: "api/vault.rs",
         expectation: RouteExpectation::Success,
     },
+    // Memory Explorer Graph (this wave) — port-only, project-scope read.
+    RouteSpec {
+        method: "GET",
+        path: "/api/graph",
+        upstream_line: "— (new)",
+        module: "api/graph.rs",
+        expectation: RouteExpectation::Success,
+    },
     // Issue 48.14 — port-only (47.1-B2′): no upstream counterpart. Appended
     // LAST so the shared-router envelope walk is not perturbed by the fake
     // profile being deleted before the other profile rows are probed.
@@ -431,7 +440,7 @@ pub fn is_catalog_path(path: &str) -> bool {
     path == "/skills/index.json" || (path.starts_with("/skills/") && path.ends_with(".md"))
 }
 
-/// Builds the API router (the 42 non-health table paths + the two static
+/// Builds the API router (the 43 non-health table paths + the two static
 /// `DELETE` route-layer branches).
 ///
 /// The 1 MiB body cap is layered here, so it applies to every API method and
@@ -455,6 +464,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
                 .put(memories::update_bulk_delete_path),
         )
         .route("/api/search", get(memories::search))
+        .route("/api/graph", get(graph::get_graph))
         .route("/api/stats", get(stats::stats))
         .route("/api/memories/{id}/pin", post(memories::pin_memory))
         .route("/api/memories/{id}/unpin", post(memories::unpin_memory))

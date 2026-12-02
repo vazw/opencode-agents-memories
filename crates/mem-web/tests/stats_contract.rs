@@ -18,8 +18,8 @@ use common::fakes::{PROJECT_HASH, USER_HASH, USER_ID, USER_TAG, fake_services, m
 use common::{api_request, app_state_with_api, throwaway_log_dir};
 use mem_core::scope::Scope;
 use mem_web::api::ports::{
-    ApiServices, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate, NewMemory, PortError,
-    SearchHit, ShardRef, TagRow,
+    ApiServices, GraphShardProjection, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate,
+    NewMemory, PortError, SearchHit, ShardRef, TagRow,
 };
 use mem_web::server::build_router;
 use mem_web::web_auth::WebAuth;
@@ -404,6 +404,14 @@ impl MemoryPort for FailingShardPort {
     ) -> Result<Vec<SearchHit>, PortError> {
         Err(PortError::Unavailable)
     }
+
+    async fn graph_bucket_projection(
+        &self,
+        _shard: &ShardRef,
+        _container_tag: &str,
+    ) -> Result<GraphShardProjection, PortError> {
+        Err(PortError::Unavailable)
+    }
 }
 
 #[tokio::test]
@@ -677,6 +685,14 @@ impl MemoryPort for FailingListingPort {
     ) -> Result<Vec<SearchHit>, PortError> {
         Err(PortError::Unavailable)
     }
+
+    async fn graph_bucket_projection(
+        &self,
+        _shard: &ShardRef,
+        _container_tag: &str,
+    ) -> Result<GraphShardProjection, PortError> {
+        Err(PortError::Unavailable)
+    }
 }
 
 #[tokio::test]
@@ -886,6 +902,14 @@ async fn test_stats_memories_default_fallback() {
             _query_text: Option<&str>,
         ) -> Result<Vec<SearchHit>, PortError> {
             Ok(Vec::new())
+        }
+
+        async fn graph_bucket_projection(
+            &self,
+            _shard: &ShardRef,
+            _container_tag: &str,
+        ) -> Result<GraphShardProjection, PortError> {
+            Err(PortError::Unavailable)
         }
     }
 

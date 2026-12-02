@@ -9,15 +9,23 @@
 //! count; [`vector_count`] is the single place this fixture retargets when
 //! that lands.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use mem_core::embedding::EmbeddingIdentity;
 use mem_core::scope::Scope;
+use mem_profile::profile_store::{ProfileConfig, ProfileStore};
+use mem_profile::prompt::UserPromptManager;
 use mem_store::config::StoreConfig;
 use mem_store::connection::ConnectionManager;
 use mem_store::db::TursoConnectFactory;
 use mem_store::platform::{Platform, SystemProcessProbe};
 use mem_store::shard_manager::{ShardInfo, ShardManager};
 use mem_store::vector::{self, MemoryInsert};
+use mem_web::api::ports::{ApiServices, EmbedPort};
+use mem_web::api::store_adapter::ProductionDeps;
+use mem_web::server::build_router;
+use mem_web::web_auth::WebAuth;
 
 use super::temp_dir_unique;
 
@@ -30,6 +38,20 @@ pub const MODEL: &str = "test-model";
 pub struct RealStore {
     pub config: StoreConfig,
     pub manager: ShardManager,
+}
+
+/// The identity the fixture's config describes.
+pub fn identity_for(config: &StoreConfig) -> EmbeddingIdentity {
+    EmbeddingIdentity {
+        model: config.embedding_model.clone(),
+        dimensions: config.embedding_dimensions,
+        pooling: mem_core::config::EmbeddingPooling::Mean,
+        dtype: None,
+        use_task_prefixes: false,
+        query_prefix: None,
+        document_prefix: None,
+        max_tokens: None,
+    }
 }
 
 /// A fresh 768-dim store under its own temp root.
@@ -60,23 +82,9 @@ pub fn new_store(label: &str) -> RealStore {
         config.clone(),
         connections,
         Arc::new(SystemProcessProbe),
-        Some(identity()),
+        Some(identity_for(&config)),
     );
     RealStore { config, manager }
-}
-
-/// The fixture's embedding identity (the config's model and dimensions).
-fn identity() -> mem_core::embedding::EmbeddingIdentity {
-    mem_core::embedding::EmbeddingIdentity {
-        model: MODEL.to_string(),
-        dimensions: DIMENSIONS as u32,
-        pooling: mem_core::config::EmbeddingPooling::Mean,
-        dtype: None,
-        use_task_prefixes: false,
-        query_prefix: None,
-        document_prefix: None,
-        max_tokens: None,
-    }
 }
 
 /// A NEW manager over `config`'s storage root — a fresh `ConnectionManager`
@@ -95,8 +103,39 @@ pub fn fresh_manager(config: &StoreConfig) -> ShardManager {
         config.clone(),
         connections,
         Arc::new(SystemProcessProbe),
-        Some(identity()),
+        Some(identity_for(config)),
     )
+}
+
+/// Builds a production-backed router over the provided manager and embedder.
+pub fn production_router(
+    config: &StoreConfig,
+    shards: ShardManager,
+    embed: Arc<dyn EmbedPort>,
+    api_token: &str,
+) -> axum::Router {
+    let storage = config.storage_path.clone();
+    let services = ApiServices::production(ProductionDeps {
+        shards,
+        prompts: Arc::new(UserPromptManager::new(storage.clone(), config.clone(), 3)),
+        profile: Arc::new(ProfileStore::new(
+            storage,
+            config.clone(),
+            ProfileConfig::default(),
+        )),
+        embed,
+    });
+    let state = super::app_state_with_api(
+        WebAuth::new(None, None, "user"),
+        Some(api_token),
+        None,
+        PathBuf::from("/tmp/unused-dist"),
+        super::throwaway_log_dir(),
+        services,
+        "unknown",
+        "127.0.0.1",
+    );
+    build_router(Arc::new(state))
 }
 
 /// Creates one shard in the registry (and initializes its file).

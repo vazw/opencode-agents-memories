@@ -25,16 +25,18 @@ use mem_embed::embedder::EmbedTask;
 use mem_episodic::milestone::{Contributor, Milestone};
 use serde_json::{Value, json};
 
+use mem_store::error::ShardModelMismatch;
 use mem_web::api::dto::{
     MilestoneItemDto, ProjectRowDto, VaultCursorDto, VaultEntryDetailDto, VaultEntryDto,
     VaultListDto,
 };
 use mem_web::api::ports::{
-    ApiServices, CatalogEntry, CleanupApplied, CleanupPreview, DedupReport, EmbedPort,
-    MaintenancePort, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate, MigrationReport,
-    MigrationRunReport, MilestonePort, NewMemory, NewSkill, PortError, ProfileChangelog,
-    ProfileErasure, ProfilePort, ProfileRecord, PromptErasure, PromptPort, PromptRow, SearchHit,
-    SessionPort, ShardRef, Skill, SkillPatch, SkillPort, TagMigrationReport, TagRow, VaultPort,
+    ApiServices, CatalogEntry, CleanupApplied, CleanupPreview, DedupReport, EmbedPort, GraphLeaf,
+    GraphShardProjection, MaintenancePort, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate,
+    MigrationReport, MigrationRunReport, MilestonePort, NewMemory, NewSkill, PortError,
+    ProfileChangelog, ProfileErasure, ProfilePort, ProfileRecord, PromptErasure, PromptPort,
+    PromptRow, SearchHit, SessionPort, ShardRef, Skill, SkillPatch, SkillPort, TagMigrationReport,
+    TagRow, VaultPort,
 };
 
 /// The seeded project scope hash (16 lowercase hex).
@@ -131,6 +133,10 @@ struct FakeState {
     /// Issue 165: makes `count_in_shard` answer a store failure (the count-
     /// failure arm that must undercount `total` without shortening `items`).
     count_in_shard_fails: bool,
+    /// Step 2: makes `verify_shards` answer `PortError::ModelMismatch`.
+    verify_refusal: bool,
+    /// Step 2: projection answers `ShardFileMissing` for these (scope_hash, shard_index).
+    projection_missing_shards: Vec<(String, u32)>,
 }
 
 /// The shared fake backend.
@@ -315,6 +321,8 @@ impl FakeBackend {
                 tombstones: Vec::new(),
                 tombstone_read_fails: false,
                 count_in_shard_fails: false,
+                verify_refusal: false,
+                projection_missing_shards: Vec::new(),
             }),
             migrator: Arc::new(Mutex::new(TagMigrator::new())),
             calls: Mutex::new(Vec::new()),
@@ -344,6 +352,14 @@ impl FakeBackend {
             .lock()
             .map(|calls| calls.clone())
             .unwrap_or_default()
+    }
+
+    /// Step 2: recorded projection calls only.
+    pub fn projection_calls(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("graph_bucket_projection:"))
+            .collect()
     }
 
     /// The seeded project shard.
@@ -414,10 +430,39 @@ impl FakeBackend {
         shard
     }
 
+    /// Inserts the shard at the FRONT so `shards()` returns it ahead of
+    /// an existing same-(scope,hash) shard (Gate r4 item 3 / tie fixtures).
+    pub fn seed_shard(&self, shard: ShardRef) {
+        let mut state = self.state.lock().expect("fake state lock");
+        state.shards.insert(0, shard);
+    }
+
     /// Adds a memory row to the fixture (a test-only seed, never recorded).
     pub fn seed_memory(&self, shard: &ShardRef, row: MemoryRow) {
         let mut state = self.state.lock().expect("fake state lock");
         state.memories.push((shard.clone(), row));
+    }
+
+    /// Seeds a memory row keyed by `(scope_hash, shard_index)` (Rule A).
+    pub fn seed_memory_in_shard(&self, scope_hash: &str, shard_index: u32, row: MemoryRow) {
+        let mut state = self.state.lock().expect("fake state lock");
+        let shard = state
+            .shards
+            .iter()
+            .find(|s| s.scope_hash == scope_hash && s.shard_index == shard_index)
+            .cloned()
+            .unwrap_or_else(|| ShardRef {
+                scope: Scope::Project,
+                scope_hash: scope_hash.to_string(),
+                shard_index,
+                db_path: std::path::PathBuf::from(format!(
+                    "/tmp/fake-{scope_hash}-{shard_index}.db"
+                )),
+                shard_id: None,
+                vector_count: 0,
+                is_active: shard_index == 0,
+            });
+        state.memories.push((shard, row));
     }
 
     /// Adds a prompt row to the fixture (a test-only seed, never recorded).
@@ -452,6 +497,20 @@ impl FakeBackend {
             .lock()
             .expect("fake state lock")
             .count_in_shard_fails = fails;
+    }
+
+    /// Step 2: makes `verify_shards` answer `PortError::ModelMismatch`.
+    pub fn set_verify_refusal(&self, value: bool) {
+        self.state.lock().expect("fake state lock").verify_refusal = value;
+    }
+
+    /// Step 2: `graph_bucket_projection` answers `ShardFileMissing` for this shard.
+    pub fn set_projection_shard_missing(&self, scope_hash: &str, shard_index: u32) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .projection_missing_shards
+            .push((scope_hash.to_string(), shard_index));
     }
 
     /// Replaces the seeded profile's `profile_data` (a test-only seed, never
@@ -628,6 +687,12 @@ pub fn fake_services() -> (Arc<FakeBackend>, ApiServices) {
     (backend, services)
 }
 
+/// Step 2: zero-call guard helper.
+pub fn assert_no_port_calls(fake: &FakeBackend) {
+    let calls = fake.calls();
+    assert!(calls.is_empty(), "expected zero port calls, got {calls:?}");
+}
+
 #[async_trait]
 impl MemoryPort for FakeBackend {
     async fn shards(
@@ -655,6 +720,18 @@ impl MemoryPort for FakeBackend {
     /// The fake has no stored facts to judge; the authority is exercised over
     /// the production adapter in `shard_model_authority.rs`.
     async fn verify_shards(&self, _shards: &[ShardRef]) -> Result<(), PortError> {
+        let refused = self
+            .state
+            .lock()
+            .map_err(|_| PortError::Store("lock".into()))?
+            .verify_refusal;
+        if refused {
+            return Err(PortError::ModelMismatch(Box::new(ShardModelMismatch {
+                shards: vec![],
+                remedy: "cargo run -- reembed --scope project --scope-hash deadbeefdeadbeef"
+                    .to_string(),
+            })));
+        }
         Ok(())
     }
 
@@ -914,6 +991,83 @@ impl MemoryPort for FakeBackend {
                 is_pinned: row.is_pinned,
             })
             .collect())
+    }
+
+    async fn graph_bucket_projection(
+        &self,
+        shard: &ShardRef,
+        container_tag: &str,
+    ) -> Result<GraphShardProjection, PortError> {
+        self.record(format!(
+            "graph_bucket_projection:{container_tag}:{}:{}",
+            shard.scope_hash, shard.shard_index
+        ));
+        let missing = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| PortError::Store("lock".into()))?;
+            state
+                .projection_missing_shards
+                .iter()
+                .any(|(h, i)| h == &shard.scope_hash && *i == shard.shard_index)
+        };
+        if missing {
+            return Err(PortError::ShardFileMissing {
+                file_name: shard
+                    .db_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+            });
+        }
+
+        let rows = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| PortError::Store("lock".into()))?;
+            state
+                .memories
+                .iter()
+                .filter(|(owner, row)| {
+                    owner.scope_hash == shard.scope_hash
+                        && owner.shard_index == shard.shard_index
+                        && row.container_tag == container_tag
+                })
+                .map(|(_, row)| row.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let mut totals = [0u64; 3];
+        let mut buckets: [Vec<GraphLeaf>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for row in rows {
+            let bucket = match row.memory_type.as_deref() {
+                Some("fact") => 0usize,
+                Some("decision") => 1usize,
+                _ => 2usize,
+            };
+            totals[bucket] += 1;
+            let label: String = row.content.chars().take(160).collect();
+            buckets[bucket].push(GraphLeaf {
+                id: row.id,
+                created_at: row.created_at,
+                label,
+            });
+        }
+        for bucket in &mut buckets {
+            bucket.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            bucket.truncate(10);
+        }
+        Ok(GraphShardProjection {
+            totals,
+            leaves: buckets,
+        })
     }
 }
 

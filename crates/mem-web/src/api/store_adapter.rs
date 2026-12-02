@@ -68,10 +68,10 @@ use serde_json::{Value as JsonValue, json};
 
 use super::dto::{MilestoneItemDto, ProjectRowDto, PromotedFactDto};
 use super::ports::{
-    CatalogEntry, CleanupApplied, CleanupPreview, EmbedPort, MemoryPort, MemoryRow, MemoryStatsRow,
-    MemoryUpdate, MilestonePort, NewMemory, NewSkill, PortError, ProfileChangelog as ChangelogDto,
-    ProfileErasure, ProfilePort, ProfileRecord, PromptErasure, PromptPort, PromptRow, SearchHit,
-    SessionPort, ShardRef, Skill, SkillPatch, TagRow,
+    CatalogEntry, CleanupApplied, CleanupPreview, EmbedPort, GraphShardProjection, MemoryPort,
+    MemoryRow, MemoryStatsRow, MemoryUpdate, MilestonePort, NewMemory, NewSkill, PortError,
+    ProfileChangelog as ChangelogDto, ProfileErasure, ProfilePort, ProfileRecord, PromptErasure,
+    PromptPort, PromptRow, SearchHit, SessionPort, ShardRef, Skill, SkillPatch, TagRow,
 };
 
 /// The dependencies the production wiring needs (the W5.x composition root
@@ -437,6 +437,10 @@ impl MemoryPort for ProductionMemory {
     async fn verify_shards(&self, shards: &[ShardRef]) -> Result<(), PortError> {
         let mut entries = Vec::new();
         for shard in shards {
+            // Read posture: stat before any open. `open_shard` creates a missing
+            // file, so a deleted registered shard must be refused here, never
+            // recreated. Open and facts-read failures below stay skipped.
+            self.stat_shard_file(shard).await?;
             let Some(shard_id) = shard.shard_id else {
                 tracing::warn!(
                     scope_hash = %shard.scope_hash,
@@ -713,6 +717,47 @@ impl MemoryPort for ProductionMemory {
                 .await
                 .map_err(store_failure)?;
         Ok(hits.into_iter().map(search_hit).collect())
+    }
+
+    async fn graph_bucket_projection(
+        &self,
+        shard: &ShardRef,
+        container_tag: &str,
+    ) -> Result<GraphShardProjection, PortError> {
+        self.stat_shard_file(shard).await?;
+        let db = self.open(shard).await?;
+        let projection = mem_store::vector::graph_bucket_projection(db.as_ref(), container_tag)
+            .await
+            .map_err(store_failure)?;
+        Ok(GraphShardProjection {
+            totals: projection.totals,
+            leaves: [
+                projection.leaves[0]
+                    .iter()
+                    .map(|leaf| super::ports::GraphLeaf {
+                        id: leaf.id.clone(),
+                        created_at: leaf.created_at,
+                        label: leaf.label.clone(),
+                    })
+                    .collect(),
+                projection.leaves[1]
+                    .iter()
+                    .map(|leaf| super::ports::GraphLeaf {
+                        id: leaf.id.clone(),
+                        created_at: leaf.created_at,
+                        label: leaf.label.clone(),
+                    })
+                    .collect(),
+                projection.leaves[2]
+                    .iter()
+                    .map(|leaf| super::ports::GraphLeaf {
+                        id: leaf.id.clone(),
+                        created_at: leaf.created_at,
+                        label: leaf.label.clone(),
+                    })
+                    .collect(),
+            ],
+        })
     }
 }
 

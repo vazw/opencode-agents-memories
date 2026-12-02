@@ -4,16 +4,13 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use common::{api_request, app_state_with_api, temp_dir_unique};
-use mem_core::embedding::EmbeddingIdentity;
+use common::real_store::{fresh_manager, identity_for, production_router};
+use common::{api_request, temp_dir_unique};
 use mem_core::scope::Scope;
 use mem_embed::embedder::EmbedTask;
-use mem_profile::profile_store::{ProfileConfig, ProfileStore};
-use mem_profile::prompt::UserPromptManager;
 use mem_store::config::StoreConfig;
 use mem_store::connection::ConnectionManager;
 use mem_store::db::TursoConnectFactory;
@@ -21,10 +18,7 @@ use mem_store::platform::{Platform, SystemProcessProbe};
 use mem_store::shard_facts;
 use mem_store::shard_manager::{ShardInfo, ShardManager};
 use mem_store::vector::{self, MemoryInsert};
-use mem_web::api::ports::{ApiServices, EmbedPort, PortError};
-use mem_web::api::store_adapter::ProductionDeps;
-use mem_web::server::build_router;
-use mem_web::web_auth::WebAuth;
+use mem_web::api::ports::{EmbedPort, PortError};
 
 const API_TOKEN: &str = "test-token";
 const DIMENSIONS: usize = 768;
@@ -62,34 +56,14 @@ struct RealStore {
 
 impl RealStore {
     fn router(&self) -> axum::Router {
-        let storage = self.config.storage_path.clone();
-        let services = ApiServices::production(ProductionDeps {
-            shards: self.manager.clone(),
-            prompts: Arc::new(UserPromptManager::new(
-                storage.clone(),
-                self.config.clone(),
-                3,
-            )),
-            profile: Arc::new(ProfileStore::new(
-                storage,
-                self.config.clone(),
-                ProfileConfig::default(),
-            )),
-            embed: Arc::new(FixedEmbedder {
+        production_router(
+            &self.config,
+            self.manager.clone(),
+            Arc::new(FixedEmbedder {
                 dimensions: DIMENSIONS,
             }),
-        });
-        let state = app_state_with_api(
-            WebAuth::new(None, None, "user"),
-            Some(API_TOKEN),
-            None,
-            PathBuf::from("/tmp/unused-dist"),
-            common::throwaway_log_dir(),
-            services,
-            "unknown",
-            "127.0.0.1",
-        );
-        build_router(Arc::new(state))
+            API_TOKEN,
+        )
     }
 
     async fn db(&self, shard: &ShardInfo) -> mem_store::db::DbHandle {
@@ -124,20 +98,6 @@ impl RealStore {
 /// Removes the fixture's storage root (best effort, like the shared `TempDir`).
 fn cleanup(store: &RealStore) {
     let _ = std::fs::remove_dir_all(&store.config.storage_path);
-}
-
-/// The identity the fixture's config describes.
-fn identity_for(config: &StoreConfig) -> EmbeddingIdentity {
-    EmbeddingIdentity {
-        model: config.embedding_model.clone(),
-        dimensions: config.embedding_dimensions,
-        pooling: mem_core::config::EmbeddingPooling::Mean,
-        dtype: None,
-        use_task_prefixes: false,
-        query_prefix: None,
-        document_prefix: None,
-        max_tokens: None,
-    }
 }
 
 /// Writes one row directly into `shard` (bypassing the write path, like a
@@ -543,5 +503,115 @@ async fn test_the_legacy_fallback_warns_on_the_search_path() {
     assert!(!event.rendered.contains(&storage), "{}", event.rendered);
     assert!(!event.rendered.contains("legacy hit"));
 
+    cleanup(&store);
+}
+
+/// Step 2 RED (Step 3 GREEN): tagged search on a deleted registered shard
+/// must answer 503 and must not recreate the file.
+#[tokio::test]
+async fn test_deleted_registered_shard_search_answers_503_and_stays_absent() {
+    let store = real_store("graph-search-deleted", false).await;
+    insert_row(
+        &store.manager,
+        &store.project_shards[0],
+        "mem_project_hit",
+        "probe hit",
+        PROJECT_TAG,
+    )
+    .await;
+    let cached = store.router();
+    let control = api_request(
+        cached,
+        "GET",
+        "/api/search?q=probe&tag=opencode_project_a1b2c3d4e5f67890",
+        Some(API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        control.status,
+        200,
+        "healthy control must be 200, got {}: {}",
+        control.status,
+        control.body_string()
+    );
+
+    std::fs::remove_file(&store.project_shards[0].db_path)
+        .expect("remove the registered shard file");
+    let fresh = production_router(
+        &store.config,
+        fresh_manager(&store.config),
+        Arc::new(FixedEmbedder {
+            dimensions: DIMENSIONS,
+        }),
+        API_TOKEN,
+    );
+    let response = api_request(
+        fresh,
+        "GET",
+        "/api/search?q=probe&tag=opencode_project_a1b2c3d4e5f67890",
+        Some(API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        503,
+        "expected 503, got {}: {}",
+        response.status,
+        response.body_string()
+    );
+    assert!(
+        !store.project_shards[0].db_path.exists(),
+        "deleted shard file must stay absent"
+    );
+    cleanup(&store);
+}
+
+/// Step 2 control (GREEN at HEAD and after Step 3): global search on a deleted
+/// registered shard stays 503 with the file absent.
+#[tokio::test]
+async fn test_global_search_deleted_shard_unchanged_503_file_absent() {
+    let store = real_store("graph-search-deleted-global", false).await;
+    insert_row(
+        &store.manager,
+        &store.project_shards[0],
+        "mem_project_hit",
+        "probe hit",
+        PROJECT_TAG,
+    )
+    .await;
+    let cached = store.router();
+    let control = api_request(cached, "GET", "/api/search?q=probe", Some(API_TOKEN), None).await;
+    assert_eq!(
+        control.status,
+        200,
+        "healthy control must be 200, got {}: {}",
+        control.status,
+        control.body_string()
+    );
+
+    std::fs::remove_file(&store.project_shards[0].db_path)
+        .expect("remove the registered shard file");
+    let fresh = production_router(
+        &store.config,
+        fresh_manager(&store.config),
+        Arc::new(FixedEmbedder {
+            dimensions: DIMENSIONS,
+        }),
+        API_TOKEN,
+    );
+    let response = api_request(fresh, "GET", "/api/search?q=probe", Some(API_TOKEN), None).await;
+    assert_eq!(
+        response.status,
+        503,
+        "expected 503, got {}: {}",
+        response.status,
+        response.body_string()
+    );
+    assert!(
+        !store.project_shards[0].db_path.exists(),
+        "deleted shard file must stay absent"
+    );
     cleanup(&store);
 }

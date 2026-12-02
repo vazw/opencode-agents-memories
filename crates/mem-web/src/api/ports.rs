@@ -206,6 +206,22 @@ pub struct SearchHit {
     pub is_pinned: bool,
 }
 
+/// One graph leaf row projected for the Memory Explorer Graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphLeaf {
+    pub id: String,
+    pub created_at: i64,
+    pub label: String,
+}
+
+/// One shard's graph bucket projection: totals and top leaves for
+/// facts (0), decisions (1), other (2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GraphShardProjection {
+    pub totals: [u64; 3],
+    pub leaves: [Vec<GraphLeaf>; 3],
+}
+
 /// One `user_profiles` row (the `profile_data` column stays raw JSON text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileRecord {
@@ -518,10 +534,12 @@ pub trait MemoryPort: Send + Sync {
     /// configured one (W3). REQUIRED, no default: a fail-open seam on a
     /// security-relevant read is not acceptable.
     ///
-    /// Collects every mismatch of the list before refusing (all shards of a
-    /// list share one scope by construction); a shard whose facts cannot be
-    /// read is logged and skipped (today's per-shard tolerance — it is not a
-    /// model mismatch).
+    /// Stats each shard file before any open so a deleted registered shard is
+    /// refused, never recreated (`open_shard` creates on open). Collects every
+    /// mismatch of the list before refusing (all shards of a list share one
+    /// scope by construction); a shard whose facts cannot be read or opened
+    /// is logged and skipped (today's per-shard tolerance — it is not a model
+    /// mismatch).
     async fn verify_shards(&self, shards: &[ShardRef]) -> Result<(), PortError>;
 
     async fn all_memories(&self, shard: &ShardRef) -> Result<Vec<MemoryRow>, PortError>;
@@ -607,6 +625,14 @@ pub trait MemoryPort: Send + Sync {
         limit: usize,
         query_text: Option<&str>,
     ) -> Result<Vec<SearchHit>, PortError>;
+
+    /// One projection per shard, scoped by container tag. Returns exact per-bucket
+    /// totals and top-10 leaves for facts (0), decisions (1), other (2).
+    async fn graph_bucket_projection(
+        &self,
+        shard: &ShardRef,
+        container_tag: &str,
+    ) -> Result<GraphShardProjection, PortError>;
 }
 
 /// The user-prompt store seam.
@@ -1051,6 +1077,14 @@ impl MemoryPort for UnavailablePort {
         _limit: usize,
         _query_text: Option<&str>,
     ) -> Result<Vec<SearchHit>, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    async fn graph_bucket_projection(
+        &self,
+        _shard: &ShardRef,
+        _container_tag: &str,
+    ) -> Result<GraphShardProjection, PortError> {
         Err(PortError::Unavailable)
     }
 }

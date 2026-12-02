@@ -22,12 +22,14 @@ fn test_route_table_declares_the_upstream_and_port_paths() {
         (RouteId::Stats, "/stats"),
         // W8d: the read-only vault screen.
         (RouteId::Vault, "/vault"),
+        // Memory Explorer Graph: the port-local hub screen.
+        (RouteId::Graph, "/graph"),
     ];
 
     assert_eq!(
         ROUTES.len(),
         expected.len(),
-        "the route table has exactly eleven entries"
+        "the route table has exactly twelve entries"
     );
     assert_eq!(RouteId::ALL.len(), expected.len());
 
@@ -66,10 +68,15 @@ fn test_route_table_declares_no_api_path() {
 }
 
 #[wasm_bindgen_test]
-fn test_route_table_has_eleven_entries_with_the_stats_route() {
-    // Baseline 9 + the stats route (upstream parity path `/stats`) + the vault.
-    assert_eq!(RouteId::ALL.len(), 11, "baseline nine + stats + vault");
-    assert_eq!(ROUTES.len(), 11);
+fn test_route_table_has_twelve_entries_with_the_graph_route() {
+    // Baseline 9 + the stats route (upstream parity path `/stats`) + the vault
+    // + the graph route.
+    assert_eq!(
+        RouteId::ALL.len(),
+        12,
+        "baseline nine + stats + vault + graph"
+    );
+    assert_eq!(ROUTES.len(), 12);
     let spec = route(RouteId::Stats);
     assert_eq!(spec.path, "/stats");
     assert_eq!(spec.label, "Stats");

@@ -31,8 +31,8 @@ fn router_with_fakes() -> (std::sync::Arc<common::fakes::FakeBackend>, axum::Rou
 async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
     assert_eq!(
         ROUTE_TABLE.len(),
-        45,
-        "the pinned table is 45 rows (W8d adds the two vault read rows)"
+        46,
+        "the pinned table is 46 rows (Graph adds GET /api/graph)"
     );
 
     let mut keys: Vec<(&str, &str)> = ROUTE_TABLE
@@ -52,8 +52,8 @@ async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
         .filter(|row| row.path.starts_with("/api/"))
         .count();
     assert_eq!(
-        api_rows, 43,
-        "33 upstream API entries + 2 session stubs + 1 port-only row + the W6.6 milestone row          + the 2 port-only rows of issues 115 (`GET /api/user-profiles`) and 116          (`GET /api/projects`) + issue 43 W6c's `GET /api/prompts/{{id}}/erasure`          + issue 41's `GET /api/cleanup/status`          + W8d's `GET /api/vault` and `GET /api/vault/{{id}}`"
+        api_rows, 44,
+        "43 upstream/port-only API rows before this wave + GET /api/graph"
     );
 
     let catalog_rows = ROUTE_TABLE
@@ -803,6 +803,17 @@ async fn test_the_tag_migration_batch_bridges_the_sync_seam_without_blocking_a_w
             "errors": []
         }),
         "the migrator's cursor advanced to the end"
+    );
+}
+
+/// Step 6(0) RED: the graph route row must exist in the pinned table.
+#[test]
+fn test_the_pinned_route_table_contains_graph_row() {
+    assert!(
+        ROUTE_TABLE
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/api/graph"),
+        "ROUTE_TABLE must contain GET /api/graph"
     );
 }
 
