@@ -10,6 +10,7 @@ use axum::routing::get;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::api::graph::GraphCache;
 use crate::api_auth::{LocalTokenSource, assert_network_auth};
 use crate::error::WebError;
 use crate::health::health_handler;
@@ -49,6 +50,8 @@ pub struct AppState {
     /// The **configured** bind host (D-11's loopback rule reads it). `start`
     /// fills it from `settings.host`.
     pub bind_host: String,
+    /// The whole-store graph payload, keyed on the shard fingerprints.
+    pub graph_cache: Arc<GraphCache>,
 }
 
 /// Builds the router: routes, SPA fallback and the request gate.

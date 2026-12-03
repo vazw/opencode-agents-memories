@@ -157,6 +157,7 @@ pub fn app_state_with_api(
         api: Arc::new(api),
         user_id: user_id.to_owned(),
         bind_host: bind_host.to_owned(),
+        graph_cache: Default::default(),
     }
 }
 

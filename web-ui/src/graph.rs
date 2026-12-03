@@ -1,174 +1,584 @@
-//! The Memory Explorer Graph screen (Step 9).
+//! The Memory Explorer Graph screen.
 //!
-//! A read-only hub: one selected project scope, a User centre and five spokes
-//! (Workflow, Projects, Project Facts, Decisions, Memory/Other). The non-memory
-//! spokes reuse the profile and project rosters; the three memory spokes read
-//! `GET /api/graph?tag=<project tag>` once per real selection change. Every
-//! graph response passes the generation fence before it touches the screen.
+//! One force-directed map of the whole memory store: the server lays out every
+//! memory once and the browser blits a bounded base bitmap under a pan/zoom
+//! transform. A kNN edge layer is the default, a chain-capped shared-tag layer
+//! is the toggle, the project filter changes visibility only, and clicking a
+//! node opens an in-page panel that reads the full memory on demand.
+//!
+//! Pan is a compositor translate on the stage wrapper; the bitmap is only
+//! re-rastered when the travel crosses `PAN_STRIP_MAX` of the stage width.
+//! Nothing here is physics: positions come over the wire.
 
+use std::collections::HashMap;
+
+use leptos::html;
 use leptos::prelude::*;
 use serde::Deserialize;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ResizeObserver};
 
-use crate::agents::{ProjectRow, list_projects_spec};
 use crate::api::auth::{AuthContext, read_marker_token};
+use crate::api::envelope::ApiError;
 use crate::api_request::{self, RequestSpec};
-use crate::core_screens::{
-    ProfileItem, ProfileView, TagInfo, TagsPage, get_user_profile_spec, list_tags_spec,
-};
 use crate::paths::{self, EndpointId};
-use crate::state_block::{BlockKind, StateBlock};
 
-/// The spokes show at most this many rows or leaves.
-const SPOKE_LIMIT: usize = 10;
+// ---------------------------------------------------------------------------
+// The wire shape. The node tuple's field order is the contract; there is no
+// tag table and no per-node tag index.
+// ---------------------------------------------------------------------------
 
-/// The graph request's fixed failure copy (never the server text, never the tag).
-const GRAPH_ERROR_COPY: &str = "The graph could not be loaded. Choose the project again to retry.";
+/// `[id, x, y, projectIdx, typeIdx, pinned, degree, excerpt]`. `pinned` is the
+/// integer `0` or `1` the server emits, never a JSON boolean — the wire type is
+/// `GraphNodeDto`'s `u8`.
+pub type GraphNode = (String, f32, f32, usize, usize, u8, u32, String);
 
-/// One leaf of a memory bucket, as `GET /api/graph` sends it.
+/// One project index-space entry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphLeaf {
-    pub id: String,
-    pub shard_index: u32,
-    pub created_at: i64,
+pub struct GraphProject {
+    pub tag: String,
     pub label: String,
+    pub count: u64,
 }
 
-/// One memory bucket: the exact total and at most ten leaves.
+/// The whole `GET /api/graph` payload.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphMap {
+    pub version: String,
+    pub nodes: Vec<GraphNode>,
+    pub projects: Vec<GraphProject>,
+    pub types: Vec<String>,
+    pub edges: Vec<u32>,
+    pub tag_edges: Vec<u32>,
+}
+
+/// The full memory `GET /api/memories/{id}` sends.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GraphBucket {
-    pub total: u64,
-    pub leaves: Vec<GraphLeaf>,
+pub struct GraphMemoryDetail {
+    pub id: String,
+    pub content: String,
+    pub container_tag: String,
+    pub project_name: String,
+    pub memory_type: String,
+    pub tags: Vec<String>,
+    pub is_pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
-/// The `GET /api/graph` payload: all three buckets are always present.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphDto {
-    pub facts: GraphBucket,
-    pub decisions: GraphBucket,
-    pub other: GraphBucket,
+// ---------------------------------------------------------------------------
+// Step 8: the screen's pure core. None of this touches the DOM.
+// ---------------------------------------------------------------------------
+
+/// The base raster's hard pixel cap: 62 MB at 4 bytes per pixel.
+pub const MAX_RASTER_PX: u64 = 15_500_000;
+
+/// The hover overlay's own pixel cap: 32 MB at 4 bytes per pixel.
+pub const OVL_MAX_PX: u64 = 8_000_000;
+
+/// The pan trigger: a rebuild only past this fraction of the stage width.
+pub const PAN_STRIP_MAX: f32 = 0.25;
+
+/// The zoom clamp's floor.
+pub const MIN_SCALE: f32 = 0.05;
+
+/// The zoom clamp's ceiling.
+pub const MAX_SCALE: f32 = 40.0;
+
+/// CSS px per world unit, translation in CSS px. `scale` is clamped so
+/// `to_world` never divides by zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform {
+    pub scale: f32,
+    pub tx: f32,
+    pub ty: f32,
 }
 
-/// Whether a container tag is a valid project scope: at least three
-/// `_`-separated segments, the penultimate exactly `project`, the last exactly
-/// 16 lowercase hex characters. Re-implements `split_container_tag` plus
-/// `is_valid_scope_hash` (`crates/mem-core/src/scope.rs:119-124,150-180`).
-pub fn is_valid_project_tag(tag: &str) -> bool {
-    let segments: Vec<&str> = tag.split('_').collect();
-    if segments.len() < 3 {
-        return false;
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
     }
-    let scope = segments[segments.len() - 2];
-    let hash = segments[segments.len() - 1];
-    scope == "project"
-        && hash.len() == 16
-        && hash
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The initial project tag: the first valid entry of the served `project[]`.
-/// That order is the store's DISTINCT order, not a ranking, and it may change
-/// when data changes. No project context is consulted.
-pub fn initial_project_tag(project: &[TagInfo]) -> Option<&str> {
-    project
+impl Transform {
+    /// World point to stage-local CSS px.
+    pub fn to_screen(&self, world: (f32, f32)) -> (f32, f32) {
+        (
+            world.0 * self.scale + self.tx,
+            world.1 * self.scale + self.ty,
+        )
+    }
+
+    /// Stage-local CSS px to world point.
+    pub fn to_world(&self, screen: (f32, f32)) -> (f32, f32) {
+        (
+            (screen.0 - self.tx) / self.scale,
+            (screen.1 - self.ty) / self.scale,
+        )
+    }
+
+    /// Zoom by `factor` keeping the world point under `cursor` fixed.
+    pub fn zoom_at(self, cursor: (f32, f32), factor: f32) -> Self {
+        let scale = clamp_scale(self.scale * factor);
+        let world = self.to_world(cursor);
+        Self {
+            scale,
+            tx: cursor.0 - world.0 * scale,
+            ty: cursor.1 - world.1 * scale,
+        }
+    }
+}
+
+/// Clamp a zoom scale into the supported range.
+pub fn clamp_scale(scale: f32) -> f32 {
+    scale.clamp(MIN_SCALE, MAX_SCALE)
+}
+
+/// The factor one wheel notch applies: up (negative `deltaY`) zooms in.
+pub fn wheel_factor(delta_y: f32) -> f32 {
+    (-delta_y * 0.0015).exp()
+}
+
+fn cell_of(x: f32, y: f32, cell: f32) -> (i32, i32) {
+    ((x / cell).floor() as i32, (y / cell).floor() as i32)
+}
+
+/// A uniform grid over world points for hover hit-testing.
+#[derive(Debug)]
+pub struct Grid {
+    cell: f32,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+    points: Vec<(f32, f32)>,
+}
+
+impl Grid {
+    /// Bucket `points` into square `cell`-sized cells.
+    pub fn new(points: &[(f32, f32)], cell: f32) -> Self {
+        let cell = if cell > 0.0 { cell } else { 1.0 };
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (index, &(x, y)) in points.iter().enumerate() {
+            cells.entry(cell_of(x, y, cell)).or_default().push(index);
+        }
+        Self {
+            cell,
+            cells,
+            points: points.to_vec(),
+        }
+    }
+
+    /// The nearest point within `radius` of `(x, y)`, or `None`.
+    pub fn hit(&self, x: f32, y: f32, radius: f32) -> Option<usize> {
+        let radius = radius.max(0.0);
+        let span = (radius / self.cell).ceil() as i32;
+        let (cx, cy) = cell_of(x, y, self.cell);
+        let mut best: Option<(usize, f32)> = None;
+        for gy in cy - span..=cy + span {
+            for gx in cx - span..=cx + span {
+                let Some(bucket) = self.cells.get(&(gx, gy)) else {
+                    continue;
+                };
+                for &index in bucket {
+                    let (px, py) = self.points[index];
+                    let distance = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
+                    if distance <= radius && best.is_none_or(|(_, seen)| distance < seen) {
+                        best = Some((index, distance));
+                    }
+                }
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+}
+
+/// Which nodes the project filter keeps. `None` keeps every node.
+pub fn visible(projects: &[usize], filter: Option<usize>) -> Vec<bool> {
+    match filter {
+        None => vec![true; projects.len()],
+        Some(project) => projects.iter().map(|&p| p == project).collect(),
+    }
+}
+
+/// The neighbours of node `i` in a flat `u32` pair list, both directions.
+pub fn neighbours(edges: &[u32], n: usize, i: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for pair in edges.as_chunks::<2>().0 {
+        let (source, target) = (pair[0] as usize, pair[1] as usize);
+        if source >= n || target >= n {
+            continue;
+        }
+        if source == i {
+            out.push(target);
+        } else if target == i {
+            out.push(source);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The edges whose both endpoints are visible.
+pub fn visible_edges(edges: &[u32], visible: &[bool]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for pair in edges.as_chunks::<2>().0 {
+        let both = visible.get(pair[0] as usize).copied().unwrap_or(false)
+            && visible.get(pair[1] as usize).copied().unwrap_or(false);
+        if both {
+            out.push(pair[0]);
+            out.push(pair[1]);
+        }
+    }
+    out
+}
+
+/// The one detail read a node selection issues.
+pub fn detail_request(id: &str) -> RequestSpec {
+    let template = paths::endpoint(EndpointId::GetMemory).template;
+    RequestSpec::get(paths::fill(template, id))
+}
+
+/// One raster plan: the stage's bitmap size and its memory footprint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RasterPlan {
+    pub w: u32,
+    pub h: u32,
+    pub base_dpr: f32,
+    pub overlay_dpr: f32,
+    pub px_per_world: f32,
+    /// The mount transform's scale: CSS px per world unit. `fit` maps the
+    /// 4000-unit world onto the stage's short side; `px_per_world` is the same
+    /// ratio in *device* pixels (`fit * base_dpr`) and is not the transform.
+    pub fit: f32,
+    pub mem_mb: f64,
+}
+
+/// The dpr ladder, highest first.
+const RUNGS: [f64; 4] = [2.0, 1.5, 1.25, 1.0];
+
+/// The [RASTER SPEC] expression: one `sqrt` bound, no margin parameter.
+pub fn raster_plan(css_w: f32, css_h: f32, device_dpr: f32) -> RasterPlan {
+    let w = css_w.max(1.0) as f64;
+    let h = css_h.max(1.0) as f64;
+    let requested = (device_dpr as f64).min(2.0);
+    let cap = MAX_RASTER_PX as f64;
+    let overlay_cap = OVL_MAX_PX as f64;
+
+    let rung = RUNGS
         .iter()
-        .map(|entry| entry.tag.as_str())
-        .find(|tag| is_valid_project_tag(tag))
-}
+        .copied()
+        .find(|&r| r <= requested && (w * r).floor() * (h * r).floor() <= cap)
+        .unwrap_or(1.0);
+    let base_dpr = rung.min((cap / (w * h)).sqrt());
+    let bw = (w * base_dpr).floor();
+    let bh = (h * base_dpr).floor();
+    let overlay_dpr = base_dpr.min((overlay_cap / (w * h)).sqrt());
+    let ow = (w * overlay_dpr).floor();
+    let oh = (h * overlay_dpr).floor();
+    let mem_mb = (4.0 * bw * bh + 4.0 * ow * oh) / 1e6 + 10.0;
 
-/// The Workflow spoke: the first ten descriptions, no invented count.
-pub fn workflow_spoke(workflows: &[ProfileItem]) -> Vec<String> {
-    workflows
-        .iter()
-        .take(SPOKE_LIMIT)
-        .map(|item| item.description.clone())
-        .collect()
-}
-
-/// The Projects spoke: the first ten project ids, and whether an eleventh row
-/// arrived (the "More available" marker).
-pub fn projects_spoke(rows: &[ProjectRow]) -> (Vec<String>, bool) {
-    let shown = rows
-        .iter()
-        .take(SPOKE_LIMIT)
-        .map(|row| row.project_id.clone())
-        .collect();
-    (shown, rows.len() > SPOKE_LIMIT)
-}
-
-/// The `+N` of a memory bucket: `total - shown`, only when the total exceeds
-/// what is shown.
-pub fn more_count(total: u64, shown: usize) -> Option<u64> {
-    let shown = shown as u64;
-    (total > shown).then(|| total - shown)
-}
-
-/// The generation fence. Every graph request takes the next generation; a
-/// response applies only when its generation is still the current one.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Fence {
-    current: u64,
-}
-
-impl Fence {
-    /// Starts a request: returns its generation and makes it current.
-    pub fn begin(&mut self) -> u64 {
-        self.current += 1;
-        self.current
-    }
-
-    /// Whether a response of `generation` may still apply.
-    pub fn apply(&self, generation: u64) -> bool {
-        generation == self.current
+    let fit = w.min(h) / 4000.0;
+    RasterPlan {
+        w: bw as u32,
+        h: bh as u32,
+        base_dpr: base_dpr as f32,
+        overlay_dpr: overlay_dpr as f32,
+        px_per_world: (fit * base_dpr) as f32,
+        fit: fit as f32,
+        mem_mb,
     }
 }
 
-/// The one graph request a selection change issues: none when nothing is
-/// selected or the tag did not change.
-pub fn graph_request(current: Option<&str>, next: Option<&str>) -> Option<RequestSpec> {
-    let next = next?;
-    if current == Some(next) {
-        return None;
-    }
-    Some(RequestSpec::get(paths::endpoint(EndpointId::GetGraph).template).with_query("tag", next))
+/// Whether the live pan travel crosses the strip budget.
+pub fn pan_needs_rebuild(dx: f32, dy: f32, css_w: f32) -> bool {
+    dx.abs().max(dy.abs()) > PAN_STRIP_MAX * css_w
 }
 
-/// Fetches one graph bucket set and applies it only if its generation is
-/// still current. A stale response, success or error, changes nothing.
-fn start_graph(
-    auth: AuthContext,
-    spec: RequestSpec,
-    fence: RwSignal<Fence>,
-    graph: RwSignal<Option<GraphDto>>,
-    graph_error: RwSignal<bool>,
+/// What caused a raster rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildCause {
+    Pan,
+    Payload,
+    Filter,
+    Layer,
+    Zoom,
+    Resize,
+}
+
+/// The published rebuild counter: pan re-bases only, never a redraw.
+pub fn rebuilds_after(cause: RebuildCause, counter: u32) -> u32 {
+    match cause {
+        RebuildCause::Pan => counter + 1,
+        RebuildCause::Payload
+        | RebuildCause::Filter
+        | RebuildCause::Layer
+        | RebuildCause::Zoom
+        | RebuildCause::Resize => counter,
+    }
+}
+
+/// The edge layer the toggle selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    Knn,
+    Tags,
+}
+
+impl Layer {
+    /// The other layer.
+    pub fn toggled(self) -> Self {
+        match self {
+            Layer::Knn => Layer::Tags,
+            Layer::Tags => Layer::Knn,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 9: the canvas component and the detail panel.
+// ---------------------------------------------------------------------------
+
+/// The detail read's four non-idle states.
+#[derive(Debug, Clone, PartialEq)]
+enum DetailState {
+    Idle,
+    Loading,
+    Ready(GraphMemoryDetail),
+    Removed,
+    Failed,
+}
+
+/// The pointer state a drag needs, outside the reactive graph.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DragState {
+    active: bool,
+    moved: bool,
+    start: (f32, f32),
+    base: (f32, f32),
+}
+
+impl DragState {
+    /// Start a drag `at` (client coords) from the current live `drag` value.
+    pub fn begin(&mut self, at: (f32, f32), live: (f32, f32)) {
+        self.active = true;
+        self.moved = false;
+        self.start = at;
+        self.base = live;
+    }
+
+    /// The travel since the last (re)base point. `base` is the `drag` value at
+    /// the last (re)base and `start` the client coords at that instant, so
+    /// `base + current - start` is the travel since the last commit — never
+    /// since `pointerdown`. Every site that zeroes `drag` must call `rebase`.
+    pub fn travel(&self, current: (f32, f32)) -> (f32, f32) {
+        (
+            self.base.0 + current.0 - self.start.0,
+            self.base.1 + current.1 - self.start.1,
+        )
+    }
+
+    /// The commit point: the origin moves to `at`, the base is the reset value.
+    pub fn rebase(&mut self, at: (f32, f32)) {
+        self.start = at;
+        self.base = (0.0, 0.0);
+    }
+}
+
+fn device_dpr() -> f32 {
+    web_sys::window()
+        .map(|window| window.device_pixel_ratio() as f32)
+        .unwrap_or(1.0)
+}
+
+fn redraw(render: RwSignal<u32>, rebuilds: RwSignal<u32>, cause: RebuildCause) {
+    render.update(|count| *count += 1);
+    rebuilds.update(|count| *count = rebuilds_after(cause, *count));
+}
+
+fn after_ms(ms: i32, action: impl FnOnce() + 'static) {
+    let callback = Closure::once_into_js(action);
+    if let Some(window) = web_sys::window() {
+        let _ = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms);
+    }
+}
+
+/// One size observation's effect on the mount-fit latch: the plan to store and
+/// the scale to adopt, if any. An unusable box (<= 1 px on a side, e.g. a hidden
+/// or zero-layout first frame) must leave the latch free — consuming it here
+/// pins the graph at scale 1 for the rest of the session (H7), so nothing is
+/// stored and the next usable observation still fits.
+pub fn observe_size(
+    previous: Option<RasterPlan>,
+    width: f32,
+    height: f32,
+    device_dpr: f32,
+) -> (Option<RasterPlan>, Option<f32>) {
+    if width <= 1.0 || height <= 1.0 {
+        return (previous, None);
+    }
+    let next = raster_plan(width, height, device_dpr);
+    let fit = previous.is_none().then_some(next.fit);
+    (Some(next), fit)
+}
+
+/// Read the stage's client rect, re-plan the raster and request the redraw.
+fn publish_size(
+    stage: &web_sys::Element,
+    stage_box: (RwSignal<f32>, RwSignal<f32>),
+    plan: RwSignal<Option<RasterPlan>>,
+    transform: RwSignal<Transform>,
+    render: RwSignal<u32>,
+    rebuilds: RwSignal<u32>,
+    cause: RebuildCause,
 ) {
-    let mut generation = 0;
-    fence.update(|state| generation = state.begin());
-    graph.set(None);
-    graph_error.set(false);
-    leptos::task::spawn_local(async move {
-        let outcome = api_request::request::<GraphDto>(&spec, &auth).await;
-        if !fence.with_untracked(|state| state.apply(generation)) {
-            return;
-        }
-        match outcome {
-            Ok(dto) => graph.set(Some(dto)),
-            Err(_) => graph_error.set(true),
-        }
-    });
+    let (stage_w, stage_h) = stage_box;
+    let width = stage.client_width().max(1) as f32;
+    let height = stage.client_height().max(1) as f32;
+    stage_w.set(width);
+    stage_h.set(height);
+    let (stored, fit) = observe_size(plan.get_untracked(), width, height, device_dpr());
+    if let Some(next) = stored {
+        plan.set(Some(next));
+    }
+    // ponytail: one mount fit from the stage's own box; a later resize keeps the
+    // transform (RebuildCause::Resize). Upgrade path: refit behind an explicit
+    // "reset view" control. No centring translate: `fit` already puts the
+    // 4000-unit world inside the short side, and `tx = 0` is pinned.
+    if let Some(scale) = fit {
+        transform.set(Transform {
+            scale,
+            tx: 0.0,
+            ty: 0.0,
+        });
+    }
+    redraw(render, rebuilds, cause);
 }
 
-/// The picker shows at most this many project scopes.
-pub const PICKER_LIMIT: usize = 200;
+fn css_colour(element: &web_sys::Element, name: &str) -> String {
+    web_sys::window()
+        .and_then(|window| window.get_computed_style(element).ok().flatten())
+        .and_then(|style| style.get_property_value(name).ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "#888888".to_string())
+}
 
-/// The bounded-list note, present only when the valid list exceeds the cap.
-pub fn picker_bound_note(valid_count: usize) -> Option<String> {
-    (valid_count > PICKER_LIMIT).then(|| {
-        format!("Showing a bounded list: the first {PICKER_LIMIT} of {valid_count} project scopes.")
-    })
+fn context(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
+    canvas
+        .get_context("2d")
+        .ok()
+        .flatten()
+        .and_then(|context| context.dyn_into::<CanvasRenderingContext2d>().ok())
+}
+
+fn screen_point(node: &GraphNode, scale: f64, tx: f64, ty: f64, dpr: f64) -> (f64, f64) {
+    (
+        (node.1 as f64 * scale + tx) * dpr,
+        (node.2 as f64 * scale + ty) * dpr,
+    )
+}
+
+fn draw_base(
+    canvas: &HtmlCanvasElement,
+    map: &GraphMap,
+    plan: &RasterPlan,
+    transform: Transform,
+    layer: Layer,
+    filter: Option<usize>,
+    stage: Option<&web_sys::Element>,
+) {
+    canvas.set_width(plan.w);
+    canvas.set_height(plan.h);
+    let Some(ctx) = context(canvas) else {
+        return;
+    };
+
+    let dpr = plan.base_dpr as f64;
+    let scale = transform.scale as f64;
+    let (tx, ty) = (transform.tx as f64, transform.ty as f64);
+    ctx.clear_rect(0.0, 0.0, plan.w as f64, plan.h as f64);
+
+    let colour = stage.map_or_else(|| "#888888".to_string(), |el| css_colour(el, "--text"));
+    let projects: Vec<usize> = map.nodes.iter().map(|node| node.3).collect();
+    let shown = visible(&projects, filter);
+    let edges = match layer {
+        Layer::Knn => map.edges.as_slice(),
+        Layer::Tags => map.tag_edges.as_slice(),
+    };
+
+    ctx.set_global_alpha(0.08);
+    ctx.set_stroke_style_str(&colour);
+    ctx.set_line_width(dpr.max(1.0));
+    ctx.begin_path();
+    for pair in edges.as_chunks::<2>().0 {
+        let (source, target) = (pair[0] as usize, pair[1] as usize);
+        if !shown.get(source).copied().unwrap_or(false)
+            || !shown.get(target).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let (sx, sy) = screen_point(&map.nodes[source], scale, tx, ty, dpr);
+        let (ex, ey) = screen_point(&map.nodes[target], scale, tx, ty, dpr);
+        ctx.move_to(sx, sy);
+        ctx.line_to(ex, ey);
+    }
+    ctx.stroke();
+
+    ctx.set_global_alpha(0.85);
+    ctx.set_fill_style_str(&colour);
+    for (index, node) in map.nodes.iter().enumerate() {
+        if !shown.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        let radius = (2.0 + (node.6 as f32).sqrt().min(6.0)) as f64 * dpr;
+        let (x, y) = screen_point(node, scale, tx, ty, dpr);
+        ctx.begin_path();
+        let _ = ctx.arc(x, y, radius, 0.0, std::f64::consts::TAU);
+        ctx.fill();
+    }
+}
+
+fn draw_overlay(
+    canvas: &HtmlCanvasElement,
+    map: &GraphMap,
+    plan: &RasterPlan,
+    stage_css: (f32, f32),
+    transform: Transform,
+    marks: &[usize],
+    stage: Option<&web_sys::Element>,
+) {
+    let (width, height) = stage_css;
+    let ow = (width * plan.overlay_dpr).floor().max(1.0) as u32;
+    let oh = (height * plan.overlay_dpr).floor().max(1.0) as u32;
+    canvas.set_width(ow);
+    canvas.set_height(oh);
+    let Some(ctx) = context(canvas) else {
+        return;
+    };
+
+    let dpr = plan.overlay_dpr as f64;
+    let scale = transform.scale as f64;
+    let (tx, ty) = (transform.tx as f64, transform.ty as f64);
+    ctx.clear_rect(0.0, 0.0, ow as f64, oh as f64);
+
+    let colour = stage.map_or_else(|| "#888888".to_string(), |el| css_colour(el, "--accent"));
+    ctx.set_stroke_style_str(&colour);
+    ctx.set_line_width(1.5 * dpr);
+    for &index in marks {
+        let Some(node) = map.nodes.get(index) else {
+            continue;
+        };
+        let (x, y) = screen_point(node, scale, tx, ty, dpr);
+        ctx.begin_path();
+        let _ = ctx.arc(x, y, 6.0 * dpr, 0.0, std::f64::consts::TAU);
+        ctx.stroke();
+    }
 }
 
 /// The graph screen's root panel.
@@ -178,179 +588,537 @@ pub fn GraphPanel() -> impl IntoView {
         local_token: read_marker_token(),
         basic: None,
     };
-    let tags_loaded = RwSignal::new(false);
-    let project_tags = RwSignal::new(Vec::<TagInfo>::new());
-    let projects = RwSignal::new(Vec::<ProjectRow>::new());
-    let workflows = RwSignal::new(Vec::<ProfileItem>::new());
-    let selected = RwSignal::new(None::<String>);
-    let graph = RwSignal::new(None::<GraphDto>);
-    let graph_error = RwSignal::new(false);
-    let fence = RwSignal::new(Fence::default());
 
+    let map = RwSignal::new(None::<GraphMap>);
+    let load_error = RwSignal::new(false);
+    let transform = RwSignal::new(Transform::default());
+    let filter = RwSignal::new(None::<usize>);
+    let layer = RwSignal::new(Layer::Knn);
+    let selected = RwSignal::new(None::<usize>);
+    let hover = RwSignal::new(None::<usize>);
+    let drag = RwSignal::new((0.0f32, 0.0f32));
+    let rebuilds = RwSignal::new(0u32);
+    let render = RwSignal::new(0u32);
+    // The last base-bitmap rebuild's wall time in integer ms, exposed as
+    // `data-rebuild-ms` for AC6(d). `js_sys::Date::now()` is integer ms — enough
+    // at 6k nodes — and a `u32` string keeps float formatting out of the bundle.
+    let rebuild_ms = RwSignal::new(0u32);
+    let stage_w = RwSignal::new(0.0f32);
+    let stage_h = RwSignal::new(0.0f32);
+    let plan = RwSignal::new(None::<RasterPlan>);
+    let grid = RwSignal::new(None::<Grid>);
+    let detail = RwSignal::new(DetailState::Idle);
+    let detail_id = RwSignal::new(None::<String>);
+    let zoom_seq = StoredValue::new(0u32);
+    let drag_state = StoredValue::new(DragState::default());
+
+    let base_ref = NodeRef::<html::Canvas>::new();
+    let overlay_ref = NodeRef::<html::Canvas>::new();
+    let stage_ref = NodeRef::<html::Div>::new();
+
+    // One whole-store read on mount; the payload never refreshes itself.
     leptos::task::spawn_local({
         let auth = auth.clone();
         async move {
-            let tags = api_request::request::<TagsPage>(&list_tags_spec(), &auth)
-                .await
-                .map(|page| page.project)
-                .unwrap_or_default();
-            let roster = api_request::request::<Vec<ProjectRow>>(
-                &list_projects_spec().with_query("limit", "11"),
-                &auth,
-            )
-            .await
-            .unwrap_or_default();
-            let profile = api_request::request::<ProfileView>(&get_user_profile_spec(), &auth)
-                .await
-                .ok();
-            let initial = initial_project_tag(&tags).map(str::to_string);
-            project_tags.set(tags);
-            projects.set(roster);
-            workflows.set(
-                profile
-                    .and_then(|view| view.profile_data)
-                    .map(|data| data.workflows)
-                    .unwrap_or_default(),
-            );
-            tags_loaded.set(true);
-            if let Some(tag) = initial {
-                selected.set(Some(tag.clone()));
-                if let Some(spec) = graph_request(None, Some(&tag)) {
-                    start_graph(auth.clone(), spec, fence, graph, graph_error);
+            let spec = RequestSpec::get(paths::endpoint(EndpointId::GetGraph).template);
+            match api_request::request::<GraphMap>(&spec, &auth).await {
+                Ok(payload) => {
+                    let points: Vec<(f32, f32)> =
+                        payload.nodes.iter().map(|node| (node.1, node.2)).collect();
+                    grid.set(Some(Grid::new(&points, 32.0)));
+                    map.set(Some(payload));
+                    redraw(render, rebuilds, RebuildCause::Payload);
                 }
+                Err(_) => load_error.set(true),
             }
         }
     });
 
-    let on_change = {
-        let auth = auth.clone();
-        move |event: leptos::ev::Event| {
-            let value = event_target_value(&event);
-            let previous = selected.get_untracked();
-            selected.set(Some(value.clone()));
-            if let Some(spec) = graph_request(previous.as_deref(), Some(&value)) {
-                start_graph(auth.clone(), spec, fence, graph, graph_error);
+    // The base raster. Reads `transform` untracked so a wheel tick only redraws
+    // when its debounce or a re-base bumps `render`.
+    Effect::new(move |_| {
+        render.get();
+        let Some(payload) = map.get_untracked() else {
+            return;
+        };
+        let Some(raster) = plan.get_untracked() else {
+            return;
+        };
+        let Some(canvas) = base_ref.get() else {
+            return;
+        };
+        let stage: Option<web_sys::Element> = stage_ref.get().map(Into::into);
+        let started = js_sys::Date::now();
+        draw_base(
+            &canvas,
+            &payload,
+            &raster,
+            transform.get_untracked(),
+            layer.get_untracked(),
+            filter.get_untracked(),
+            stage.as_ref(),
+        );
+        rebuild_ms.set((js_sys::Date::now() - started) as u32);
+    });
+
+    // The hover/selection ring tracks the base without re-rastering it.
+    Effect::new(move |_| {
+        let marks: Vec<usize> = {
+            let mut marks = Vec::new();
+            if let Some(index) = hover.get() {
+                marks.push(index);
             }
+            if let Some(index) = selected.get()
+                && !marks.contains(&index)
+            {
+                marks.push(index);
+            }
+            marks
+        };
+        let t = transform.get();
+        let Some(payload) = map.get_untracked() else {
+            return;
+        };
+        let Some(raster) = plan.get_untracked() else {
+            return;
+        };
+        let Some(canvas) = overlay_ref.get() else {
+            return;
+        };
+        let stage: Option<web_sys::Element> = stage_ref.get().map(Into::into);
+        draw_overlay(
+            &canvas,
+            &payload,
+            &raster,
+            (stage_w.get_untracked(), stage_h.get_untracked()),
+            t,
+            &marks,
+            stage.as_ref(),
+        );
+    });
+
+    // The stage's client rect drives the plan — never the window's.
+    Effect::new(move |_| {
+        let Some(stage) = stage_ref.get() else {
+            return;
+        };
+        let element: web_sys::Element = stage.clone().into();
+        let observed = element.clone();
+        let callback = Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(
+            move |_entries: js_sys::Array, _observer: ResizeObserver| {
+                publish_size(
+                    &observed,
+                    (stage_w, stage_h),
+                    plan,
+                    transform,
+                    render,
+                    rebuilds,
+                    RebuildCause::Resize,
+                );
+            },
+        );
+        if let Ok(observer) = ResizeObserver::new(callback.as_ref().unchecked_ref()) {
+            observer.observe(&element);
+            on_cleanup(move || observer.disconnect());
+        }
+        let _keep_alive = StoredValue::new_local(callback);
+        publish_size(
+            &element,
+            (stage_w, stage_h),
+            plan,
+            transform,
+            render,
+            rebuilds,
+            RebuildCause::Resize,
+        );
+    });
+
+    // The pan translate lives on the stage wrapper, so both canvases move.
+    Effect::new(move |_| {
+        let (dx, dy) = drag.get();
+        if let Some(stage) = stage_ref.get() {
+            let style = web_sys::HtmlElement::style(&stage);
+            let _ = style.set_property("transform", &format!("translate3d({dx}px, {dy}px, 0)"));
+        }
+    });
+
+    let hit_at = move |offset: (f32, f32)| {
+        let t = transform.get_untracked();
+        let world = ((offset.0 - t.tx) / t.scale, (offset.1 - t.ty) / t.scale);
+        let radius = 8.0 / t.scale;
+        grid.with_untracked(|grid| {
+            grid.as_ref()
+                .and_then(|grid| grid.hit(world.0, world.1, radius))
+        })
+    };
+
+    let select_node = move |index: usize| {
+        let Some((id, _)) = map.with_untracked(|payload| {
+            payload
+                .as_ref()
+                .and_then(|payload| payload.nodes.get(index))
+                .map(|node| (node.0.clone(), ()))
+        }) else {
+            return;
+        };
+        selected.set(Some(index));
+        detail.set(DetailState::Loading);
+        detail_id.set(Some(id.clone()));
+        let auth = auth.clone();
+        let detail_id = detail_id;
+        leptos::task::spawn_local(async move {
+            let spec = detail_request(&id);
+            match api_request::request::<GraphMemoryDetail>(&spec, &auth).await {
+                Ok(body) => {
+                    if detail_id.get_untracked().as_deref() != Some(id.as_str()) {
+                        return;
+                    }
+                    detail.set(DetailState::Ready(body));
+                }
+                Err(error) => {
+                    if detail_id.get_untracked().as_deref() != Some(id.as_str()) {
+                        return;
+                    }
+                    detail.set(match error {
+                        ApiError::Server { status: 404, .. } => DetailState::Removed,
+                        _ => DetailState::Failed,
+                    });
+                }
+            }
+        });
+    };
+
+    let commit_pan = move |dx: f32, dy: f32, current: (f32, f32)| {
+        transform.update(|transform| {
+            transform.tx += dx;
+            transform.ty += dy;
+        });
+        drag.set((0.0, 0.0));
+        drag_state.update_value(|state| state.rebase(current));
+        redraw(render, rebuilds, RebuildCause::Pan);
+    };
+
+    let on_down = move |event: leptos::ev::PointerEvent| {
+        event.prevent_default();
+        let at = (event.client_x() as f32, event.client_y() as f32);
+        let live = drag.get_untracked();
+        drag_state.update_value(|state| state.begin(at, live));
+    };
+
+    let on_move = move |event: leptos::ev::PointerEvent| {
+        let current = (event.client_x() as f32, event.client_y() as f32);
+        let active = drag_state.with_value(|state| state.active);
+        if active {
+            let (dx, dy) = drag_state.with_value(|state| state.travel(current));
+            drag_state.update_value(|state| {
+                state.moved = state.moved || dx.abs() > 3.0 || dy.abs() > 3.0;
+            });
+            drag.set((dx, dy));
+            if pan_needs_rebuild(dx, dy, stage_w.get_untracked()) {
+                commit_pan(dx, dy, current);
+            }
+            return;
+        }
+        let next = hit_at((event.offset_x() as f32, event.offset_y() as f32));
+        if hover.get_untracked() != next {
+            hover.set(next);
         }
     };
 
-    let picker = move || {
-        let options = project_tags.get();
-        let valid: Vec<TagInfo> = options
-            .into_iter()
-            .filter(|entry| is_valid_project_tag(&entry.tag))
-            .collect();
-        let note = picker_bound_note(valid.len());
-        let valid: Vec<TagInfo> = valid.into_iter().take(PICKER_LIMIT).collect();
-        if valid.is_empty() {
-            return view! {
-                <StateBlock
-                    kind=Signal::derive(|| BlockKind::Empty)
-                    message="No project memory scope is available yet."
-                    testid="graph-empty"
-                />
-            }
-            .into_any();
+    let on_up = move |event: leptos::ev::PointerEvent| {
+        if !drag_state.with_value(|state| state.active) {
+            return;
         }
+        let moved = drag_state.with_value(|state| state.moved);
+        drag_state.update_value(|state| state.active = false);
+        if moved {
+            return;
+        }
+        if let Some(index) = hit_at((event.offset_x() as f32, event.offset_y() as f32)) {
+            select_node(index);
+        }
+    };
+
+    let on_leave = move |_event: leptos::ev::PointerEvent| {
+        if hover.get_untracked().is_some() {
+            hover.set(None);
+        }
+    };
+
+    let on_wheel = move |event: leptos::ev::WheelEvent| {
+        event.prevent_default();
+        let factor = wheel_factor(event.delta_y() as f32);
+        let cursor = (event.offset_x() as f32, event.offset_y() as f32);
+        let live = {
+            let (dx, dy) = drag.get_untracked();
+            let t = transform.get_untracked();
+            Transform {
+                scale: t.scale,
+                tx: t.tx + dx,
+                ty: t.ty + dy,
+            }
+        };
+        transform.set(live.zoom_at(cursor, factor));
+        drag.set((0.0, 0.0));
+        if drag_state.with_value(|state| state.active) {
+            let at = (event.client_x() as f32, event.client_y() as f32);
+            drag_state.update_value(|state| state.rebase(at));
+        }
+        zoom_seq.update_value(|sequence| *sequence += 1);
+        let mine = zoom_seq.get_value();
+        after_ms(150, move || {
+            if zoom_seq.get_value() == mine {
+                redraw(render, rebuilds, RebuildCause::Zoom);
+            }
+        });
+    };
+
+    let node_count =
+        move || map.with(|payload| payload.as_ref().map_or(0, |payload| payload.nodes.len()));
+    let edge_count = move || {
+        let selected_layer = layer.get();
+        map.with(|payload| {
+            payload.as_ref().map_or(0, |payload| match selected_layer {
+                Layer::Knn => payload.edges.len() / 2,
+                Layer::Tags => payload.tag_edges.len() / 2,
+            })
+        })
+    };
+    let visible_count = move || {
+        let active = filter.get();
+        map.with(|payload| {
+            payload.as_ref().map_or(0, |payload| {
+                let projects: Vec<usize> = payload.nodes.iter().map(|node| node.3).collect();
+                visible(&projects, active)
+                    .iter()
+                    .filter(|shown| **shown)
+                    .count()
+            })
+        })
+    };
+    let stage_width = move || stage_w.get().round() as i64;
+    let stage_height = move || stage_h.get().round() as i64;
+    let raster_px = move || plan.get().map_or(0, |plan| plan.w as u64 * plan.h as u64);
+    let mem_mb = move || plan.get().map(|plan| format!("{:.1}", plan.mem_mb));
+    let strip_px = move || {
+        let (dx, dy) = drag.get();
+        dx.abs().max(dy.abs()).round() as i64
+    };
+    let offset_x = move || {
+        let (dx, _) = drag.get();
+        (transform.get().tx + dx).round() as i64
+    };
+    let offset_y = move || {
+        let (_, dy) = drag.get();
+        (transform.get().ty + dy).round() as i64
+    };
+    let scale = move || format!("{}", transform.get().scale);
+    let dpr = move || format!("{}", device_dpr());
+
+    let filter_row = move || {
+        let options: Vec<(usize, String)> = map.with(|payload| {
+            payload.as_ref().map_or_else(Vec::new, |payload| {
+                payload
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .map(|(index, project)| (index, project.label.clone()))
+                    .collect()
+            })
+        });
+        let value = filter.get();
         view! {
-            <label class="graph-picker">
+            <label class="graph-filter">
                 <span>"Project"</span>
                 <select
-                    data-testid="graph-tag-select"
-                    prop:value=move || selected.get().unwrap_or_default()
-                    on:change=on_change.clone()
+                    data-testid="graph-project-filter"
+                    prop:value=move || value.map(|index| index.to_string()).unwrap_or_default()
+                    on:change=move |event: leptos::ev::Event| {
+                        let raw = event_target_value(&event);
+                        filter.set(raw.parse::<usize>().ok());
+                        redraw(render, rebuilds, RebuildCause::Filter);
+                    }
                 >
-                    {valid
+                    <option value="">"All projects"</option>
+                    {options
                         .into_iter()
-                        .map(|entry| {
-                            let label = entry
-                                .project_name
-                                .clone()
-                                .unwrap_or_else(|| entry.tag.clone());
-                            view! { <option value=entry.tag.clone()>{label}</option> }
+                        .map(|(index, label)| {
+                            view! { <option value=index.to_string()>{label}</option> }
                         })
                         .collect_view()}
                 </select>
             </label>
-            {note.map(|text| view! { <p class="graph-more">{text}</p> })}
+            <button
+                type="button"
+                data-testid="graph-layer-toggle"
+                on:click=move |_event| {
+                    layer.update(|current| *current = current.toggled());
+                    redraw(render, rebuilds, RebuildCause::Layer);
+                }
+            >
+                {move || match layer.get() {
+                    Layer::Knn => "Edges: nearest neighbours",
+                    Layer::Tags => "Edges: shared tags",
+                }}
+            </button>
+        }
+    };
+
+    let tooltip = move || {
+        let Some(index) = hover.get() else {
+            return ().into_any();
+        };
+        let Some(text) = map.with(|payload| {
+            payload
+                .as_ref()
+                .and_then(|payload| payload.nodes.get(index))
+                .map(|node| node.7.clone())
+        }) else {
+            return ().into_any();
+        };
+        let t = transform.get();
+        let Some(node) =
+            map.with(|payload| payload.as_ref().and_then(|p| p.nodes.get(index)).cloned())
+        else {
+            return ().into_any();
+        };
+        let (x, y) = t.to_screen((node.1, node.2));
+        view! {
+            <p
+                data-testid="graph-tooltip"
+                style=format!("left:{}px; top:{}px", x + 12.0, y + 12.0)
+            >
+                {text}
+            </p>
         }
         .into_any()
     };
 
-    let spokes = move || {
-        let graph_now = graph.get();
-        let facts = graph_now.as_ref().map(|dto| dto.facts.clone());
-        let decisions = graph_now.as_ref().map(|dto| dto.decisions.clone());
-        let other = graph_now.as_ref().map(|dto| dto.other.clone());
-        let (project_ids, more) = projects_spoke(&projects.get());
-        let workflow_lines = workflow_spoke(&workflows.get());
-        let memory_spoke = |title: &'static str,
-                            testid: &'static str,
-                            bucket: Option<GraphBucket>| {
+    let detail_view = move || match detail.get() {
+        DetailState::Idle => ().into_any(),
+        DetailState::Loading => view! {
+            <p data-testid="graph-detail-loading">"Loading"</p>
+        }
+        .into_any(),
+        DetailState::Failed => view! {
+            <p data-testid="graph-detail-error">"The memory could not be loaded."</p>
+        }
+        .into_any(),
+        DetailState::Removed => view! {
+            <p data-testid="graph-detail-removed">"This memory no longer exists."</p>
+        }
+        .into_any(),
+        DetailState::Ready(body) => {
+            let header = map.with_untracked(|payload| {
+                let Some(payload) = payload else {
+                    return (
+                        "(unknown project)".to_string(),
+                        "(unknown type)".to_string(),
+                        0,
+                        false,
+                    );
+                };
+                let index = selected.get_untracked().unwrap_or(usize::MAX);
+                match payload.nodes.get(index) {
+                    Some(node) => {
+                        let label = payload
+                            .projects
+                            .get(node.3)
+                            .map_or_else(|| "(no project)".to_string(), |p| p.label.clone());
+                        let kind = payload
+                            .types
+                            .get(node.4)
+                            .cloned()
+                            .unwrap_or_else(|| node.4.to_string());
+                        (label, kind, node.6, node.5 != 0)
+                    }
+                    None => (
+                        "(unknown project)".to_string(),
+                        "(unknown type)".to_string(),
+                        0,
+                        false,
+                    ),
+                }
+            });
+            let href = match body.tags.first() {
+                Some(tag) => format!("/project-memories?tags={}", paths::encode_component(tag)),
+                None => "/project-memories".to_string(),
+            };
+            let tags = body.tags.clone();
             view! {
-                <section class="graph-spoke" data-testid=testid>
-                    <h3>{title}</h3>
-                    {match bucket {
-                        None => view! { <p class="graph-loading">"Loading"</p> }.into_any(),
-                        Some(bucket) => {
-                            let shown = bucket.leaves.len();
-                            let more = more_count(bucket.total, shown);
-                            view! {
-                                <p>{format!("{} total", bucket.total)}</p>
-                                <ul>
-                                    {bucket
-                                        .leaves
-                                        .into_iter()
-                                        .map(|leaf| view! { <li>{leaf.label}</li> })
-                                        .collect_view()}
-                                </ul>
-                                {more.map(|count| view! { <p class="graph-more">{format!("+{count}")}</p> })}
-                            }
-                            .into_any()
-                        }
-                    }}
-                </section>
+                <aside data-testid="graph-detail">
+                    <h3>{header.0.clone()}</h3>
+                    <p>{format!("{} · {} links", header.1, header.2)}{header.3.then_some(" · pinned")}</p>
+                    <p>{body.content.clone()}</p>
+                    <ul>
+                        {tags.into_iter().map(|tag| view! { <li>{tag}</li> }).collect_view()}
+                    </ul>
+                    <a href=href>"Open in Explorer"</a>
+                </aside>
             }
-        };
-        view! {
-            <div class="graph-hub">
-                <section class="graph-centre" data-testid="graph-centre">
-                    <h2>"User"</h2>
-                </section>
-                <section class="graph-spoke" data-testid="graph-workflows">
-                    <h3>"Workflow"</h3>
-                    <ul>
-                        {workflow_lines.into_iter().map(|line| view! { <li>{line}</li> }).collect_view()}
-                    </ul>
-                </section>
-                <section class="graph-spoke" data-testid="graph-projects">
-                    <h3>"Projects"</h3>
-                    <ul>
-                        {project_ids.into_iter().map(|id| view! { <li>{id}</li> }).collect_view()}
-                    </ul>
-                    {more.then(|| view! { <p class="graph-more">"More available"</p> })}
-                </section>
-                {memory_spoke("Project Facts", "graph-facts", facts)}
-                {memory_spoke("Decisions", "graph-decisions", decisions)}
-                {memory_spoke("Memory", "graph-other", other)}
-            </div>
+            .into_any()
         }
     };
 
     view! {
-        <section class="graph-panel" data-testid="graph-panel">
+        <section class="graph-panel" data-testid="graph-panel" style="--app-bg: var(--bg)">
             <h2>"Graph"</h2>
-            {move || {
-                if !tags_loaded.get() {
-                    view! { <p class="graph-loading">"Loading"</p> }.into_any()
-                } else {
-                    picker()
-                }
-            }}
-            {move || graph_error.get().then(|| view! {
-                <p class="state-error" data-testid="graph-error">{GRAPH_ERROR_COPY}</p>
+            {filter_row}
+            <p
+                data-testid="graph-status"
+                data-node-count=move || node_count().to_string()
+                data-edge-count=move || edge_count().to_string()
+                data-visible-count=move || visible_count().to_string()
+                data-scale=scale
+                data-tx=offset_x
+                data-ty=offset_y
+                data-dpr=dpr
+                data-stage-w=move || stage_width().to_string()
+                data-stage-h=move || stage_height().to_string()
+                data-rebuilds=move || rebuilds.get().to_string()
+                data-raster-px=move || raster_px().to_string()
+                data-strip-px=move || strip_px().to_string()
+                data-mem-mb=mem_mb
+                data-rebuild-ms=move || rebuild_ms.get().to_string()
+            >
+                {move || match (load_error.get(), map.get()) {
+                    (true, _) => "The graph could not be loaded.".to_string(),
+                    (false, None) => "Loading".to_string(),
+                    (false, Some(payload)) => format!(
+                        "{} memories · {} edges",
+                        payload.nodes.len(),
+                        payload.edges.len() / 2
+                    ),
+                }}
+            </p>
+            {move || load_error.get().then(|| view! {
+                <p class="state-error" data-testid="graph-error">"The graph could not be loaded."</p>
             })}
-            {spokes}
+            {move || {
+                let empty = map.with(|payload| {
+                    payload
+                        .as_ref()
+                        .is_some_and(|payload| payload.nodes.is_empty())
+                });
+                empty.then(|| view! {
+                    <p data-testid="graph-empty">"No memories have been captured yet."</p>
+                })
+            }}
+            <div
+                class="graph-stage"
+                data-testid="graph-stage"
+                node_ref=stage_ref
+                on:pointerdown=on_down
+                on:pointermove=on_move
+                on:pointerup=on_up
+                on:pointerleave=on_leave
+                on:wheel=on_wheel
+            >
+                <canvas data-testid="graph-canvas" node_ref=base_ref></canvas>
+                <canvas data-testid="graph-overlay" node_ref=overlay_ref></canvas>
+                {tooltip}
+            </div>
+            {detail_view}
         </section>
     }
 }

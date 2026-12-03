@@ -292,6 +292,7 @@ impl WebLauncher for RootWebLauncher {
                 // here is the bug this line replaces.
                 user_id: opencode_agents_memory::web_identity::resolve_user_id(&core_config, &cwd),
                 bind_host: host.clone(),
+                graph_cache: Default::default(),
             };
             let stop_signal = capture_signal.clone();
             match mem_web::server::start(&settings, state).await {

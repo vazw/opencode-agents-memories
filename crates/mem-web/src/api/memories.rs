@@ -10,14 +10,15 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::Response;
 use mem_embed::embedder::EmbedTask;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::dto::{
-    AddedMemoryDto, DeletedCountDto, DeletedMemoryDto, MemoryItemDto, PaginatedDto, PromptItemDto,
-    safe_to_iso_string, split_tags,
+    AddedMemoryDto, DeletedCountDto, DeletedMemoryDto, GraphMemoryDetailDto, MemoryItemDto,
+    PaginatedDto, PromptItemDto, safe_to_iso_string, split_tags,
 };
 use super::envelope;
 use super::guard::{INVALID_CONTAINER_TAG, resolve_scoped_request};
@@ -592,6 +593,36 @@ fn prompt_entry(row: PromptRow) -> Entry {
         created_at: row.created_at,
         linked_memory_id: row.linked_memory_id,
     }
+}
+
+/// `GET /api/memories/{id}` — the full stored row behind one graph node.
+///
+/// The lookup is the routed PUT/DELETE walk (`find_memory`), which short-
+/// circuits on the first hit and never decodes the vector. A missing id is
+/// HTTP 404 with the error envelope, never a 200 business error.
+pub async fn get_memory(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if id.is_empty() {
+        return envelope::business_error("id is required");
+    }
+
+    let Some((_shard, row)) = (match find_memory(&state, &id, "GET /api/memories/{id}").await {
+        Ok(found) => found,
+        Err(response) => return response,
+    }) else {
+        return envelope::json(StatusCode::NOT_FOUND, envelope::error("Memory not found"));
+    };
+
+    envelope::ok(&GraphMemoryDetailDto {
+        id: row.id,
+        content: row.content,
+        container_tag: row.container_tag,
+        project_name: row.project_name.unwrap_or_default(),
+        memory_type: row.memory_type.unwrap_or_default(),
+        tags: split_tags(row.tags.as_deref()),
+        is_pinned: row.is_pinned,
+        created_at: row.created_at,
+        updated_at: row.updated_at.unwrap_or(row.created_at),
+    })
 }
 
 /// `DELETE /api/memories/{id}` — upstream `handleDeleteMemory`.

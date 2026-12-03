@@ -18,8 +18,8 @@ use common::fakes::{PROJECT_HASH, USER_HASH, USER_ID, USER_TAG, fake_services, m
 use common::{api_request, app_state_with_api, throwaway_log_dir};
 use mem_core::scope::Scope;
 use mem_web::api::ports::{
-    ApiServices, GraphShardProjection, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate,
-    NewMemory, PortError, SearchHit, ShardRef, TagRow,
+    ApiServices, GraphNodeRow, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate, NewMemory,
+    PortError, SearchHit, ShardRef, TagRow,
 };
 use mem_web::server::build_router;
 use mem_web::web_auth::WebAuth;
@@ -405,11 +405,11 @@ impl MemoryPort for FailingShardPort {
         Err(PortError::Unavailable)
     }
 
-    async fn graph_bucket_projection(
-        &self,
-        _shard: &ShardRef,
-        _container_tag: &str,
-    ) -> Result<GraphShardProjection, PortError> {
+    async fn graph_snapshot(&self, _shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
         Err(PortError::Unavailable)
     }
 }
@@ -686,11 +686,11 @@ impl MemoryPort for FailingListingPort {
         Err(PortError::Unavailable)
     }
 
-    async fn graph_bucket_projection(
-        &self,
-        _shard: &ShardRef,
-        _container_tag: &str,
-    ) -> Result<GraphShardProjection, PortError> {
+    async fn graph_snapshot(&self, _shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
         Err(PortError::Unavailable)
     }
 }
@@ -904,11 +904,11 @@ async fn test_stats_memories_default_fallback() {
             Ok(Vec::new())
         }
 
-        async fn graph_bucket_projection(
-            &self,
-            _shard: &ShardRef,
-            _container_tag: &str,
-        ) -> Result<GraphShardProjection, PortError> {
+        async fn graph_snapshot(&self, _shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError> {
+            Err(PortError::Unavailable)
+        }
+
+        async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
             Err(PortError::Unavailable)
         }
     }

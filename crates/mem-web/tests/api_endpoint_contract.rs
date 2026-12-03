@@ -31,8 +31,8 @@ fn router_with_fakes() -> (std::sync::Arc<common::fakes::FakeBackend>, axum::Rou
 async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
     assert_eq!(
         ROUTE_TABLE.len(),
-        46,
-        "the pinned table is 46 rows (Graph adds GET /api/graph)"
+        47,
+        "the pinned table is 47 rows (Graph adds GET /api/graph; Step 5 adds GET /api/memories/{{id}})"
     );
 
     let mut keys: Vec<(&str, &str)> = ROUTE_TABLE
@@ -52,8 +52,8 @@ async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
         .filter(|row| row.path.starts_with("/api/"))
         .count();
     assert_eq!(
-        api_rows, 44,
-        "43 upstream/port-only API rows before this wave + GET /api/graph"
+        api_rows, 45,
+        "43 upstream/port-only API rows + GET /api/graph + GET /api/memories/{{id}}"
     );
 
     let catalog_rows = ROUTE_TABLE
@@ -208,6 +208,11 @@ fn concrete_path(path: &str) -> String {
     // would 404 against the prompt store, not against the router).
     if path == "/api/prompts/{id}/erasure" {
         return format!("/api/prompts/{PROMPT_ID}/erasure");
+    }
+    // Step 5: the detail read is 404 for a missing id, so the walk must use a
+    // seeded memory for all three methods on this path.
+    if path == "/api/memories/{id}" {
+        return format!("/api/memories/{MEMORY_ID}");
     }
     path.replace("{project_id}", "probe")
         .replace("{session_id}", "probe")
@@ -844,4 +849,15 @@ async fn test_no_route_answers_the_placeholder_envelope() {
             response.status
         );
     }
+}
+
+/// Step 5: the detail read is a pinned table row, not router-only.
+#[test]
+fn test_the_pinned_route_table_contains_get_memory_row() {
+    assert!(
+        ROUTE_TABLE
+            .iter()
+            .any(|row| row.method == "GET" && row.path == "/api/memories/{id}"),
+        "GET /api/memories/{{id}} must be a ROUTE_TABLE row"
+    );
 }

@@ -262,6 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         user_id: "demo@example.com".to_string(),
         bind_host: "127.0.0.1".to_string(),
+        graph_cache: Default::default(),
     };
 
     let settings = WebServerSettings {

@@ -31,8 +31,8 @@ use mem_web::api::dto::{
     VaultListDto,
 };
 use mem_web::api::ports::{
-    ApiServices, CatalogEntry, CleanupApplied, CleanupPreview, DedupReport, EmbedPort, GraphLeaf,
-    GraphShardProjection, MaintenancePort, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate,
+    ApiServices, CatalogEntry, CleanupApplied, CleanupPreview, DedupReport, EmbedPort,
+    GraphNodeRow, MaintenancePort, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate,
     MigrationReport, MigrationRunReport, MilestonePort, NewMemory, NewSkill, PortError,
     ProfileChangelog, ProfileErasure, ProfilePort, ProfileRecord, PromptErasure, PromptPort,
     PromptRow, SearchHit, SessionPort, ShardRef, Skill, SkillPatch, SkillPort, TagMigrationReport,
@@ -135,8 +135,12 @@ struct FakeState {
     count_in_shard_fails: bool,
     /// Step 2: makes `verify_shards` answer `PortError::ModelMismatch`.
     verify_refusal: bool,
-    /// Step 2: projection answers `ShardFileMissing` for these (scope_hash, shard_index).
-    projection_missing_shards: Vec<(String, u32)>,
+    /// Graph snapshot vector overrides keyed by `(scope_hash, shard_index, id)`.
+    graph_vectors: HashMap<(String, u32, String), Vec<f32>>,
+    /// Graph reads answer `ShardFileMissing` for these (scope_hash, shard_index).
+    graph_missing_shards: Vec<(String, u32)>,
+    /// `shards()` answers in reverse order (the shard-order independence case).
+    reverse_shards: bool,
 }
 
 /// The shared fake backend.
@@ -322,7 +326,9 @@ impl FakeBackend {
                 tombstone_read_fails: false,
                 count_in_shard_fails: false,
                 verify_refusal: false,
-                projection_missing_shards: Vec::new(),
+                graph_vectors: HashMap::new(),
+                graph_missing_shards: Vec::new(),
+                reverse_shards: false,
             }),
             migrator: Arc::new(Mutex::new(TagMigrator::new())),
             calls: Mutex::new(Vec::new()),
@@ -352,14 +358,6 @@ impl FakeBackend {
             .lock()
             .map(|calls| calls.clone())
             .unwrap_or_default()
-    }
-
-    /// Step 2: recorded projection calls only.
-    pub fn projection_calls(&self) -> Vec<String> {
-        self.calls()
-            .into_iter()
-            .filter(|c| c.starts_with("graph_bucket_projection:"))
-            .collect()
     }
 
     /// The seeded project shard.
@@ -504,13 +502,47 @@ impl FakeBackend {
         self.state.lock().expect("fake state lock").verify_refusal = value;
     }
 
-    /// Step 2: `graph_bucket_projection` answers `ShardFileMissing` for this shard.
-    pub fn set_projection_shard_missing(&self, scope_hash: &str, shard_index: u32) {
+    /// Step 2: overrides the deterministic 4-dim vector `graph_snapshot`
+    /// derives for `id` on this shard (a test-only seed, never recorded).
+    pub fn seed_graph_node(&self, shard: &ShardRef, id: &str, vector: Vec<f32>) {
         self.state
             .lock()
             .expect("fake state lock")
-            .projection_missing_shards
+            .graph_vectors
+            .insert(
+                (shard.scope_hash.clone(), shard.shard_index, id.to_string()),
+                vector,
+            );
+    }
+
+    /// Step 6: graph reads answer `ShardFileMissing` for this shard.
+    pub fn set_graph_shard_missing(&self, scope_hash: &str, shard_index: u32) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .graph_missing_shards
             .push((scope_hash.to_string(), shard_index));
+    }
+
+    /// Step 6: `shards()` answers in reverse order.
+    pub fn set_shards_reversed(&self, value: bool) {
+        self.state.lock().expect("fake state lock").reverse_shards = value;
+    }
+
+    /// Step 6: rewrites one row's `updated_at` without changing any count.
+    pub fn set_memory_updated_at(
+        &self,
+        scope_hash: &str,
+        shard_index: u32,
+        id: &str,
+        updated_at: i64,
+    ) {
+        let mut state = self.state.lock().expect("fake state lock");
+        if let Some((_, row)) = state.memories.iter_mut().find(|(owner, row)| {
+            owner.scope_hash == scope_hash && owner.shard_index == shard_index && row.id == id
+        }) {
+            row.updated_at = Some(updated_at);
+        }
     }
 
     /// Replaces the seeded profile's `profile_data` (a test-only seed, never
@@ -705,7 +737,7 @@ impl MemoryPort for FakeBackend {
             .state
             .lock()
             .map_err(|_| PortError::Store("lock".into()))?;
-        Ok(state
+        let mut matched: Vec<ShardRef> = state
             .shards
             .iter()
             .filter(|shard| scope.is_none_or(|scope| shard.scope == scope))
@@ -714,7 +746,11 @@ impl MemoryPort for FakeBackend {
                 Some(hash) => shard.scope_hash == hash,
             })
             .cloned()
-            .collect())
+            .collect();
+        if state.reverse_shards {
+            matched.reverse();
+        }
+        Ok(matched)
     }
 
     /// The fake has no stored facts to judge; the authority is exercised over
@@ -993,82 +1029,86 @@ impl MemoryPort for FakeBackend {
             .collect())
     }
 
-    async fn graph_bucket_projection(
-        &self,
-        shard: &ShardRef,
-        container_tag: &str,
-    ) -> Result<GraphShardProjection, PortError> {
+    async fn graph_snapshot(&self, shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError> {
         self.record(format!(
-            "graph_bucket_projection:{container_tag}:{}:{}",
+            "graph_snapshot:{}:{}",
             shard.scope_hash, shard.shard_index
         ));
-        let missing = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| PortError::Store("lock".into()))?;
-            state
-                .projection_missing_shards
-                .iter()
-                .any(|(h, i)| h == &shard.scope_hash && *i == shard.shard_index)
-        };
-        if missing {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| PortError::Store("lock".into()))?;
+        if state
+            .graph_missing_shards
+            .contains(&(shard.scope_hash.clone(), shard.shard_index))
+        {
             return Err(PortError::ShardFileMissing {
-                file_name: shard
-                    .db_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
+                file_name: format!("{}-{}.db", shard.scope_hash, shard.shard_index),
             });
         }
-
-        let rows = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| PortError::Store("lock".into()))?;
-            state
-                .memories
-                .iter()
-                .filter(|(owner, row)| {
-                    owner.scope_hash == shard.scope_hash
-                        && owner.shard_index == shard.shard_index
-                        && row.container_tag == container_tag
-                })
-                .map(|(_, row)| row.clone())
-                .collect::<Vec<_>>()
-        };
-
-        let mut totals = [0u64; 3];
-        let mut buckets: [Vec<GraphLeaf>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for row in rows {
-            let bucket = match row.memory_type.as_deref() {
-                Some("fact") => 0usize,
-                Some("decision") => 1usize,
-                _ => 2usize,
-            };
-            totals[bucket] += 1;
-            let label: String = row.content.chars().take(160).collect();
-            buckets[bucket].push(GraphLeaf {
-                id: row.id,
-                created_at: row.created_at,
-                label,
-            });
-        }
-        for bucket in &mut buckets {
-            bucket.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            bucket.truncate(10);
-        }
-        Ok(GraphShardProjection {
-            totals,
-            leaves: buckets,
-        })
+        Ok(state
+            .memories
+            .iter()
+            .filter(|(owner, _)| {
+                owner.scope_hash == shard.scope_hash && owner.shard_index == shard.shard_index
+            })
+            .map(|(_, row)| {
+                let key = (shard.scope_hash.clone(), shard.shard_index, row.id.clone());
+                GraphNodeRow {
+                    id: row.id.clone(),
+                    content: row.content.clone(),
+                    container_tag: row.container_tag.clone(),
+                    project_name: row.project_name.clone(),
+                    memory_type: row.memory_type.clone(),
+                    tags: row.tags.clone(),
+                    is_pinned: row.is_pinned,
+                    vector: state
+                        .graph_vectors
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| derived_graph_vector(&row.id)),
+                }
+            })
+            .collect())
     }
+
+    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64), PortError> {
+        self.record(format!(
+            "graph_fingerprint:{}:{}",
+            shard.scope_hash, shard.shard_index
+        ));
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| PortError::Store("lock".into()))?;
+        if state
+            .graph_missing_shards
+            .contains(&(shard.scope_hash.clone(), shard.shard_index))
+        {
+            return Err(PortError::ShardFileMissing {
+                file_name: format!("{}-{}.db", shard.scope_hash, shard.shard_index),
+            });
+        }
+        let mut count = 0u64;
+        let mut max_updated_at = 0i64;
+        for (owner, row) in &state.memories {
+            if owner.scope_hash != shard.scope_hash || owner.shard_index != shard.shard_index {
+                continue;
+            }
+            count += 1;
+            max_updated_at = max_updated_at.max(row.updated_at.unwrap_or(0));
+        }
+        Ok((count, max_updated_at))
+    }
+}
+
+/// Step 2: the fake's deterministic 4-dim vector for an id (its first four
+/// bytes as f32; ids are ASCII and non-empty, so the norm is never zero).
+fn derived_graph_vector(id: &str) -> Vec<f32> {
+    let bytes = id.as_bytes();
+    (0..4)
+        .map(|index| bytes.get(index).copied().unwrap_or(0) as f32)
+        .collect()
 }
 
 impl FakeBackend {

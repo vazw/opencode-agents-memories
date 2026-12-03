@@ -9,10 +9,10 @@
 //! loopback bind** — OpenCode's skill-catalog fetch sends no
 //! `x-opencode-mem-token` — and **require the token on any other bind**.
 //!
-//! **Walks.** The token walk covers the **43 `/api/*` rows** only
+//! **Walks.** The token walk covers the **44 `/api/*` rows** only
 //! (`/api/health` is token-exempt, the two catalog rows are public on a
 //! loopback bind and keep their dedicated D-11 cases). The Host, Basic-auth,
-//! reachability and credential walks cover the other **45** rows. Every row
+//! reachability and credential walks cover the other **46** rows. Every row
 //! gets a **freshly built router and a freshly seeded fake** — the walk's
 //! destructive rows (`DELETE /api/memories/mem_probe_1`,
 //! `DELETE /api/skills/ship-it`) therefore cannot consume the rows that later
@@ -99,11 +99,7 @@ fn canonical(row: &RouteSpec) -> Canonical {
     let (method, path, body): (&'static str, String, Option<&'static str>) =
         match (row.method, row.path) {
             ("GET", "/api/search") => ("GET", "/api/search?q=probe".to_string(), None),
-            ("GET", "/api/graph") => (
-                "GET",
-                "/api/graph?tag=mem_project_c1c2c3d4e5f67890".to_string(),
-                None,
-            ),
+            ("GET", "/api/graph") => ("GET", "/api/graph".to_string(), None),
             ("GET", "/api/user-profile/changelog") => (
                 "GET",
                 "/api/user-profile/changelog?profileId=probe".to_string(),
@@ -124,6 +120,7 @@ fn canonical(row: &RouteSpec) -> Canonical {
                 format!("/api/memories/{MEMORY_ID}"),
                 Some(r#"{"content":"probe"}"#),
             ),
+            ("GET", "/api/memories/{id}") => ("GET", format!("/api/memories/{MEMORY_ID}"), None),
             ("DELETE", "/api/memories/{id}") => {
                 ("DELETE", format!("/api/memories/{MEMORY_ID}"), None)
             }
@@ -360,8 +357,8 @@ async fn test_every_new_route_requires_the_api_token() {
         );
         assert_no_credentials(&format!("{} {}", row.method, row.path), &response);
     }
-    // 46 rows − `/api/health` − the 2 catalog rows = 43 token-gated rows.
-    assert_eq!(walked, 43, "the token walk covers every /api/* row");
+    // 47 rows − `/api/health` − the 2 catalog rows = 44 token-gated rows.
+    assert_eq!(walked, 44, "the token walk covers every /api/* row");
 }
 
 #[tokio::test]
@@ -389,7 +386,7 @@ async fn test_every_new_route_is_refused_for_a_foreign_host_header() {
         );
         assert_no_credentials(&format!("{} {}", row.method, row.path), &response);
     }
-    assert_eq!(walked, 45, "the Host walk covers every non-health row");
+    assert_eq!(walked, 46, "the Host walk covers every non-health row");
 }
 
 #[tokio::test]
@@ -424,7 +421,7 @@ async fn test_every_new_route_is_gated_by_basic_auth() {
         );
         assert_no_credentials(&format!("{} {}", row.method, row.path), &response);
     }
-    assert_eq!(walked, 45, "the Basic walk covers every non-health row");
+    assert_eq!(walked, 46, "the Basic walk covers every non-health row");
 }
 
 #[tokio::test]
@@ -448,7 +445,7 @@ async fn test_every_new_route_answers_a_reachable_response() {
         assert_no_credentials(&format!("{} {}", row.method, row.path), &response);
     }
     assert_eq!(
-        walked, 45,
+        walked, 46,
         "the reachability walk covers every non-health row"
     );
 }

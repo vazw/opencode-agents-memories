@@ -68,8 +68,8 @@ use serde_json::{Value as JsonValue, json};
 
 use super::dto::{MilestoneItemDto, ProjectRowDto, PromotedFactDto};
 use super::ports::{
-    CatalogEntry, CleanupApplied, CleanupPreview, EmbedPort, GraphShardProjection, MemoryPort,
-    MemoryRow, MemoryStatsRow, MemoryUpdate, MilestonePort, NewMemory, NewSkill, PortError,
+    CatalogEntry, CleanupApplied, CleanupPreview, EmbedPort, GraphNodeRow, MemoryPort, MemoryRow,
+    MemoryStatsRow, MemoryUpdate, MilestonePort, NewMemory, NewSkill, PortError,
     ProfileChangelog as ChangelogDto, ProfileErasure, ProfilePort, ProfileRecord, PromptErasure,
     PromptPort, PromptRow, SearchHit, SessionPort, ShardRef, Skill, SkillPatch, TagRow,
 };
@@ -719,45 +719,53 @@ impl MemoryPort for ProductionMemory {
         Ok(hits.into_iter().map(search_hit).collect())
     }
 
-    async fn graph_bucket_projection(
-        &self,
-        shard: &ShardRef,
-        container_tag: &str,
-    ) -> Result<GraphShardProjection, PortError> {
+    async fn graph_snapshot(&self, shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError> {
         self.stat_shard_file(shard).await?;
         let db = self.open(shard).await?;
-        let projection = mem_store::vector::graph_bucket_projection(db.as_ref(), container_tag)
+        let rows = mem_store::vector::get_all_memories(db.as_ref())
             .await
             .map_err(store_failure)?;
-        Ok(GraphShardProjection {
-            totals: projection.totals,
-            leaves: [
-                projection.leaves[0]
-                    .iter()
-                    .map(|leaf| super::ports::GraphLeaf {
-                        id: leaf.id.clone(),
-                        created_at: leaf.created_at,
-                        label: leaf.label.clone(),
-                    })
-                    .collect(),
-                projection.leaves[1]
-                    .iter()
-                    .map(|leaf| super::ports::GraphLeaf {
-                        id: leaf.id.clone(),
-                        created_at: leaf.created_at,
-                        label: leaf.label.clone(),
-                    })
-                    .collect(),
-                projection.leaves[2]
-                    .iter()
-                    .map(|leaf| super::ports::GraphLeaf {
-                        id: leaf.id.clone(),
-                        created_at: leaf.created_at,
-                        label: leaf.label.clone(),
-                    })
-                    .collect(),
-            ],
-        })
+        let mut snapshot = Vec::with_capacity(rows.len());
+        let mut skipped = 0usize;
+        for row in &rows {
+            let vector = row
+                .get("vector")
+                .and_then(mem_store::vector_utils::blob_to_float32_array);
+            let Some(vector) = vector.filter(|vector| vector.len() == 768) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(id) = row.text("id") else {
+                skipped += 1;
+                continue;
+            };
+            snapshot.push(GraphNodeRow {
+                id,
+                content: row.text("content").unwrap_or_default(),
+                container_tag: row.text("container_tag").unwrap_or_default(),
+                project_name: row.text("project_name"),
+                memory_type: row.text("type"),
+                tags: row.text("tags"),
+                is_pinned: row.i64("is_pinned").unwrap_or(0) != 0,
+                vector,
+            });
+        }
+        if skipped > 0 {
+            tracing::debug!(
+                shard = %shard.db_path.display(),
+                skipped,
+                "graph snapshot: skipped rows with an absent or wrong-width vector"
+            );
+        }
+        Ok(snapshot)
+    }
+
+    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64), PortError> {
+        self.stat_shard_file(shard).await?;
+        let db = self.open(shard).await?;
+        mem_store::vector::graph_fingerprint(db.as_ref())
+            .await
+            .map_err(store_failure)
     }
 }
 

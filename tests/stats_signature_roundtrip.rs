@@ -322,6 +322,7 @@ fn test_capture_round_trip_moves_todays_stats_counters() {
             api: Arc::new(api),
             user_id: "unknown".to_owned(),
             bind_host: "127.0.0.1".to_owned(),
+            graph_cache: Default::default(),
         };
         // Gate ruling: all six fields spelled out (no `Default` impl exists and
         // `enabled: false` would make this test a silent no-op).

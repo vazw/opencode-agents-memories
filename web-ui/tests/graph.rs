@@ -1,194 +1,365 @@
-//! The Memory Explorer Graph pure helpers. Every test drives the public
-//! `web_ui::graph` seams.
+//! The force-directed Memory Explorer Graph's pure core. Every test drives the
+//! public `web_ui::graph` seams; no canvas pixel is asserted.
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen_test::wasm_bindgen_test;
-use web_ui::core_screens::TagInfo;
-use web_ui::graph::{PICKER_LIMIT, initial_project_tag, picker_bound_note};
+use web_ui::graph::{
+    DragState, GraphMap, Grid, MAX_RASTER_PX, OVL_MAX_PX, RasterPlan, RebuildCause, Transform,
+    detail_request, neighbours, observe_size, pan_needs_rebuild, raster_plan, rebuilds_after,
+    visible, visible_edges, wheel_factor,
+};
 
-fn tag(value: &str) -> TagInfo {
-    TagInfo {
-        tag: value.to_string(),
-        display_name: None,
-        user_name: None,
-        user_email: None,
-        project_path: None,
-        project_name: None,
-        git_repo_url: None,
-    }
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-3
 }
 
 #[wasm_bindgen_test]
-fn test_graph_picker_skips_invalid_first_entry() {
-    // Ordered project[]: a two-segment tag, a valid-looking tag with no
-    // `mem`-style prefix, then a valid tag. Baseline (index 0) picks the first.
-    let ordered = [
-        tag("opencode_project_a1b2"),
-        tag("project_c1c2c3d4e5f67890"),
-        tag("mem_project_c1c2c3d4e5f67890"),
+fn test_to_screen_and_to_world_are_inverse() {
+    let t = Transform {
+        scale: 2.5,
+        tx: -120.0,
+        ty: 40.0,
+    };
+    let (sx, sy) = t.to_screen((37.0, 91.0));
+    let (wx, wy) = t.to_world((sx, sy));
+    assert!(
+        close(wx, 37.0) && close(wy, 91.0),
+        "round trip drifted: ({wx}, {wy})"
+    );
+    // The mutant drops `tx`/`ty` from `to_world`; the round trip then lands at
+    // the untranslated world point, not (37, 91).
+    assert!(
+        !close(t.to_world((37.0, 91.0)).0, 37.0),
+        "to_world must undo the translation"
+    );
+    assert_eq!(t.to_screen((0.0, 0.0)), (-120.0, 40.0));
+}
+
+#[wasm_bindgen_test]
+fn test_zoom_at_keeps_the_world_point_under_the_cursor() {
+    let t = Transform {
+        scale: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    let cursor = (400.0, 300.0);
+    let before = t.to_world(cursor);
+    let after = t.zoom_at(cursor, 1.5);
+    let world = after.to_world(cursor);
+    assert!(
+        close(world.0, before.0) && close(world.1, before.1),
+        "the world point under the cursor moved: {before:?} -> {world:?}"
+    );
+    assert!(close(after.scale, 1.5), "factor 1.5 gives scale 1.5");
+    // The mutant scales without correcting the translation: the cursor then
+    // sits over world `before / 1.5`, not `before`.
+    let uncorrected = Transform {
+        scale: 1.5,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    assert!(
+        !close(uncorrected.to_world(cursor).0, before.0),
+        "the uncorrected translation is observably different"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_zoom_clamps_scale() {
+    let mut inward = Transform::default();
+    for _ in 0..200 {
+        inward = inward.zoom_at((100.0, 100.0), 1.2);
+    }
+    assert!(
+        close(inward.scale, 40.0),
+        "scale clamps at 40: {}",
+        inward.scale
+    );
+
+    let mut outward = Transform::default();
+    for _ in 0..200 {
+        outward = outward.zoom_at((100.0, 100.0), 0.8);
+    }
+    assert!(
+        close(outward.scale, 0.05),
+        "scale clamps at 0.05: {}",
+        outward.scale
+    );
+
+    // The wheel's own factor: one notch up zooms in, one notch down zooms out.
+    assert!(wheel_factor(-120.0) > 1.0, "wheel up zooms in");
+    assert!(wheel_factor(120.0) < 1.0, "wheel down zooms out");
+}
+
+#[wasm_bindgen_test]
+fn test_grid_hit_returns_the_nearest_node_within_radius() {
+    let grid = Grid::new(&[(0.0, 0.0), (5.0, 0.0)], 8.0);
+    assert_eq!(
+        grid.hit(4.0, 0.0, 8.0),
+        Some(1),
+        "the nearest node inside the radius wins, not the first in cell order"
+    );
+    assert_eq!(grid.hit(2.4, 0.0, 8.0), Some(0), "2.4 is nearer to 0");
+}
+
+#[wasm_bindgen_test]
+fn test_grid_hit_returns_none_outside_radius() {
+    let grid = Grid::new(&[(0.0, 0.0)], 8.0);
+    assert_eq!(grid.hit(50.0, 0.0, 8.0), None, "the radius is enforced");
+}
+
+#[wasm_bindgen_test]
+fn test_filter_predicate_keeps_every_node_when_unfiltered() {
+    assert_eq!(visible(&[0, 1, 2], None), vec![true, true, true]);
+}
+
+#[wasm_bindgen_test]
+fn test_filter_predicate_matches_project_index_only() {
+    assert_eq!(
+        visible(&[0, 1, 0, 2], Some(1)),
+        vec![false, true, false, false],
+        "the filter compares each node's project index, never its own index"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_neighbours_lists_both_directions() {
+    assert_eq!(neighbours(&[0, 1, 1, 2], 3, 1), vec![0, 2]);
+    assert_eq!(neighbours(&[0, 1, 1, 2], 3, 0), vec![1]);
+}
+
+#[wasm_bindgen_test]
+fn test_visible_edges_require_both_endpoints_visible() {
+    assert_eq!(
+        visible_edges(&[0, 1, 0, 2], &[true, false, true]),
+        vec![0, 2]
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_detail_request_fills_the_memory_id() {
+    let spec = detail_request("a/b c");
+    assert_eq!(spec.method, "GET");
+    assert_eq!(
+        spec.path, "/api/memories/a%2Fb%20c",
+        "the id is percent-encoded into the template"
+    );
+    assert!(spec.query.is_empty(), "the detail read carries no query");
+}
+
+#[wasm_bindgen_test]
+fn test_raster_plan_is_viewport_sized_and_bounded() {
+    let one = raster_plan(1600.0, 1000.0, 1.0);
+    assert!(close(one.base_dpr, 1.0));
+    assert_eq!((one.w, one.h), (1600, 1000));
+    assert_eq!(one.w as u64 * one.h as u64, 1_600_000);
+    assert_eq!(format!("{:.1}", one.mem_mb), "22.8");
+
+    let two = raster_plan(1600.0, 1000.0, 2.0);
+    assert!(close(two.base_dpr, 2.0));
+    assert_eq!((two.w, two.h), (3200, 2000));
+    assert_eq!(two.w as u64 * two.h as u64, 6_400_000);
+    assert!(
+        close(two.px_per_world, 0.5),
+        "px_per_world = fit(1600x1000) * base_dpr = 0.25 * 2"
+    );
+    assert_eq!(format!("{:.1}", two.mem_mb), "61.2");
+}
+
+#[wasm_bindgen_test]
+fn test_raster_plan_falls_the_ladder() {
+    // The css box, not the 2560x1600 window whose stage is 2252x1496.
+    let plan = raster_plan(2560.0, 1600.0, 2.0);
+    assert!(
+        close(plan.base_dpr, 1.5),
+        "requested 2 at 16.4M px falls to 1.5"
+    );
+    assert_eq!((plan.w, plan.h), (3840, 2400));
+    assert_eq!(plan.w as u64 * plan.h as u64, 9_216_000);
+    assert_eq!(format!("{:.1}", plan.mem_mb), "78.9");
+}
+
+#[wasm_bindgen_test]
+fn test_raster_plan_never_exceeds_the_cap() {
+    let plan = raster_plan(6000.0, 3000.0, 1.0);
+    assert!(
+        (plan.base_dpr - 0.927_961).abs() <= 1e-5,
+        "the sqrt bound caps the raster: {}",
+        plan.base_dpr
+    );
+    assert_eq!((plan.w, plan.h), (5567, 2783));
+    assert_eq!(plan.w as u64 * plan.h as u64, 15_492_961);
+    assert!(plan.w as u64 * plan.h as u64 <= MAX_RASTER_PX);
+    assert_eq!(format!("{:.1}", plan.mem_mb), "104.0");
+
+    // The cap constrains the raster box at every pure-function row and every
+    // pinned stage — including the 5692x2896 stage whose css box is 16,484,032.
+    let rows = [
+        (1600.0, 1000.0, 1.0),
+        (1600.0, 1000.0, 2.0),
+        (2560.0, 1600.0, 2.0),
+        (2560.0, 1440.0, 2.0),
+        (2666.0, 2666.0, 1.0),
+        (3840.0, 2160.0, 1.0),
+        (6000.0, 3000.0, 1.0),
+        (1292.0, 896.0, 1.0),
+        (1292.0, 896.0, 2.0),
+        (2252.0, 1496.0, 2.0),
+        (2252.0, 1336.0, 2.0),
+        (2358.0, 2562.0, 1.0),
+        (3532.0, 2056.0, 1.0),
+        (5692.0, 2896.0, 1.0),
     ];
-    assert_eq!(
-        initial_project_tag(&ordered),
-        Some("mem_project_c1c2c3d4e5f67890"),
-        "the first VALID entry is selected, not index 0"
-    );
-
-    // Uppercase hex is rejected; the lowercase entry after it wins.
-    let uppercase = [
-        tag("mem_project_C1C2C3D4E5F67890"),
-        tag("mem_project_c1c2c3d4e5f67890"),
-    ];
-    assert_eq!(
-        initial_project_tag(&uppercase),
-        Some("mem_project_c1c2c3d4e5f67890"),
-        "uppercase hex is not a valid scope hash"
-    );
-
-    // Wrong scope (user) is rejected; the project entry after it wins.
-    let wrong_scope = [
-        tag("mem_user_c1c2c3d4e5f67890"),
-        tag("mem_project_c1c2c3d4e5f67890"),
-    ];
-    assert_eq!(
-        initial_project_tag(&wrong_scope),
-        Some("mem_project_c1c2c3d4e5f67890"),
-        "only the project scope is selectable"
-    );
-
-    // No valid entry: no selection, never a malformed fallback.
-    let none_valid = [tag("project_c1c2c3d4e5f67890")];
-    assert_eq!(
-        initial_project_tag(&none_valid),
-        None,
-        "no valid entry gives no selection"
-    );
-}
-
-use web_ui::agents::ProjectRow;
-use web_ui::core_screens::ProfileItem;
-use web_ui::graph::{Fence, graph_request, more_count, projects_spoke, workflow_spoke};
-
-fn workflow(index: usize) -> ProfileItem {
-    ProfileItem {
-        description: format!("workflow {index}"),
-        ..ProfileItem::default()
+    for (w, h, dpr) in rows {
+        let plan = raster_plan(w, h, dpr);
+        assert!(
+            plan.w as u64 * plan.h as u64 <= MAX_RASTER_PX,
+            "{w}x{h}@{dpr}: raster box {} exceeds the cap",
+            plan.w as u64 * plan.h as u64
+        );
+        let ow = (w as f64 * plan.overlay_dpr as f64).floor() as u64;
+        let oh = (h as f64 * plan.overlay_dpr as f64).floor() as u64;
+        assert!(
+            ow * oh <= OVL_MAX_PX,
+            "{w}x{h}@{dpr}: overlay {ow}x{oh} exceeds its cap"
+        );
     }
-}
 
-fn project(index: usize) -> ProjectRow {
-    ProjectRow {
-        project_id: format!("/repo/{index}"),
-        session_count: 0,
-        milestone_count: 0,
-        last_activity_at: 0,
-    }
+    let pinned = raster_plan(5692.0, 2896.0, 1.0);
+    assert_eq!(pinned.w as u64 * pinned.h as u64, 15_497_352);
+    assert_eq!(format!("{:.1}", pinned.mem_mb), "104.0");
 }
 
 #[wasm_bindgen_test]
-fn test_graph_workflow_spoke_shows_first_ten_without_count() {
-    let eleven: Vec<ProfileItem> = (0..11).map(workflow).collect();
-    let shown = workflow_spoke(&eleven);
-    assert_eq!(shown.len(), 10, "exactly ten workflows are shown");
-    assert_eq!(shown[0], "workflow 0");
-    assert_eq!(shown[9], "workflow 9");
+fn test_raster_plan_overlay_is_capped() {
+    let plan = raster_plan(3840.0, 2160.0, 1.0);
+    let ow = (3840.0 * plan.overlay_dpr).floor() as u64;
+    let oh = (2160.0 * plan.overlay_dpr).floor() as u64;
+    assert_eq!(
+        ow * oh,
+        7_998_291,
+        "the overlay has its own cap, not base_dpr"
+    );
+    assert_ne!(
+        ow * oh,
+        8_294_400,
+        "an unclamped overlay would be the base box"
+    );
+    assert_eq!(format!("{:.1}", plan.mem_mb), "75.2");
+}
+
+#[wasm_bindgen_test]
+fn test_pan_rebuild_threshold_is_quarter_viewport() {
     assert!(
-        !shown.iter().any(|line| line == "workflow 10"),
-        "the eleventh workflow is never shown"
+        !pan_needs_rebuild(400.0, 0.0, 1600.0),
+        "400 is not past 25%"
+    );
+    assert!(pan_needs_rebuild(401.0, 0.0, 1600.0), "401 is past 400");
+    assert!(
+        pan_needs_rebuild(0.0, -401.0, 1600.0),
+        "the bound is symmetric"
     );
 }
 
 #[wasm_bindgen_test]
-fn test_graph_projects_spoke_more_available_only_on_eleventh_row() {
-    let ten: Vec<ProjectRow> = (0..10).map(project).collect();
-    let (shown, more) = projects_spoke(&ten);
-    assert_eq!(shown.len(), 10);
-    assert!(!more, "ten rows carry no more-available marker");
-
-    let eleven: Vec<ProjectRow> = (0..11).map(project).collect();
-    let (shown, more) = projects_spoke(&eleven);
-    assert_eq!(shown.len(), 10, "row eleven is never rendered");
-    assert!(more, "eleven rows carry the more-available marker");
-    assert!(!shown.iter().any(|id| id == "/repo/10"));
+fn test_rebuild_counter_counts_pan_rebases_only() {
+    assert_eq!(rebuilds_after(RebuildCause::Pan, 3), 4);
+    assert_eq!(rebuilds_after(RebuildCause::Filter, 3), 3);
+    assert_eq!(rebuilds_after(RebuildCause::Layer, 3), 3);
+    assert_eq!(rebuilds_after(RebuildCause::Zoom, 3), 3);
+    assert_eq!(rebuilds_after(RebuildCause::Payload, 3), 3);
+    assert_eq!(rebuilds_after(RebuildCause::Resize, 3), 3);
 }
 
 #[wasm_bindgen_test]
-fn test_graph_plus_n_shown_only_when_total_exceeds_leaves() {
-    assert_eq!(more_count(24, 10), Some(14));
-    assert_eq!(more_count(10, 10), None, "no +N when every row is shown");
-    assert_eq!(more_count(0, 0), None);
-}
+fn test_graph_map_decodes_the_servers_integer_pinned_node() {
+    // The server emits `pinned` as the integer 0/1 (`GraphNodeDto`'s `u8`).
+    let wire = r#"{"version":"0123456789ab","nodes":[["a",1.5,2.5,0,1,1,3,"ex"]],"projects":[{"tag":"t","label":"L","count":1}],"types":["fact"],"edges":[],"tagEdges":[]}"#;
+    let map: GraphMap = serde_json::from_str(wire).expect("the wire shape decodes");
+    assert_eq!(
+        serde_json::to_value(map.nodes[0].5).expect("pinned serialises"),
+        serde_json::json!(1),
+        "pinned keeps the server's integer type, `0` or `1`"
+    );
+    assert_eq!((map.nodes[0].1, map.nodes[0].2), (1.5, 2.5));
+    assert_eq!(map.tag_edges, Vec::<u32>::new());
 
-#[wasm_bindgen_test]
-fn test_graph_generation_fence_drops_stale_success_and_error() {
-    // P starts, the selection switches to Q, Q applies, then stale P results
-    // arrive: a success and an error. The applied tag stays Q.
-    let mut fence = Fence::default();
-    let p = fence.begin();
-    let q = fence.begin();
-    let mut applied: Option<&str> = None;
-    if fence.apply(q) {
-        applied = Some("Q");
-    }
-    if fence.apply(p) {
-        applied = Some("P-success");
-    }
-    if fence.apply(p) {
-        applied = Some("P-error");
-    }
-    assert_eq!(applied, Some("Q"), "stale P success and error are dropped");
-}
-
-#[wasm_bindgen_test]
-fn test_graph_request_planner_one_fetch_per_real_change_zero_on_same_or_empty() {
-    let first = graph_request(None, Some("mem_project_c1c2c3d4e5f67890"));
-    assert!(first.is_some(), "the initial tag fetches once");
+    // A JSON boolean is the shape this decoder rejected: with `bool` in the
+    // tuple the first document fails and this one decodes, so the pair pins the
+    // wire type in both directions.
+    let boolean = r#"{"version":"0123456789ab","nodes":[["a",1.5,2.5,0,1,true,3,"ex"]],"projects":[],"types":[],"edges":[],"tagEdges":[]}"#;
     assert!(
-        graph_request(
-            Some("mem_project_c1c2c3d4e5f67890"),
-            Some("mem_project_c1c2c3d4e5f67890")
-        )
-        .is_none(),
-        "same-tag reselect issues zero requests"
+        serde_json::from_str::<GraphMap>(boolean).is_err(),
+        "a JSON boolean pinned is not the server's shape and must not decode"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_raster_plan_reports_the_mount_fit() {
+    let stage = raster_plan(1292.0, 896.0, 1.0);
+    assert!(
+        close(stage.fit, 0.224),
+        "fit = min(1292, 896) / 4000, got {}",
+        stage.fit
     );
     assert!(
-        graph_request(Some("mem_project_c1c2c3d4e5f67890"), None).is_none(),
-        "no tag issues zero graph requests"
+        4000.0 * stage.fit <= 896.0 + 1e-3,
+        "the 4000-unit world fits the short side"
     );
-    let spec = graph_request(None, Some("mem_project_c1c2c3d4e5f67890")).expect("spec");
-    assert_eq!(spec.path, "/api/graph");
-    assert_eq!(
-        spec.query,
-        vec![(
-            "tag".to_string(),
-            "mem_project_c1c2c3d4e5f67890".to_string()
-        )]
-    );
+    assert!(close(raster_plan(1600.0, 1000.0, 1.0).fit, 0.25));
+    // The fit is CSS px per world unit, so the dpr ladder must not move it.
+    assert!(close(raster_plan(1292.0, 896.0, 2.0).fit, 0.224));
 }
 
 #[wasm_bindgen_test]
-fn test_graph_picker_bounded_note_past_200_and_initial_in_shown() {
-    assert_eq!(PICKER_LIMIT, 200, "the picker cap is 200");
-    assert!(
-        picker_bound_note(200).is_none(),
-        "exactly at the cap: no bounded note"
+fn test_drag_rebase_measures_travel_from_the_last_commit() {
+    let mut state = DragState::default();
+    state.begin((200.0, 200.0), (0.0, 0.0));
+    assert_eq!(
+        state.travel((620.0, 200.0)),
+        (420.0, 0.0),
+        "travel to the commit point"
     );
-    let note = picker_bound_note(201).expect("201 valid scopes must show the bounded note");
-    assert!(note.contains("bounded"), "note names the bound: {note}");
-    assert!(note.contains("200"), "note states the shown count: {note}");
-    assert!(note.contains("201"), "note states the total: {note}");
+    // The component commits here: transform.tx += 420, then the origin re-bases.
+    state.rebase((620.0, 200.0));
+    assert_eq!(
+        state.travel((621.0, 200.0)),
+        (1.0, 0.0),
+        "a move after the commit is the travel since the commit, not since pointerdown"
+    );
+    let committed_tx = 420.0 + state.travel((621.0, 200.0)).0;
+    assert_eq!(committed_tx, 421.0, "420 then 1, never 420 then 421");
+}
 
-    // The initial selection is the first valid entry, so it sits inside the
-    // first PICKER_LIMIT valid entries that the picker renders.
-    let tags: Vec<TagInfo> = (0..201)
-        .map(|i| tag(&format!("mem_project_{i:016x}")))
-        .collect();
-    let initial = initial_project_tag(&tags).expect("a valid initial tag");
-    let position = tags
-        .iter()
-        .position(|entry| entry.tag == initial)
-        .expect("initial tag is in the served list");
+#[wasm_bindgen_test]
+fn test_mount_latch_survives_a_zero_size_first_observation() {
+    // `publish_size`'s latch, minus the DOM. A hidden/zero-layout first frame
+    // must not consume the one-shot fit, or the graph is stuck at scale 1 for
+    // the rest of the session — the H1 defect through a first-frame race (H7).
+    let mut plan: Option<RasterPlan> = None;
+    let mut scale = 1.0f32;
+
+    // First observation: the stage reports no usable box.
+    let (stored, fit) = observe_size(plan, 0.0, 0.0, 1.0);
+    plan = stored;
+    if let Some(fit) = fit {
+        scale = fit;
+    }
     assert!(
-        position < PICKER_LIMIT,
-        "initial selection at index {position} must be within the first {PICKER_LIMIT} shown"
+        plan.is_none(),
+        "a zero-size box stores nothing, leaving the latch free"
+    );
+    assert_eq!(scale, 1.0, "and must not fit from a zero box");
+
+    // Second observation: the real stage box.
+    let (stored, fit) = observe_size(plan, 1292.0, 896.0, 1.0);
+    plan = stored;
+    if let Some(fit) = fit {
+        scale = fit;
+    }
+    assert!(plan.is_some(), "the real box stores its plan");
+    assert!(
+        close(scale, 0.224),
+        "the real box must still adopt the fit, got {scale}"
     );
 }

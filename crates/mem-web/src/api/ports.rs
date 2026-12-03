@@ -47,6 +47,20 @@ pub struct ShardRef {
     pub is_active: bool,
 }
 
+/// One `memories` row in the whole-store graph snapshot shape: the fields the
+/// graph payload needs plus the decoded content vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphNodeRow {
+    pub id: String,
+    pub content: String,
+    pub container_tag: String,
+    pub project_name: Option<String>,
+    pub memory_type: Option<String>,
+    pub tags: Option<String>,
+    pub is_pinned: bool,
+    pub vector: Vec<f32>,
+}
+
 /// One `memories` row in the shape the handlers consume.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryRow {
@@ -204,22 +218,6 @@ pub struct SearchHit {
     pub project_name: Option<String>,
     pub git_repo_url: Option<String>,
     pub is_pinned: bool,
-}
-
-/// One graph leaf row projected for the Memory Explorer Graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphLeaf {
-    pub id: String,
-    pub created_at: i64,
-    pub label: String,
-}
-
-/// One shard's graph bucket projection: totals and top leaves for
-/// facts (0), decisions (1), other (2).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GraphShardProjection {
-    pub totals: [u64; 3],
-    pub leaves: [Vec<GraphLeaf>; 3],
 }
 
 /// One `user_profiles` row (the `profile_data` column stays raw JSON text).
@@ -626,13 +624,12 @@ pub trait MemoryPort: Send + Sync {
         query_text: Option<&str>,
     ) -> Result<Vec<SearchHit>, PortError>;
 
-    /// One projection per shard, scoped by container tag. Returns exact per-bucket
-    /// totals and top-10 leaves for facts (0), decisions (1), other (2).
-    async fn graph_bucket_projection(
-        &self,
-        shard: &ShardRef,
-        container_tag: &str,
-    ) -> Result<GraphShardProjection, PortError>;
+    /// The whole-shard graph snapshot: every memory row whose vector decodes to
+    /// the expected width, carrying the decoded vector.
+    async fn graph_snapshot(&self, shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError>;
+
+    /// The store fingerprint the graph cache keys on: `(row count, max updated_at)`.
+    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64), PortError>;
 }
 
 /// The user-prompt store seam.
@@ -1080,11 +1077,11 @@ impl MemoryPort for UnavailablePort {
         Err(PortError::Unavailable)
     }
 
-    async fn graph_bucket_projection(
-        &self,
-        _shard: &ShardRef,
-        _container_tag: &str,
-    ) -> Result<GraphShardProjection, PortError> {
+    async fn graph_snapshot(&self, _shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError> {
+        Err(PortError::Unavailable)
+    }
+
+    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
         Err(PortError::Unavailable)
     }
 }

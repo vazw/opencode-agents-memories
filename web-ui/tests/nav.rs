@@ -273,12 +273,7 @@ fn test_routes_nav_paths_include_graph() {
         entry.state,
         ScreenState::Live {
             owner: Owner::ThisWave,
-            endpoints: &[
-                "/api/tags",
-                "/api/user-profile",
-                "/api/projects",
-                "/api/graph"
-            ],
+            endpoints: &["/api/graph"],
         }
     );
     assert_eq!(nav_icon(id), icondata_ai::AiNodeIndexOutlined);

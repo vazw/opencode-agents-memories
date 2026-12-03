@@ -611,33 +611,10 @@ pub const LIST_MEMORIES_ALL: &str = r#"
       LIMIT ?
     "#;
 
-/// Memory Explorer Graph per-shard projection (blueprint 20261202-0609 r10,
-/// Step 4): bucket totals and top-10 leaves in one statement. `?1` is the
-/// container tag. `kind=0` rows carry `(bucket, total)`; `kind=1` rows carry
-/// `(bucket, id, created_at, label)`.
-pub const GRAPH_BUCKET_PROJECTION: &str = r#"
-WITH counts AS (
-  SELECT CASE WHEN type = 'fact' THEN 0 WHEN type = 'decision' THEN 1 ELSE 2 END AS bucket,
-         COUNT(*) AS total
-  FROM memories WHERE container_tag = ?1 GROUP BY 1
-), facts AS (
-  SELECT 0 AS bucket, id, created_at, substr(content, 1, 160) AS label FROM memories
-  WHERE container_tag = ?1 AND type = 'fact'
-  ORDER BY created_at DESC, id ASC LIMIT 10
-), decisions AS (
-  SELECT 1 AS bucket, id, created_at, substr(content, 1, 160) AS label FROM memories
-  WHERE container_tag = ?1 AND type = 'decision'
-  ORDER BY created_at DESC, id ASC LIMIT 10
-), others AS (
-  SELECT 2 AS bucket, id, created_at, substr(content, 1, 160) AS label FROM memories
-  WHERE container_tag = ?1 AND (type IS NULL OR type NOT IN ('fact', 'decision'))
-  ORDER BY created_at DESC, id ASC LIMIT 10
-)
-SELECT bucket, 0 AS kind, total, NULL AS id, NULL AS created_at, NULL AS label FROM counts
-UNION ALL SELECT bucket, 1, NULL, id, created_at, label FROM facts
-UNION ALL SELECT bucket, 1, NULL, id, created_at, label FROM decisions
-UNION ALL SELECT bucket, 1, NULL, id, created_at, label FROM others
-"#;
+/// The store version fingerprint the graph cache keys on: row count plus the
+/// highest `updated_at`. `COALESCE` keeps an empty shard at `0`, never NULL.
+pub const GRAPH_FINGERPRINT: &str =
+    "SELECT COUNT(*) AS count, COALESCE(MAX(updated_at), 0) AS max_updated_at FROM memories";
 
 // vector-search.ts L346-350 (updateVector, with a tags vector).
 pub const UPDATE_MEMORY_VECTORS: &str = r#"

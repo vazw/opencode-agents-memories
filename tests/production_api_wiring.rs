@@ -2516,9 +2516,9 @@ fn test_vault_list_never_carries_the_entry_payload() {
 }
 
 #[test]
-fn test_production_wiring_serves_graph_buckets() {
+fn test_production_wiring_serves_the_graph_map() {
     let _lock = serial();
-    let root = scratch_dir("graph-buckets");
+    let root = scratch_dir("graph-map");
     let storage = root.join("storage");
     let dist = root.join("dist");
     std::fs::create_dir_all(&storage).expect("create storage root");
@@ -2539,7 +2539,7 @@ fn test_production_wiring_serves_graph_buckets() {
     assert_eq!(status, 401, "token-less /api/graph must answer 401: {raw}");
     let token = wait_for_token(&storage.join(".auth-token"));
 
-    let (status, raw) = http_get(port, &format!("/api/graph?tag={PROJECT_TAG}"), Some(&token));
+    let (status, raw) = http_get(port, "/api/graph", Some(&token));
     assert_eq!(
         status, 200,
         "the binary's own composition root must serve /api/graph: {raw}"
@@ -2548,18 +2548,28 @@ fn test_production_wiring_serves_graph_buckets() {
         serde_json::from_str(response_body(&raw)).expect("the graph answers JSON");
     assert_eq!(body["success"], serde_json::Value::Bool(true), "{body}");
     let data = &body["data"];
-    for key in ["facts", "decisions", "other"] {
-        assert!(data.get(key).is_some(), "missing key {key}: {body}");
-        assert!(data[key]["total"].is_u64(), "{key}.total: {body}");
-        assert!(data[key]["leaves"].is_array(), "{key}.leaves: {body}");
-    }
-    assert_eq!(
-        data["other"]["total"], 1,
-        "seeded note row in other: {body}"
-    );
-    let leaves = data["other"]["leaves"].as_array().expect("leaves array");
+    let version = data["version"].as_str().expect("a version string");
+    assert_eq!(version.len(), 12, "12 hex chars: {body}");
     assert!(
-        leaves.iter().any(|leaf| leaf["id"] == MEMORY_ID),
-        "seeded row present: {body}"
+        version.chars().all(|c| c.is_ascii_hexdigit()),
+        "lowercase hex: {body}"
     );
+    let nodes = data["nodes"].as_array().expect("a nodes array");
+    assert!(!nodes.is_empty(), "the seeded store yields nodes: {body}");
+    let edges = data["edges"].as_array().expect("an edges array");
+    assert_eq!(edges.len() % 2, 0, "flat even-length edge pairs: {body}");
+
+    // The detail read behind a node, on the same binary.
+    let first_id = nodes[0][0].as_str().expect("the first node id");
+    let (status, raw) = http_get(port, &format!("/api/memories/{first_id}"), Some(&token));
+    assert_eq!(
+        status, 200,
+        "the detail read must serve the node's memory: {raw}"
+    );
+    let detail: serde_json::Value =
+        serde_json::from_str(response_body(&raw)).expect("the detail answers JSON");
+    let content = detail["data"]["content"]
+        .as_str()
+        .expect("a content string");
+    assert!(!content.is_empty(), "the detail carries content: {detail}");
 }

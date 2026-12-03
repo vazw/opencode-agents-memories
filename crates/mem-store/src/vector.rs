@@ -983,87 +983,28 @@ pub async fn update_memory_vectors(
     Ok(())
 }
 
-/// One leaf row for the Memory Explorer Graph bucket projection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphLeafRow {
-    pub id: String,
-    pub created_at: i64,
-    pub label: String,
-}
-
-/// Per-shard graph bucket projection: totals and top leaves for
-/// facts (0), decisions (1), other (2).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GraphBucketProjection {
-    pub totals: [u64; 3],
-    pub leaves: [Vec<GraphLeafRow>; 3],
-}
-
-/// Memory Explorer Graph per-shard projection (blueprint 20261202-0609 r10).
-/// One statement, decoded by `kind`: 0 = bucket total, 1 = leaf row.
-pub async fn graph_bucket_projection(
-    db: &dyn Db,
-    container_tag: &str,
-) -> Result<GraphBucketProjection, StoreError> {
-    let rows = db
-        .query(
-            crate::sql::GRAPH_BUCKET_PROJECTION,
-            vec![Value::Text(container_tag.to_string())],
-        )
-        .await?;
-
-    let mut projection = GraphBucketProjection::default();
-    for row in &rows {
-        let bucket = row.i64("bucket").ok_or_else(|| StoreError::Internal {
-            message: "graph projection: missing bucket column".to_string(),
+/// The store fingerprint the graph cache keys on: `(row count, MAX(updated_at))`
+/// in one statement. A negative count or timestamp is reported, never coerced.
+pub async fn graph_fingerprint(db: &dyn Db) -> Result<(u64, i64), StoreError> {
+    let rows = db.query(crate::sql::GRAPH_FINGERPRINT, Vec::new()).await?;
+    let row = rows.first().ok_or_else(|| StoreError::Internal {
+        message: "graph fingerprint: no row".to_string(),
+    })?;
+    let count = row.i64("count").ok_or_else(|| StoreError::Internal {
+        message: "graph fingerprint: missing count column".to_string(),
+    })?;
+    let max_updated_at = row
+        .i64("max_updated_at")
+        .ok_or_else(|| StoreError::Internal {
+            message: "graph fingerprint: missing max_updated_at column".to_string(),
         })?;
-        let bucket_idx = usize::try_from(bucket)
-            .ok()
-            .filter(|b| *b <= 2)
-            .ok_or_else(|| StoreError::Internal {
-                message: format!("graph projection: unknown bucket {bucket}"),
-            })?;
-
-        let kind = row.i64("kind").ok_or_else(|| StoreError::Internal {
-            message: "graph projection: missing kind column".to_string(),
-        })?;
-
-        match kind {
-            0 => {
-                let total = row.i64("total").ok_or_else(|| StoreError::Internal {
-                    message: "graph projection: missing total column".to_string(),
-                })?;
-                let total = u64::try_from(total).map_err(|_| StoreError::Internal {
-                    message: format!(
-                        "graph projection: negative total {total} for bucket {bucket_idx}"
-                    ),
-                })?;
-                projection.totals[bucket_idx] = total;
-            }
-            1 => {
-                let id = row.text("id").ok_or_else(|| StoreError::Internal {
-                    message: "graph projection: missing id column".to_string(),
-                })?;
-                let created_at = row.i64("created_at").ok_or_else(|| StoreError::Internal {
-                    message: "graph projection: missing created_at column".to_string(),
-                })?;
-                let label = row.text("label").ok_or_else(|| StoreError::Internal {
-                    message: "graph projection: missing label column".to_string(),
-                })?;
-                let label: String = label.chars().take(160).collect();
-                projection.leaves[bucket_idx].push(GraphLeafRow {
-                    id,
-                    created_at,
-                    label,
-                });
-            }
-            other => {
-                return Err(StoreError::Internal {
-                    message: format!("graph projection: unknown kind {other}"),
-                });
-            }
-        }
+    let count = u64::try_from(count).map_err(|_| StoreError::Internal {
+        message: format!("graph fingerprint: negative count {count}"),
+    })?;
+    if max_updated_at < 0 {
+        return Err(StoreError::Internal {
+            message: format!("graph fingerprint: negative max_updated_at {max_updated_at}"),
+        });
     }
-
-    Ok(projection)
+    Ok((count, max_updated_at))
 }

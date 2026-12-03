@@ -834,29 +834,44 @@ pub struct VaultEntryDetailDto {
     pub content_base64: String,
 }
 
-/// One leaf in a Memory Explorer Graph bucket.
+/// `GET /api/memories/{id}`: the full stored row, never the graph excerpt.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GraphLeafDto {
+pub struct GraphMemoryDetailDto {
     pub id: String,
-    pub shard_index: u32,
+    pub content: String,
+    pub container_tag: String,
+    pub project_name: String,
+    pub memory_type: String,
+    pub tags: Vec<String>,
+    pub is_pinned: bool,
     pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One graph node: `[id, x, y, projectIdx, typeIdx, pinned, degree, excerpt]`.
+///
+/// Field order is the wire contract. `pinned` is `0`/`1` so the tuple stays
+/// numeric; `x`/`y` are world units, never non-finite.
+pub type GraphNodeDto = (String, f32, f32, u32, u32, u8, u32, String);
+
+/// One entry in the graph's project index space.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphProjectDto {
+    pub tag: String,
     pub label: String,
+    pub count: u64,
 }
 
-/// One bucket in the Memory Explorer Graph response.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+/// `GET /api/graph` data payload.
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GraphBucketDto {
-    pub total: u64,
-    pub leaves: Vec<GraphLeafDto>,
-}
-
-/// `GET /api/graph` response.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphResponseDto {
-    pub facts: GraphBucketDto,
-    pub decisions: GraphBucketDto,
-    pub other: GraphBucketDto,
+pub struct GraphMapDto {
+    pub version: String,
+    pub nodes: Vec<GraphNodeDto>,
+    pub projects: Vec<GraphProjectDto>,
+    pub types: Vec<String>,
+    pub edges: Vec<u32>,
+    pub tag_edges: Vec<u32>,
 }

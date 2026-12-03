@@ -43,6 +43,8 @@ web-sys = { version = "0.3", features = [
     "Node",
     "Element",
     "Location",
+    "CanvasRenderingContext2d",
+    "ResizeObserver",
 ] }
 js-sys = "0.3"
 base64 = "0.22"

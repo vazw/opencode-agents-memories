@@ -1,7 +1,7 @@
 //! The REST surface: the pinned route table and the router that registers it.
 //!
 //! Upstream `web-server.ts` dispatches 33 API method+path entries; the pinned
-//! table holds **46 rows** (44 of them `/api/*`, 2 OpenCode catalog paths).
+//! table holds **47 rows** (45 of them `/api/*`, 2 OpenCode catalog paths).
 //! `/api/health` is row 1 and is registered by
 //! [`crate::server::build_router`] (W6.1 shipped it); [`api_router`] makes
 //! 38 `.route(…)` calls in this file (`grep -c '^\s*\.route('
@@ -32,6 +32,8 @@ pub mod deduplication;
 pub mod dto;
 pub mod envelope;
 pub mod graph;
+pub mod graph_knn;
+pub mod graph_layout;
 pub mod guard;
 pub mod maintenance;
 pub mod memories;
@@ -91,11 +93,11 @@ pub struct RouteSpec {
     pub expectation: RouteExpectation,
 }
 
-/// The pinned REST surface (46 rows): upstream's rows plus the port's own
+/// The pinned REST surface (47 rows): upstream's rows plus the port's own
 /// additions.
 ///
 /// Both the contract test and the auth walk iterate this constant.
-pub const ROUTE_TABLE: [RouteSpec; 46] = [
+pub const ROUTE_TABLE: [RouteSpec; 47] = [
     RouteSpec {
         method: "GET",
         path: "/api/health",
@@ -114,6 +116,13 @@ pub const ROUTE_TABLE: [RouteSpec; 46] = [
         method: "GET",
         path: "/api/memories",
         upstream_line: ":514",
+        module: "api/memories.rs",
+        expectation: RouteExpectation::Success,
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/memories/{id}",
+        upstream_line: "— (new)",
         module: "api/memories.rs",
         expectation: RouteExpectation::Success,
     },
@@ -415,7 +424,7 @@ pub const ROUTE_TABLE: [RouteSpec; 46] = [
         module: "api/vault.rs",
         expectation: RouteExpectation::Success,
     },
-    // Memory Explorer Graph (this wave) — port-only, project-scope read.
+    // Memory Explorer Graph (this wave) — port-only, whole-store read.
     RouteSpec {
         method: "GET",
         path: "/api/graph",
@@ -440,7 +449,7 @@ pub fn is_catalog_path(path: &str) -> bool {
     path == "/skills/index.json" || (path.starts_with("/skills/") && path.ends_with(".md"))
 }
 
-/// Builds the API router (the 43 non-health table paths + the two static
+/// Builds the API router (the 44 non-health table paths + the two static
 /// `DELETE` route-layer branches).
 ///
 /// The 1 MiB body cap is layered here, so it applies to every API method and
@@ -454,7 +463,9 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/memories/{id}",
-            delete(memories::delete_memory).put(memories::update_memory),
+            get(memories::get_memory)
+                .delete(memories::delete_memory)
+                .put(memories::update_memory),
         )
         // B2: the static path shadows `{id}` for every method.
         .route(
