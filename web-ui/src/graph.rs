@@ -314,13 +314,6 @@ pub fn GraphPanel() -> impl IntoView {
         };
         view! {
             <div class="graph-hub">
-                <svg class="graph-connectors" aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    <line x1="50" y1="50" x2="50" y2="8" />
-                    <line x1="50" y1="50" x2="92" y2="32" />
-                    <line x1="50" y1="50" x2="80" y2="90" />
-                    <line x1="50" y1="50" x2="20" y2="90" />
-                    <line x1="50" y1="50" x2="8" y2="32" />
-                </svg>
                 <section class="graph-centre" data-testid="graph-centre">
                     <h2>"User"</h2>
                 </section>

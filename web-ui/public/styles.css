@@ -1636,21 +1636,19 @@ body {
 }
 
 .graph-hub {
-  position: relative;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(3, auto);
+  align-items: start;
   gap: 1rem;
 }
 
-.graph-connectors {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  stroke: currentColor;
-  stroke-opacity: 0.35;
-}
+[data-testid="graph-other"]     { grid-area: 1 / 1; }
+[data-testid="graph-workflows"] { grid-area: 1 / 2; }
+[data-testid="graph-decisions"] { grid-area: 2 / 1; }
+[data-testid="graph-centre"]    { grid-area: 2 / 2; }
+[data-testid="graph-projects"]  { grid-area: 2 / 3; }
+[data-testid="graph-facts"]     { grid-area: 3 / 2; }
 
 .graph-centre,
 .graph-spoke {
@@ -1658,7 +1656,6 @@ body {
   border-radius: 0.5rem;
   padding: 0.75rem;
   position: relative;
-  z-index: 1;
 }
 
 .graph-spoke ul {

@@ -160,6 +160,25 @@ async function caseA(base, tags) {
     for (const id of ['graph-centre', 'graph-workflows', 'graph-projects', 'graph-facts', 'graph-decisions', 'graph-other']) {
       assert.ok(await page.evaluate(`Boolean(document.querySelector('[data-testid="${id}"]'))`), `step 1 hub node ${id}`);
     }
+    // Placement: computed grid cells of the six hub nodes. Centre at (2,2); every
+    // spoke Chebyshev-adjacent to it; six distinct cells. Raw "auto" => NaN => red.
+    const cells = await page.evaluate(`(() => {
+      const ids = ['graph-centre', 'graph-workflows', 'graph-projects', 'graph-facts', 'graph-decisions', 'graph-other'];
+      const out = {};
+      for (const id of ids) {
+        const s = getComputedStyle(document.querySelector(\`[data-testid="\${id}"]\`));
+        out[id] = [s.gridRowStart, s.gridColumnStart];
+      }
+      return out;
+    })()`);
+    const cell = id => cells[id].map(Number);
+    assert.deepEqual(cell('graph-centre'), [2, 2], `hub placement: graph-centre gridRowStart/gridColumnStart expected [2,2] got ${JSON.stringify(cells['graph-centre'])}`);
+    for (const id of ['graph-workflows', 'graph-projects', 'graph-facts', 'graph-decisions', 'graph-other']) {
+      const [r, c] = cell(id);
+      const dr = r - 2, dc = c - 2;
+      assert.ok(Math.abs(dr) <= 1 && Math.abs(dc) <= 1 && (dr !== 0 || dc !== 0), `hub placement: ${id} not adjacent to centre, got ${JSON.stringify(cells[id])}`);
+    }
+    assert.equal(new Set(Object.values(cells).map(v => v.map(Number).join(','))).size, 6, `hub placement: six distinct cells, got ${JSON.stringify(cells)}`);
     assert.equal(await page.evaluate('document.querySelectorAll(".graph-spoke li").length'), 1, 'step 1: only the workflow line, no leaves');
     assert.deepEqual(page.state.graphLog, [P], 'step 1 request tag');
     const step1 = await page.evaluate('document.querySelectorAll(".graph-loading").length');
