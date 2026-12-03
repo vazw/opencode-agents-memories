@@ -242,13 +242,23 @@ const attr = (page, name) => page.evaluate(
   `document.querySelector('[data-testid="graph-status"]').getAttribute(${JSON.stringify(name)})`,
 );
 
+// A missing hook must be RED, not `0`: `attr` yields null for an absent
+// attribute, which `Number(null)` would silently turn into 0.
+const attrRequired = async (page, name) => {
+  const value = await attr(page, name);
+  if (value === null) throw Error(`missing attribute ${name} on graph-status`);
+  return value;
+};
+
 const stageRect = page => page.evaluate(`(() => {
   const r = document.querySelector('[data-testid="graph-stage"]').getBoundingClientRect();
   return { left: r.left, top: r.top, width: r.width, height: r.height };
 })()`);
 
+// The pan translate lives on the `.graph-move` wrapper, never on the clipped
+// stage (an element's clip is applied before its own transform).
 const transformOfStage = page => page.evaluate(
-  `getComputedStyle(document.querySelector('[data-testid="graph-stage"]')).transform`,
+  `getComputedStyle(document.querySelector('[data-testid="graph-move"]')).transform`,
 );
 
 const load = async (page, base) => {
@@ -361,20 +371,23 @@ async function caseA(base) {
     await mouse(page, 'mouseMoved', origin.left + 260, origin.top + 230, { buttons: 1 });
     await mouse(page, 'mouseReleased', origin.left + 260, origin.top + 230);
     await settle(120);
-    assert.notEqual(Number(await attr(page, 'data-tx')), before.tx, 'step 3: data-tx changed');
-    assert.notEqual(Number(await attr(page, 'data-ty')), before.ty, 'step 3: data-ty changed');
+    // The release settles: the residual folds into the transform, the wrapper
+    // returns to identity, and the strip resets — one re-base for the settle.
+    assert.equal(await attr(page, 'data-tx'), String(before.tx + 60), 'step 3: the settle folds 60 px into tx');
+    assert.equal(await attr(page, 'data-ty'), String(before.ty + 30), 'step 3: the settle folds 30 px into ty');
     assert.equal(await attr(page, 'data-scale'), before.scale, 'step 3: scale unchanged by a pan');
-    assert.equal(await attr(page, 'data-rebuilds'), before.rebuilds, 'step 3: 60 px is under the strip budget');
-    assert.equal(await attr(page, 'data-strip-px'), '60', 'step 3: strip is the live travel');
+    assert.equal(await attr(page, 'data-rebuilds'), String(Number(before.rebuilds) + 1), 'step 3: the settle re-bases once');
+    assert.equal(await attr(page, 'data-strip-px'), '0', 'step 3: the settle resets the strip to 0');
+    assert.equal(await transformOfStage(page), 'matrix(1, 0, 0, 1, 0, 0)', 'step 3: the wrapper is untranslated after the settle');
 
     // Fold the live strip into the transform with one drag past the budget, so
-    // the stage wrapper is untranslated and the hover maths below need no live
-    // delta. `nodeScreen` then reads data-tx/data-ty straight off the status.
+    // the wrapper is untranslated and the hover maths below need no live delta.
+    // `nodeScreen` then reads data-tx/data-ty straight off the status.
     await mouse(page, 'mousePressed', origin.left + 200, origin.top + 200);
     await mouse(page, 'mouseMoved', origin.left + 660, origin.top + 200, { buttons: 1 });
     await mouse(page, 'mouseReleased', origin.left + 660, origin.top + 200);
     await settle(150);
-    assert.equal(await attr(page, 'data-rebuilds'), '1', 'the over-budget drag re-bases once');
+    assert.equal(await attr(page, 'data-rebuilds'), String(Number(before.rebuilds) + 2), 'the over-budget drag re-bases once, on top of the settle');
     assert.equal(await attr(page, 'data-strip-px'), '0', 'the re-base resets the strip');
     assert.equal(await transformOfStage(page), 'matrix(1, 0, 0, 1, 0, 0)', 'the wrapper is untranslated before hover');
 
@@ -485,7 +498,7 @@ async function caseD(base) {
     const naturalWidth = Number(await attr(page, 'data-stage-w'));
     assert.ok(naturalWidth >= 1277 && naturalWidth <= 1292, `pass 1: natural stage width ${naturalWidth} outside 1277..=1292`);
     await pinStage(page, 1292, 896);
-    assert.equal(await attr(page, 'data-mem-mb'), '19.3', 'pass 1: mem_mb at 1292x896 dpr 1');
+    assert.equal(await attr(page, 'data-mem-mb'), '25.0', 'pass 1: mem_mb at 1292x896 dpr 1 (margin box)');
 
     // 120 rAF frames of a 2 px drag: 240 px, under the 323 px budget.
     const frames = await page.evaluate(`new Promise(resolve => {
@@ -515,10 +528,11 @@ async function caseD(base) {
     const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
     await settle(120);
     assert.ok(p95 <= 20, `pass 1: pan p95 ${p95.toFixed(2)} ms exceeds 20 ms`);
-    assert.equal(await attr(page, 'data-rebuilds'), '0', 'pass 1: 240 px of travel never re-bases');
-    assert.equal(await attr(page, 'data-strip-px'), '240', 'pass 1: the live strip is 240 px');
-    assert.equal(await transformOfStage(page), 'matrix(1, 0, 0, 1, 240, 0)', 'pass 1: the wrapper transform carries the strip');
-    assert.equal(await attr(page, 'data-mem-mb'), '19.3', 'pass 1: mem_mb unchanged by pan');
+    assert.equal(await attr(page, 'data-rebuilds'), '1', 'pass 1: the release settles once');
+    assert.equal(await attr(page, 'data-strip-px'), '0', 'pass 1: the settle resets the strip to 0');
+    assert.equal(await attr(page, 'data-tx'), '240', 'pass 1: the settle folds 240 px into tx');
+    assert.equal(await transformOfStage(page), 'matrix(1, 0, 0, 1, 0, 0)', 'pass 1: the wrapper is untranslated after the settle');
+    assert.equal(await attr(page, 'data-mem-mb'), '25.0', 'pass 1: mem_mb unchanged by pan');
 
     // A filter change redraws the base but is not a pan re-base.
     await page.evaluate(`(() => {
@@ -528,14 +542,14 @@ async function caseD(base) {
       return true;
     })()`);
     await settle(250);
-    assert.equal(await attr(page, 'data-rebuilds'), '0', 'pass 1: a filter change never bumps data-rebuilds');
+    assert.equal(await attr(page, 'data-rebuilds'), '1', 'pass 1: a filter change never bumps data-rebuilds (the settle already did)');
     const pass1 = await snapshot(page);
 
     // Pass 2: same window, dpr 2.
     await override(page, 1600, 1000, 2);
     await load(page, base);
     await pinStage(page, 1292, 896);
-    assert.equal(await attr(page, 'data-mem-mb'), '47.0', 'pass 2: mem_mb at dpr 2');
+    assert.equal(await attr(page, 'data-mem-mb'), '70.2', 'pass 2: mem_mb at dpr 2');
     const pass2 = await snapshot(page);
 
     // Pass 3: 6000 x 3000 at dpr 1 — the sqrt cap.
@@ -544,14 +558,14 @@ async function caseD(base) {
     await pinStage(page, 5692, 2896);
     assert.equal(await attr(page, 'data-raster-px'), '15497352', 'pass 3: the capped raster box');
     assert.ok(Number(await attr(page, 'data-raster-px')) <= 15500000, 'pass 3: raster box within the cap');
-    assert.equal(await attr(page, 'data-mem-mb'), '104.0', 'pass 3: mem_mb at the cap');
+    assert.equal(await attr(page, 'data-mem-mb'), '99.5', 'pass 3: mem_mb at the cap');
     const pass3 = await snapshot(page);
 
     // Pass 4: 2560 x 1600 at dpr 2.
     await override(page, 2560, 1600, 2);
     await load(page, base);
     await pinStage(page, 2252, 1496);
-    assert.equal(await attr(page, 'data-mem-mb'), '95.9', 'pass 4: mem_mb at 2252x1496 dpr 2');
+    assert.equal(await attr(page, 'data-mem-mb'), '78.4', 'pass 4: mem_mb at 2252x1496 dpr 2');
     const pass4 = await snapshot(page);
 
     // Pass 5: the rebuild path. Back to 1600 x 1000 dpr 1, reload, pin, then one
@@ -596,7 +610,7 @@ async function caseD(base) {
 
     assert.deepEqual(page.failures, [], 'no failed fulfilments');
     console.log('PASS D', JSON.stringify({
-      pass1: { ...pass1, dpr: 1, p95: Number(p95.toFixed(2)), transform: 'matrix(1, 0, 0, 1, 240, 0)' },
+      pass1: { ...pass1, dpr: 1, p95: Number(p95.toFixed(2)), transform: 'matrix(1, 0, 0, 1, 0, 0)' },
       pass2: { ...pass2, dpr: 2 },
       pass3: { ...pass3, dpr: 1 },
       pass4: { ...pass4, dpr: 2 },
@@ -653,16 +667,289 @@ async function caseE(base) {
   }
 }
 
+// 60-ish rAF pointermove frames of 6.67 px from a stage-relative start; resolves
+// with the per-frame rAF gaps and the final cursor x. The pan translate is a
+// compositor operation, so the gaps measure the composite, not the draw.
+const PAN_FRAMES = count => `new Promise(resolve => {
+  const stage = document.querySelector('[data-testid="graph-stage"]');
+  const r = stage.getBoundingClientRect();
+  const x0 = r.left + 200;
+  const y0 = r.top + 200;
+  const fire = (type, x, y, buttons) => stage.dispatchEvent(new PointerEvent(type, {
+    bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, buttons,
+  }));
+  fire('pointerdown', x0, y0, 1);
+  const frames = [];
+  let last = performance.now();
+  let i = 0;
+  const step = () => {
+    const now = performance.now();
+    frames.push(now - last);
+    last = now;
+    i += 1;
+    fire('pointermove', x0 + 6.67 * i, y0, 1);
+    if (i < ${count}) requestAnimationFrame(step);
+    else resolve(JSON.stringify({ frames, endX: x0 + 6.67 * i }));
+  };
+  requestAnimationFrame(step);
+})`;
+
+async function caseF(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    // Pass 1a: the frame budget and the absence of a mid-drag draw on the
+    // shipped composite: 2560x1440 dpr 2, stage pinned to the live page's
+    // 2237x1336 (margin 559.25 / 334), 60 rAF moves of 6.67 px = 400 px.
+    await override(page, 2560, 1440, 2);
+    await load(page, base);
+    await pinStage(page, 2237, 1336);
+    assert.equal(await attr(page, 'data-raster-px'), '15129198', 'F 1a: the live-page margin raster');
+    const rect = await stageRect(page);
+    const x0 = rect.left + 200;
+    const y0 = rect.top + 200;
+    // Warm-up: the first pan frame pays a one-time software raster of the 1.5x
+    // layer (~74 ms under this `--disable-gpu` headless browser). 1a measures
+    // steady state; the one-time cost is recorded in
+    // `.tmp/scratch/graph-motion-measure.md`. A per-move `draw_base` would cost
+    // every frame and still red this gate.
+    await page.evaluate(PAN_FRAMES(12));
+    await mouse(page, 'mouseReleased', x0 + 6.67 * 12, y0);
+    await settle(150);
+    // Pre-warm the composited layer: in this `--disable-gpu` headless browser the
+    // first transform write after a re-bake pays a one-time software raster of
+    // the 1.5x layer (measured 46-74 ms; the shipped composite pays it too, see
+    // `.tmp/scratch/graph-motion-measure.md`). Written through the same CSS
+    // property the app writes, with no instrumentation.
+    await page.evaluate(`(() => {
+      document.querySelector('[data-testid="graph-move"]').style.transform = 'translate3d(1px, 0, 0)';
+      return true;
+    })()`);
+    await settle(250);
+    const draws0 = Number(await attrRequired(page, 'data-draws'));
+    const frames = JSON.parse(await page.evaluate(PAN_FRAMES(60))).frames;
+    const measured = frames.slice(1).sort((p, q) => p - q);
+    const maxFrame = measured[measured.length - 1];
+    const p95Frame = measured[Math.min(measured.length - 1, Math.floor(measured.length * 0.95))];
+    const drawsDuring = Number(await attrRequired(page, 'data-draws'));
+    assert.ok(maxFrame <= 25, `F 1a: max frame ${maxFrame.toFixed(1)} ms exceeds 25 ms`);
+    assert.equal(drawsDuring, draws0, 'F 1a: no draw_base inside the 60 moves');
+    assert.equal(await attr(page, 'data-strip-px'), '400', 'F 1a: the live strip is 400 px');
+    // The release settles; 1b re-baselines from that point.
+    await mouse(page, 'mouseReleased', x0 + 6.67 * 60, y0);
+    await settle(150);
+
+    // Pass 1b: the vacated band is painted by the margin canvas, not the panel.
+    const base1b = {
+      draws: Number(await attrRequired(page, 'data-draws')),
+      tx: Number(await attr(page, 'data-tx')),
+      ty: Number(await attr(page, 'data-ty')),
+    };
+    const band = await stageRect(page); // captured before this pass's own drag
+    const bandX = band.left + 200;
+    const bandY = band.top + Math.round(band.height / 2);
+    await mouse(page, 'mousePressed', bandX, bandY);
+    for (const step of [100, 200, 300, 400]) {
+      await mouse(page, 'mouseMoved', bandX + step, bandY, { buttons: 1 });
+      const covered = await page.evaluate(
+        `document.elementsFromPoint(${band.left + 5}, ${bandY}).some(el => el.getAttribute && el.getAttribute('data-testid') === 'graph-canvas')`,
+      );
+      assert.ok(covered, `F 1b: the base canvas covers the vacated band at ${step} px`);
+    }
+    assert.equal(await attr(page, 'data-strip-px'), '400', 'F 1b: the live strip is 400 px');
+    assert.equal(await attr(page, 'data-raster-px'), '15129198', 'F 1b: the margin raster is in place');
+
+    // Pass 1c: exactly one settle draw on release.
+    await mouse(page, 'mouseReleased', bandX + 400, bandY);
+    await settle(150);
+    assert.equal(Number(await attrRequired(page, 'data-draws')), base1b.draws + 1, 'F 1c: the release draws exactly once');
+    assert.equal(await attr(page, 'data-strip-px'), '0', 'F 1c: the settle resets the strip to 0');
+    assert.equal(await attr(page, 'data-tx'), String(base1b.tx + 400), 'F 1c: the settle folds 400 px into tx');
+    assert.equal(await attr(page, 'data-ty'), String(base1b.ty), 'F 1c: no vertical travel');
+    assert.equal(await transformOfStage(page), 'matrix(1, 0, 0, 1, 0, 0)', 'F 1c: the wrapper is untranslated after the settle');
+
+    assert.deepEqual(page.failures, [], 'case F: no failed fulfilments');
+    console.log('PASS F', JSON.stringify({
+      maxFrame: Number(maxFrame.toFixed(1)),
+      p95: Number(p95Frame.toFixed(1)),
+      draws: [draws0, drawsDuring, base1b.draws + 1],
+      rasterPx: 15129198,
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
+
+// Case G: the live zoom preview reaches the canvas mid-drag (the only time the
+// wrapper is translated and `event.offset_x()` is therefore wrong), honours both
+// transform origins, resets after the debounce, and the overlay's own bitmap is
+// sized from the stage at first paint and follows a resize.
+async function caseG(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    // Pass 1: preview + mid-drag zoom anchor.
+    await override(page, 1600, 1000, 1);
+    await load(page, base);
+    // 1292x896: the x margin (323) then holds the pass's dx = 200, so the move
+    // stays live and the wrapper stays translated.
+    await pinStage(page, 1292, 896);
+    const rect = await stageRect(page);
+    const cx = Math.round(rect.width / 2);
+    const cy = Math.round(rect.height / 2);
+    const dx = 200;
+    assert.ok(dx < 0.25 * rect.width, `G 1a: dx ${dx} must stay inside the ${0.25 * rect.width} px margin`);
+
+    // Capture before pointerdown — mid-drag data-tx carries the live drag and
+    // the canvas rect carries the wrapper translate.
+    const boxRect = await page.evaluate(`(() => {
+      const r = document.querySelector('[data-testid="graph-canvas"]').getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    const s0 = Number(await attr(page, 'data-scale'));
+    const tx0 = Number(await attr(page, 'data-tx'));
+    const ty0 = Number(await attr(page, 'data-ty'));
+    const marginX = Number(await attr(page, 'data-margin-x'));
+    const marginY = Number(await attr(page, 'data-margin-y'));
+    const draws0 = Number(await attrRequired(page, 'data-draws'));
+    const rebuilds0 = await attr(page, 'data-rebuilds');
+
+    await mouse(page, 'mousePressed', rect.left + cx, rect.top + cy);
+    await mouse(page, 'mouseMoved', rect.left + cx + dx, rect.top + cy, { buttons: 1 });
+    // Premise: the wrapper is translated and the move has not committed.
+    assert.equal(await attr(page, 'data-rebuilds'), rebuilds0, 'G 1a: the 200 px move did not re-base');
+    assert.equal(await attr(page, 'data-strip-px'), '200', 'G 1a: the wrapper carries the live strip');
+
+    // Six wheel ticks at the moved cursor; the anchor assertion uses tick 1's k.
+    await page.call('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: rect.left + cx + dx, y: rect.top + cy, deltaX: 0, deltaY: -120,
+    });
+    await page.evaluate('new Promise(r => requestAnimationFrame(() => r(true)))');
+    const s1 = Number(await attr(page, 'data-scale'));
+    const k = s1 / s0;
+    const tx1 = Number(await attr(page, 'data-tx'));
+    const ty1 = Number(await attr(page, 'data-ty'));
+    const matrix = await page.evaluate(
+      `getComputedStyle(document.querySelector('[data-testid="graph-canvas"]')).transform`,
+    );
+    const m = /matrix\(([^)]+)\)/.exec(matrix);
+    assert.ok(m, `G 1a: the base canvas carries a matrix transform, got ${matrix}`);
+    const [a, , , , e, f] = m[1].split(',').map(Number);
+    assert.ok(Math.abs(a - k) <= 1e-3, `G 1a: matrix scale ${a} != k ${k}`);
+    assert.ok(Math.abs(a - 1) > 1e-3, 'G 1a: the preview is not the identity during the burst');
+    assert.ok(
+      Math.abs(tx1 - ((cx + dx) - (cx - tx0) * k)) <= 1,
+      `G 1a: tx ${tx1} != (cx+dx) - (cx-tx0)*k = ${(cx + dx) - (cx - tx0) * k}`,
+    );
+    assert.ok(
+      Math.abs(ty1 - (cy - (cy - ty0) * k)) <= 1,
+      `G 1a: ty ${ty1} != cy - (cy-ty0)*k = ${cy - (cy - ty0) * k}`,
+    );
+
+    // Pass 1b: both origins — the canvas rect against the pre-press box and the
+    // pre-press bake, with bx/by from the same affine.
+    const postRect = await page.evaluate(`(() => {
+      const r = document.querySelector('[data-testid="graph-canvas"]').getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    const bx = marginX * (1 - k) + tx1 - k * tx0;
+    const by = marginY * (1 - k) + ty1 - k * ty0;
+    assert.ok(Math.abs(postRect.width - boxRect.width * k) <= 1, `G 1b: width ${postRect.width} != box \u00d7 k ${boxRect.width * k}`);
+    assert.ok(Math.abs(postRect.height - boxRect.height * k) <= 1, `G 1b: height ${postRect.height} != box \u00d7 k ${boxRect.height * k}`);
+    assert.ok(Math.abs(postRect.left - (boxRect.left + bx)) <= 1, `G 1b: left ${postRect.left} != box + bx ${boxRect.left + bx}`);
+    assert.ok(Math.abs(postRect.top - (boxRect.top + by)) <= 1, `G 1b: top ${postRect.top} != box + by ${boxRect.top + by}`);
+    // `data-tx`/`data-ty` are rounded to integer CSS px, so the matrix agrees
+    // with `bx`/`by` only to ~1 px.
+    assert.ok(Math.abs(e - bx) <= 1, `G 1b: matrix e ${e} != bx ${bx}`);
+    assert.ok(Math.abs(f - by) <= 1, `G 1b: matrix f ${f} != by ${by}`);
+
+    // Pass 1c: after the burst and the 150 ms debounce, pointer still down.
+    for (let tick = 2; tick <= 6; tick += 1) {
+      await page.call('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: rect.left + cx + dx, y: rect.top + cy, deltaX: 0, deltaY: -120,
+      });
+    }
+    await settle(300);
+    const reset = await page.evaluate(
+      `getComputedStyle(document.querySelector('[data-testid="graph-canvas"]')).transform`,
+    );
+    const rm = /matrix\(([^)]+)\)/.exec(reset);
+    assert.ok(rm, `G 1c: the base canvas carries a matrix after the debounce, got ${reset}`);
+    const [ra, , , , re, rf] = rm[1].split(',').map(Number);
+    assert.ok(Math.abs(ra - 1) <= 1e-6 && Math.abs(re) <= 1e-6 && Math.abs(rf) <= 1e-6,
+      `G 1c: the preview must reset to the identity, got ${reset}`);
+    assert.equal(Number(await attrRequired(page, 'data-draws')), draws0 + 1, 'G 1c: the burst draws exactly once');
+    await mouse(page, 'mouseReleased', rect.left + cx + dx, rect.top + cy);
+    await settle(120);
+
+    // Pass 2: overlay first paint on a fresh load, before any hover.
+    await override(page, 1600, 1000, 1);
+    await load(page, base);
+    await pinStage(page, 1292, 896);
+    const overlaySize = () => page.evaluate(`(() => {
+      const c = document.querySelector('[data-testid="graph-overlay"]');
+      return { w: c.width, h: c.height };
+    })()`);
+    const od2 = Number(await attr(page, 'data-overlay-dpr'));
+    const w2 = Number(await attr(page, 'data-stage-w'));
+    const h2 = Number(await attr(page, 'data-stage-h'));
+    const first = await overlaySize();
+    assert.equal(first.w, Math.floor(w2 * od2), `G 2: overlay width ${first.w} != ${Math.floor(w2 * od2)}`);
+    assert.equal(first.h, Math.floor(h2 * od2), `G 2: overlay height ${first.h} != ${Math.floor(h2 * od2)}`);
+    assert.notEqual(first.w, 300, 'G 2: the overlay is not the 300x150 canvas default');
+
+    // Pass 3: overlay follows a stage resize.
+    await pinStage(page, 1000, 700);
+    const od3 = Number(await attr(page, 'data-overlay-dpr'));
+    const w3 = Number(await attr(page, 'data-stage-w'));
+    const h3 = Number(await attr(page, 'data-stage-h'));
+    const resized = await overlaySize();
+    assert.equal(resized.w, Math.floor(w3 * od3), `G 3: overlay width ${resized.w} != ${Math.floor(w3 * od3)}`);
+    assert.equal(resized.h, Math.floor(h3 * od3), `G 3: overlay height ${resized.h} != ${Math.floor(h3 * od3)}`);
+
+    assert.deepEqual(page.failures, [], 'case G: no failed fulfilments');
+    console.log('PASS G', JSON.stringify({
+      k: Number(k.toFixed(4)),
+      preview: { a: Number(a.toFixed(4)), bx: Number(bx.toFixed(1)), by: Number(by.toFixed(1)) },
+      reset: reset,
+      overlay: [first.w, first.h, resized.w, resized.h],
+      draws: draws0,
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
+// GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
+// empty entry exits non-zero, so a typo can neither run nor silently skip the
+// suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
+const CASES = [
+  ['A', caseA],
+  ['B', caseB],
+  ['C', caseC],
+  ['D', caseD],
+  ['E', caseE],
+  ['F', caseF],
+  ['G', caseG],
+];
+
+const selectCases = () => {
+  const only = (process.env.GRAPH_CDP_ONLY || '').trim();
+  if (only === '') return CASES;
+  const letters = only.split(',').map(letter => letter.trim());
+  const unknown = letters.filter(letter => !CASES.some(([name]) => name === letter));
+  if (unknown.length > 0 || letters.some(letter => letter === '')) {
+    console.error(`GRAPH_CDP_ONLY: unknown or empty case letter(s) in ${JSON.stringify(only)}`);
+    process.exit(2);
+  }
+  return CASES.filter(([name]) => letters.includes(name));
+};
+
 (async () => {
   let server = null;
   const base = process.env.TEST_BASE_URL || `http://127.0.0.1:${PORT}`;
   try {
     if (!process.env.TEST_BASE_URL) server = await startServer();
-    await caseA(base);
-    await caseB(base);
-    await caseC(base);
-    await caseD(base);
-    await caseE(base);
+    for (const [, run] of selectCases()) await run(base);
   } catch (e) {
     console.error('FAIL', e.message);
     process.exitCode = 1;

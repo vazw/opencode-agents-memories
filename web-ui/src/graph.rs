@@ -6,8 +6,9 @@
 //! is the toggle, the project filter changes visibility only, and clicking a
 //! node opens an in-page panel that reads the full memory on demand.
 //!
-//! Pan is a compositor translate on the stage wrapper; the bitmap is only
-//! re-rastered when the travel crosses `PAN_STRIP_MAX` of the stage width.
+//! Pan is a compositor translate on the `.graph-move` wrapper (the stage keeps
+//! the clip, so the margin canvas slides through it); the bitmap is only
+//! re-rastered when the travel crosses `PAN_STRIP_MAX` on an axis.
 //! Nothing here is physics: positions come over the wire.
 
 use std::collections::HashMap;
@@ -146,6 +147,32 @@ pub fn wheel_factor(delta_y: f32) -> f32 {
     (-delta_y * 0.0015).exp()
 }
 
+/// The CSS affine that shows a bitmap baked at `baked` under the live `live`,
+/// for a canvas box whose left/top sit at `-margin_x` / `-margin_y`.
+/// Returns (k, bx, by) for `translate3d(bx px, by px, 0) scale(k)`, applied
+/// with `transform-origin: 0 0`.
+///
+/// The box is `css + 2 * margin` on each axis and sits at `-margin`, so the
+/// margin must be passed per axis: the stage is never square and a single
+/// margin is wrong by `(margin_x - margin_y) * (1 - k)`.
+// ponytail: no magnification ceiling until the 150 ms debounce; a burst can
+// magnify the bitmap past 4x before re-baking. Upgrade path: force an immediate
+// redraw when `k` leaves `[0.25, 4]`.
+pub fn preview_affine(
+    baked: Transform,
+    live: Transform,
+    margin_x: f32,
+    margin_y: f32,
+) -> (f32, f32, f32) {
+    if baked.scale <= 0.0 {
+        return (1.0, 0.0, 0.0);
+    }
+    let k = live.scale / baked.scale;
+    let bx = margin_x * (1.0 - k) + live.tx - k * baked.tx;
+    let by = margin_y * (1.0 - k) + live.ty - k * baked.ty;
+    (k, bx, by)
+}
+
 fn cell_of(x: f32, y: f32, cell: f32) -> (i32, i32) {
     ((x / cell).floor() as i32, (y / cell).floor() as i32)
 }
@@ -257,15 +284,29 @@ pub struct RasterPlan {
     /// ratio in *device* pixels (`fit * base_dpr`) and is not the transform.
     pub fit: f32,
     pub mem_mb: f64,
+    /// The pan margin baked around the stage on each axis, in CSS px
+    /// (`PAN_STRIP_MAX * css_w` / `* css_h`).
+    pub margin_x: f32,
+    pub margin_y: f32,
+    /// The stage's client box the plan was made from, so `draw_base` never
+    /// re-reads the DOM.
+    pub css_w: f32,
+    pub css_h: f32,
 }
 
 /// The dpr ladder, highest first.
 const RUNGS: [f64; 4] = [2.0, 1.5, 1.25, 1.0];
 
-/// The [RASTER SPEC] expression: one `sqrt` bound, no margin parameter.
+/// The [RASTER SPEC] expression: one `sqrt` bound over the margin box.
 pub fn raster_plan(css_w: f32, css_h: f32, device_dpr: f32) -> RasterPlan {
-    let w = css_w.max(1.0) as f64;
-    let h = css_h.max(1.0) as f64;
+    let cw = css_w.max(1.0);
+    let ch = css_h.max(1.0);
+    // The strip each axis can travel before a re-base; the bitmap is the stage
+    // plus one strip on every side (1.5x per axis, 2.25x the area).
+    let margin_x = PAN_STRIP_MAX * cw;
+    let margin_y = PAN_STRIP_MAX * ch;
+    let w = (cw + 2.0 * margin_x) as f64;
+    let h = (ch + 2.0 * margin_y) as f64;
     let requested = (device_dpr as f64).min(2.0);
     let cap = MAX_RASTER_PX as f64;
     let overlay_cap = OVL_MAX_PX as f64;
@@ -278,15 +319,19 @@ pub fn raster_plan(css_w: f32, css_h: f32, device_dpr: f32) -> RasterPlan {
     let base_dpr = rung.min((cap / (w * h)).sqrt());
     let bw = (w * base_dpr).floor();
     let bh = (h * base_dpr).floor();
-    let overlay_dpr = base_dpr.min((overlay_cap / (w * h)).sqrt());
-    let ow = (w * overlay_dpr).floor();
-    let oh = (h * overlay_dpr).floor();
+    let overlay_dpr = base_dpr.min((overlay_cap / (cw as f64 * ch as f64)).sqrt());
+    let ow = (cw as f64 * overlay_dpr).floor();
+    let oh = (ch as f64 * overlay_dpr).floor();
     let mem_mb = (4.0 * bw * bh + 4.0 * ow * oh) / 1e6 + 10.0;
 
-    let fit = w.min(h) / 4000.0;
+    let fit = (cw as f64).min(ch as f64) / 4000.0;
     RasterPlan {
         w: bw as u32,
         h: bh as u32,
+        margin_x,
+        margin_y,
+        css_w: cw,
+        css_h: ch,
         base_dpr: base_dpr as f32,
         overlay_dpr: overlay_dpr as f32,
         px_per_world: (fit * base_dpr) as f32,
@@ -295,9 +340,22 @@ pub fn raster_plan(css_w: f32, css_h: f32, device_dpr: f32) -> RasterPlan {
     }
 }
 
-/// Whether the live pan travel crosses the strip budget.
-pub fn pan_needs_rebuild(dx: f32, dy: f32, css_w: f32) -> bool {
-    dx.abs().max(dy.abs()) > PAN_STRIP_MAX * css_w
+/// The overlay bitmap's device size: the stage's css box times the overlay dpr,
+/// floored, never below one pixel.
+pub fn overlay_px(stage_css: (f32, f32), overlay_dpr: f32) -> (u32, u32) {
+    let (width, height) = stage_css;
+    (
+        (width * overlay_dpr).floor().max(1.0) as u32,
+        (height * overlay_dpr).floor().max(1.0) as u32,
+    )
+}
+
+/// Whether the live pan travel crosses the strip budget: rebuild when the travel
+/// is strictly greater than the margin on an axis; travel exactly equal to the
+/// margin puts the leading edge on the bitmap's last pixel, so there is no band
+/// yet and no rebuild.
+pub fn pan_needs_rebuild(dx: f32, dy: f32, css_w: f32, css_h: f32) -> bool {
+    dx.abs() > PAN_STRIP_MAX * css_w || dy.abs() > PAN_STRIP_MAX * css_h
 }
 
 /// What caused a raster rebuild.
@@ -493,6 +551,18 @@ fn draw_base(
     filter: Option<usize>,
     stage: Option<&web_sys::Element>,
 ) {
+    // The canvas box is the stage plus one strip per side, offset to
+    // `-margin`, so the bitmap slides through the stage's clip during a pan.
+    // The box comes from the plan's css box, never `w / base_dpr` (a floor error).
+    let box_w = plan.css_w + 2.0 * plan.margin_x;
+    let box_h = plan.css_h + 2.0 * plan.margin_y;
+    let style = web_sys::HtmlElement::style(canvas);
+    let _ = style.set_property("left", &format!("{}px", -plan.margin_x));
+    let _ = style.set_property("top", &format!("{}px", -plan.margin_y));
+    let _ = style.set_property("width", &format!("{box_w}px"));
+    let _ = style.set_property("height", &format!("{box_h}px"));
+    let _ = style.set_property("right", "auto");
+    let _ = style.set_property("bottom", "auto");
     canvas.set_width(plan.w);
     canvas.set_height(plan.h);
     let Some(ctx) = context(canvas) else {
@@ -501,7 +571,11 @@ fn draw_base(
 
     let dpr = plan.base_dpr as f64;
     let scale = transform.scale as f64;
-    let (tx, ty) = (transform.tx as f64, transform.ty as f64);
+    // The margin is baked into the bitmap, so the draw adds it to the translate.
+    let (tx, ty) = (
+        transform.tx as f64 + plan.margin_x as f64,
+        transform.ty as f64 + plan.margin_y as f64,
+    );
     ctx.clear_rect(0.0, 0.0, plan.w as f64, plan.h as f64);
 
     let colour = stage.map_or_else(|| "#888888".to_string(), |el| css_colour(el, "--text"));
@@ -546,18 +620,23 @@ fn draw_base(
 
 fn draw_overlay(
     canvas: &HtmlCanvasElement,
-    map: &GraphMap,
+    map: Option<&GraphMap>,
     plan: &RasterPlan,
     stage_css: (f32, f32),
     transform: Transform,
     marks: &[usize],
     stage: Option<&web_sys::Element>,
 ) {
-    let (width, height) = stage_css;
-    let ow = (width * plan.overlay_dpr).floor().max(1.0) as u32;
-    let oh = (height * plan.overlay_dpr).floor().max(1.0) as u32;
-    canvas.set_width(ow);
-    canvas.set_height(oh);
+    // ponytail: the overlay stays stage-sized, so during a large pan the ring of
+    // a node in the revealed band is clipped until the settle redraw. Upgrade
+    // path: grow the overlay box by the same margin.
+    let (ow, oh) = overlay_px(stage_css, plan.overlay_dpr);
+    // Reallocating a canvas clears it; only touch the backing store when its
+    // size actually changed.
+    if canvas.width() != ow || canvas.height() != oh {
+        canvas.set_width(ow);
+        canvas.set_height(oh);
+    }
     let Some(ctx) = context(canvas) else {
         return;
     };
@@ -570,6 +649,9 @@ fn draw_overlay(
     let colour = stage.map_or_else(|| "#888888".to_string(), |el| css_colour(el, "--accent"));
     ctx.set_stroke_style_str(&colour);
     ctx.set_line_width(1.5 * dpr);
+    let Some(map) = map else {
+        return;
+    };
     for &index in marks {
         let Some(node) = map.nodes.get(index) else {
             continue;
@@ -606,6 +688,10 @@ pub fn GraphPanel() -> impl IntoView {
     let stage_w = RwSignal::new(0.0f32);
     let stage_h = RwSignal::new(0.0f32);
     let plan = RwSignal::new(None::<RasterPlan>);
+    // The transform the base bitmap was last baked at; the preview effect reads
+    // it to map that bitmap onto the live transform between bakes. Created
+    // before the base effect so the bake write re-triggers the preview.
+    let baked = RwSignal::new(None::<Transform>);
     let grid = RwSignal::new(None::<Grid>);
     let detail = RwSignal::new(DetailState::Idle);
     let detail_id = RwSignal::new(None::<String>);
@@ -615,6 +701,10 @@ pub fn GraphPanel() -> impl IntoView {
     let base_ref = NodeRef::<html::Canvas>::new();
     let overlay_ref = NodeRef::<html::Canvas>::new();
     let stage_ref = NodeRef::<html::Div>::new();
+    // The pan translate lives here, one level below the clipped stage: an
+    // element's clip is applied in its own space and then the whole result is
+    // transformed, so a translated clipped stage would cut the margin away.
+    let move_ref = NodeRef::<html::Div>::new();
 
     // One whole-store read on mount; the payload never refreshes itself.
     leptos::task::spawn_local({
@@ -659,9 +749,31 @@ pub fn GraphPanel() -> impl IntoView {
             stage.as_ref(),
         );
         rebuild_ms.set((js_sys::Date::now() - started) as u32);
+        baked.set(Some(transform.get_untracked()));
     });
 
-    // The hover/selection ring tracks the base without re-rastering it.
+    // The live zoom preview: show the baked bitmap under the live transform
+    // until the debounce re-bakes it. Writes `transform` on the base canvas,
+    // never in the draw path (two writers is a trap).
+    Effect::new(move |_| {
+        let (Some(baked_t), Some(canvas)) = (baked.get(), base_ref.get()) else {
+            return;
+        };
+        let live = transform.get();
+        let (margin_x, margin_y) = plan
+            .get_untracked()
+            .map_or((0.0, 0.0), |raster| (raster.margin_x, raster.margin_y));
+        let (k, bx, by) = preview_affine(baked_t, live, margin_x, margin_y);
+        let _ = web_sys::HtmlElement::style(&canvas).set_property(
+            "transform",
+            &format!("translate3d({bx}px, {by}px, 0) scale({k})"),
+        );
+    });
+
+    // The hover/selection ring tracks the base without re-rastering it. `plan`
+    // and the stage box are tracked so the first paint and every resize re-size
+    // the overlay; the payload is not required (overlay_px needs no map), so a
+    // missing payload clears instead of returning.
     Effect::new(move |_| {
         let marks: Vec<usize> = {
             let mut marks = Vec::new();
@@ -676,21 +788,19 @@ pub fn GraphPanel() -> impl IntoView {
             marks
         };
         let t = transform.get();
-        let Some(payload) = map.get_untracked() else {
-            return;
-        };
-        let Some(raster) = plan.get_untracked() else {
+        let Some(raster) = plan.get() else {
             return;
         };
         let Some(canvas) = overlay_ref.get() else {
             return;
         };
         let stage: Option<web_sys::Element> = stage_ref.get().map(Into::into);
+        let payload = map.get_untracked();
         draw_overlay(
             &canvas,
-            &payload,
+            payload.as_ref(),
             &raster,
-            (stage_w.get_untracked(), stage_h.get_untracked()),
+            (stage_w.get(), stage_h.get()),
             t,
             &marks,
             stage.as_ref(),
@@ -733,14 +843,25 @@ pub fn GraphPanel() -> impl IntoView {
         );
     });
 
-    // The pan translate lives on the stage wrapper, so both canvases move.
+    // The pan translate lives on the `.graph-move` wrapper, so both canvases
+    // move while the stage's clip stays put in stage space.
     Effect::new(move |_| {
         let (dx, dy) = drag.get();
-        if let Some(stage) = stage_ref.get() {
-            let style = web_sys::HtmlElement::style(&stage);
+        if let Some(wrapper) = move_ref.get() {
+            let style = web_sys::HtmlElement::style(&wrapper);
             let _ = style.set_property("transform", &format!("translate3d({dx}px, {dy}px, 0)"));
         }
     });
+
+    // Stage-local pointer CSS px from client coords. The base canvas is no
+    // longer stage-aligned, so `event.offset_x()` is not the stage cursor;
+    // `client - stage rect` is.
+    let stage_cursor = move |client: (f32, f32)| {
+        stage_ref.get().map_or(client, |stage| {
+            let rect = stage.get_bounding_client_rect();
+            (client.0 - rect.left() as f32, client.1 - rect.top() as f32)
+        })
+    };
 
     let hit_at = move |offset: (f32, f32)| {
         let t = transform.get_untracked();
@@ -814,12 +935,12 @@ pub fn GraphPanel() -> impl IntoView {
                 state.moved = state.moved || dx.abs() > 3.0 || dy.abs() > 3.0;
             });
             drag.set((dx, dy));
-            if pan_needs_rebuild(dx, dy, stage_w.get_untracked()) {
+            if pan_needs_rebuild(dx, dy, stage_w.get_untracked(), stage_h.get_untracked()) {
                 commit_pan(dx, dy, current);
             }
             return;
         }
-        let next = hit_at((event.offset_x() as f32, event.offset_y() as f32));
+        let next = hit_at(stage_cursor(current));
         if hover.get_untracked() != next {
             hover.set(next);
         }
@@ -829,14 +950,22 @@ pub fn GraphPanel() -> impl IntoView {
         if !drag_state.with_value(|state| state.active) {
             return;
         }
+        let current = (event.client_x() as f32, event.client_y() as f32);
         let moved = drag_state.with_value(|state| state.moved);
-        drag_state.update_value(|state| state.active = false);
         if moved {
-            return;
-        }
-        if let Some(index) = hit_at((event.offset_x() as f32, event.offset_y() as f32)) {
+            // Settle: fold the residual into the transform and reset the
+            // wrapper in one batch with the draw. A zero residual must not
+            // redraw (a mid-drag re-base already consumed the travel).
+            let (dx, dy) = drag_state.with_value(|state| state.travel(current));
+            if dx != 0.0 || dy != 0.0 {
+                commit_pan(dx, dy, current);
+            }
+        } else if let Some(index) = hit_at(stage_cursor(current)) {
             select_node(index);
         }
+        // Cleared on both paths: `on_move` gates only on `active`, so a settle
+        // that left it set would make the next plain hover pan.
+        drag_state.update_value(|state| state.active = false);
     };
 
     let on_leave = move |_event: leptos::ev::PointerEvent| {
@@ -848,7 +977,7 @@ pub fn GraphPanel() -> impl IntoView {
     let on_wheel = move |event: leptos::ev::WheelEvent| {
         event.prevent_default();
         let factor = wheel_factor(event.delta_y() as f32);
-        let cursor = (event.offset_x() as f32, event.offset_y() as f32);
+        let cursor = stage_cursor((event.client_x() as f32, event.client_y() as f32));
         let live = {
             let (dx, dy) = drag.get_untracked();
             let t = transform.get_untracked();
@@ -914,6 +1043,24 @@ pub fn GraphPanel() -> impl IntoView {
     };
     let scale = move || format!("{}", transform.get().scale);
     let dpr = move || format!("{}", device_dpr());
+    // Observability for the CDP harness: draws, the plan's dprs and margins.
+    let draws = move || render.get().to_string();
+    let base_dpr = move || {
+        plan.get()
+            .map_or_else(String::new, |plan| format!("{}", plan.base_dpr))
+    };
+    let overlay_dpr = move || {
+        plan.get()
+            .map_or_else(String::new, |plan| format!("{}", plan.overlay_dpr))
+    };
+    let margin_x = move || {
+        plan.get()
+            .map_or_else(String::new, |plan| format!("{}", plan.margin_x))
+    };
+    let margin_y = move || {
+        plan.get()
+            .map_or_else(String::new, |plan| format!("{}", plan.margin_y))
+    };
 
     let filter_row = move || {
         let options: Vec<(usize, String)> = map.with(|payload| {
@@ -1080,6 +1227,11 @@ pub fn GraphPanel() -> impl IntoView {
                 data-strip-px=move || strip_px().to_string()
                 data-mem-mb=mem_mb
                 data-rebuild-ms=move || rebuild_ms.get().to_string()
+                data-draws=draws
+                data-base-dpr=base_dpr
+                data-overlay-dpr=overlay_dpr
+                data-margin-x=margin_x
+                data-margin-y=margin_y
             >
                 {move || match (load_error.get(), map.get()) {
                     (true, _) => "The graph could not be loaded.".to_string(),
@@ -1114,8 +1266,10 @@ pub fn GraphPanel() -> impl IntoView {
                 on:pointerleave=on_leave
                 on:wheel=on_wheel
             >
-                <canvas data-testid="graph-canvas" node_ref=base_ref></canvas>
-                <canvas data-testid="graph-overlay" node_ref=overlay_ref></canvas>
+                <div class="graph-move" data-testid="graph-move" node_ref=move_ref>
+                    <canvas data-testid="graph-canvas" node_ref=base_ref></canvas>
+                    <canvas data-testid="graph-overlay" node_ref=overlay_ref></canvas>
+                </div>
                 {tooltip}
             </div>
             {detail_view}
