@@ -15,7 +15,12 @@ use std::collections::HashMap;
 
 use leptos::html;
 use leptos::prelude::*;
+use leptos::reactive::wrappers::write::SignalSetter;
 use serde::Deserialize;
+use thaw::{
+    Button, ButtonAppearance, DrawerHeader, DrawerHeaderTitle, DrawerHeaderTitleAction,
+    DrawerModalType, DrawerPosition, DrawerSize, OverlayDrawer,
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ResizeObserver};
@@ -23,6 +28,7 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ResizeObserver};
 use crate::api::auth::{AuthContext, read_marker_token};
 use crate::api::envelope::ApiError;
 use crate::api_request::{self, RequestSpec};
+use crate::dialog_focus::trap_tab;
 use crate::paths::{self, EndpointId};
 
 // ---------------------------------------------------------------------------
@@ -883,6 +889,68 @@ pub fn GraphPanel() -> impl IntoView {
     // transformed, so a translated clipped stage would cut the margin away.
     let move_ref = NodeRef::<html::Div>::new();
 
+    // The one state-clearing path: the surface close and the project filter both
+    // land here, so nothing can be left selected without a detail (or the
+    // reverse).
+    let clear_selection = move || {
+        selected.set(None);
+        detail.set(DetailState::Idle);
+        detail_id.set(None);
+    };
+    // The drawer's read half: open iff a detail read is in flight or done.
+    // Derived, never a second boolean, so thaw's own close (Esc) cannot desync it.
+    // A `Memo`, not `Signal::derive`: thaw's FocusTrap deactivates its Esc
+    // listener whenever its `active` effect runs again with an unchanged `true`
+    // (overlay_drawer -> FocusTrap `else { deactivate() }`). A plain derived
+    // signal re-notifies on every `detail` transition (Loading -> Ready), which
+    // removed Esc after the fetch; a `Memo<bool>` notifies only on a real change.
+    let drawer_open = Memo::new(move |_| !matches!(detail.get(), DetailState::Idle));
+    let drawer_ref = NodeRef::<html::Div>::new();
+    // The write half: thaw only ever writes `false` (Esc; the header button calls
+    // the same setter). Clears the selection and hands focus back to the stage
+    // without moving the page: `focus()` on an off-screen element scrolls it in.
+    let close_drawer = move || {
+        clear_selection();
+        let scroll = web_sys::window().map_or((0.0, 0.0), |w| {
+            (w.scroll_x().unwrap_or(0.0), w.scroll_y().unwrap_or(0.0))
+        });
+        if let Some(stage) = stage_ref.get_untracked() {
+            let _ = stage.focus();
+        }
+        if let Some(window) = web_sys::window() {
+            window.scroll_to_with_x_and_y(scroll.0, scroll.1);
+        }
+    };
+    let set_drawer_open = SignalSetter::map(move |open: bool| {
+        if !open {
+            close_drawer();
+        }
+    });
+    // thaw's FocusTrap never moves focus into the surface (measured:
+    // thaw_components-0.3.2/src/focus_trap/mod.rs), so the screen does. The ref
+    // loads a tick after `open` flips, hence the one retry.
+    let focus_drawer = move || {
+        // A close between the open and either retry must win: focusing a
+        // hidden drawer drops the caret to `<body>` and undoes close_drawer's
+        // hand-back to the stage (measured flake in R14).
+        if drawer_open.get_untracked()
+            && let Some(el) = drawer_ref.get_untracked()
+        {
+            let _ = el.focus();
+        }
+    };
+    Effect::new(move |_| {
+        if drawer_open.get() {
+            after_ms(0, move || {
+                if drawer_ref.get_untracked().is_none() {
+                    after_ms(16, focus_drawer);
+                } else {
+                    focus_drawer();
+                }
+            });
+        }
+    });
+
     // One whole-store read on mount; the payload never refreshes itself.
     leptos::task::spawn_local({
         let auth = auth.clone();
@@ -1338,9 +1406,7 @@ pub fn GraphPanel() -> impl IntoView {
                             })
                         });
                         if !kept {
-                            selected.set(None);
-                            detail.set(DetailState::Idle);
-                            detail_id.set(None);
+                            clear_selection();
                         }
                         redraw(render, rebuilds, RebuildCause::Filter);
                     }
@@ -1409,70 +1475,76 @@ pub fn GraphPanel() -> impl IntoView {
         .into_any()
     };
 
-    let detail_view = move || match detail.get() {
-        DetailState::Idle => ().into_any(),
-        DetailState::Loading => view! {
-            <p data-testid="graph-detail-loading">"Loading"</p>
+    let detail_view = move || {
+        if matches!(detail.get(), DetailState::Idle) {
+            return ().into_any();
         }
-        .into_any(),
-        DetailState::Failed => view! {
-            <p data-testid="graph-detail-error">"The memory could not be loaded."</p>
-        }
-        .into_any(),
-        DetailState::Removed => view! {
-            <p data-testid="graph-detail-removed">"This memory no longer exists."</p>
-        }
-        .into_any(),
-        DetailState::Ready(body) => {
-            let header = map.with_untracked(|payload| {
-                let Some(payload) = payload else {
-                    return (
-                        "(unknown project)".to_string(),
-                        "(unknown type)".to_string(),
-                        0,
-                        false,
-                    );
-                };
-                let index = selected.get_untracked().unwrap_or(usize::MAX);
-                match payload.nodes.get(index) {
-                    Some(node) => {
-                        let label = payload
-                            .projects
-                            .get(node.3)
-                            .map_or_else(|| "(no project)".to_string(), |p| p.label.clone());
-                        let kind = payload
-                            .types
-                            .get(node.4)
-                            .cloned()
-                            .unwrap_or_else(|| node.4.to_string());
-                        (label, kind, node.6, node.5 != 0)
-                    }
-                    None => (
-                        "(unknown project)".to_string(),
-                        "(unknown type)".to_string(),
-                        0,
-                        false,
-                    ),
-                }
-            });
-            let href = match body.tags.first() {
-                Some(tag) => format!("/project-memories?tags={}", paths::encode_component(tag)),
-                None => "/project-memories".to_string(),
-            };
-            let tags = body.tags.clone();
-            view! {
-                <aside data-testid="graph-detail">
-                    <h3>{header.0.clone()}</h3>
-                    <p>{format!("{} · {} links", header.1, header.2)}{header.3.then_some(" · pinned")}</p>
-                    <p>{body.content.clone()}</p>
-                    <ul>
-                        {tags.into_iter().map(|tag| view! { <li>{tag}</li> }).collect_view()}
-                    </ul>
-                    <a href=href>"Open in Explorer"</a>
-                </aside>
+        let body = match detail.get() {
+            DetailState::Idle => ().into_any(),
+            DetailState::Loading => view! {
+                <p data-testid="graph-detail-loading">"Loading"</p>
             }
-            .into_any()
-        }
+            .into_any(),
+            DetailState::Failed => view! {
+                <p data-testid="graph-detail-error">"The memory could not be loaded."</p>
+            }
+            .into_any(),
+            DetailState::Removed => view! {
+                <p data-testid="graph-detail-removed">"This memory no longer exists."</p>
+            }
+            .into_any(),
+            DetailState::Ready(body) => {
+                let header = map.with_untracked(|payload| {
+                    let Some(payload) = payload else {
+                        return (
+                            "(unknown project)".to_string(),
+                            "(unknown type)".to_string(),
+                            0,
+                            false,
+                        );
+                    };
+                    let index = selected.get_untracked().unwrap_or(usize::MAX);
+                    match payload.nodes.get(index) {
+                        Some(node) => {
+                            let label = payload
+                                .projects
+                                .get(node.3)
+                                .map_or_else(|| "(no project)".to_string(), |p| p.label.clone());
+                            let kind = payload
+                                .types
+                                .get(node.4)
+                                .cloned()
+                                .unwrap_or_else(|| node.4.to_string());
+                            (label, kind, node.6, node.5 != 0)
+                        }
+                        None => (
+                            "(unknown project)".to_string(),
+                            "(unknown type)".to_string(),
+                            0,
+                            false,
+                        ),
+                    }
+                });
+                let href = match body.tags.first() {
+                    Some(tag) => format!("/project-memories?tags={}", paths::encode_component(tag)),
+                    None => "/project-memories".to_string(),
+                };
+                let tags = body.tags.clone();
+                view! {
+                    <>
+                        <h3>{header.0.clone()}</h3>
+                        <p>{format!("{} · {} links", header.1, header.2)}{header.3.then_some(" · pinned")}</p>
+                        <p>{body.content.clone()}</p>
+                        <ul>
+                            {tags.into_iter().map(|tag| view! { <li>{tag}</li> }).collect_view()}
+                        </ul>
+                        <a href=href>"Open in Explorer"</a>
+                    </>
+                }
+                .into_any()
+            }
+        };
+        view! { <div data-testid="graph-detail">{body}</div> }.into_any()
     };
 
     view! {
@@ -1501,6 +1573,7 @@ pub fn GraphPanel() -> impl IntoView {
                 data-overlay-dpr=overlay_dpr
                 data-margin-x=margin_x
                 data-margin-y=margin_y
+                data-drawer-open=move || drawer_open.get().to_string()
             >
                 {move || match (load_error.get(), map.get()) {
                     (true, _) => "The graph could not be loaded.".to_string(),
@@ -1528,6 +1601,7 @@ pub fn GraphPanel() -> impl IntoView {
             <div
                 class="graph-stage"
                 data-testid="graph-stage"
+                tabindex="-1"
                 node_ref=stage_ref
                 on:pointerdown=on_down
                 on:pointermove=on_move
@@ -1541,7 +1615,41 @@ pub fn GraphPanel() -> impl IntoView {
                 </div>
                 {tooltip}
             </div>
-            {detail_view}
+            <OverlayDrawer
+                open=(Signal::from(drawer_open), set_drawer_open)
+                close_on_esc=true
+                position=Signal::derive(|| DrawerPosition::Bottom)
+                size=Signal::derive(|| DrawerSize::Small)
+                modal_type=DrawerModalType::NonModal
+            >
+                <div
+                    class="graph-drawer"
+                    data-testid="graph-drawer"
+                    node_ref=drawer_ref
+                    tabindex="-1"
+                    on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                        if let Some(element) = drawer_ref.get_untracked() {
+                            trap_tab(&event, &element);
+                        }
+                    }
+                >
+                    <DrawerHeader>
+                        <DrawerHeaderTitle>
+                            "Memory details"
+                            <DrawerHeaderTitleAction slot>
+                                <Button
+                                    appearance=ButtonAppearance::Subtle
+                                    attr:data-testid="graph-drawer-close"
+                                    on_click=move |_| set_drawer_open.set(false)
+                                >
+                                    "Close"
+                                </Button>
+                            </DrawerHeaderTitleAction>
+                        </DrawerHeaderTitle>
+                    </DrawerHeader>
+                    {detail_view}
+                </div>
+            </OverlayDrawer>
         </section>
     }
 }

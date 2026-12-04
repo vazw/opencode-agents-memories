@@ -194,8 +194,8 @@ async function openPage(url) {
     if (url.pathname.startsWith('/api/memories/')) {
       const id = decodeURIComponent(url.pathname.slice('/api/memories/'.length));
       state.detailHits.push(id);
-      if (state.detailStatus === 404) {
-        respond(requestId, { success: false, error: 'Memory not found' }, 404);
+      if (state.detailStatus !== 200) {
+        respond(requestId, { success: false, error: 'Memory unavailable' }, state.detailStatus);
       } else {
         respond(requestId, ok(detail(id)));
       }
@@ -238,6 +238,23 @@ const waitFor = async (page, expression, label, timeoutMs = 8000) => {
   throw Error(`timed out waiting for: ${label}`);
 };
 
+// The drawer's close is a CSS transition: `display: none` lands only on
+// leave-finish (`transitionend` or a `timeout + 1` fallback), never on the next
+// tick. Absence is legal too — before the first open Teleport has not mounted.
+const waitClosed = (page, label = 'drawer closed') => waitFor(
+  page,
+  `(() => { const d = document.querySelector('.thaw-overlay-drawer'); return !d || getComputedStyle(d).display === 'none'; })()`,
+  label,
+);
+
+const pressEsc = page => page.evaluate(
+  `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })); true`,
+);
+
+const activeTestId = page => page.evaluate(
+  `(() => { const a = document.activeElement; return a ? a.getAttribute('data-testid') : null; })()`,
+);
+
 const attr = (page, name) => page.evaluate(
   `document.querySelector('[data-testid="graph-status"]').getAttribute(${JSON.stringify(name)})`,
 );
@@ -278,6 +295,24 @@ const snapshot = async page => ({
   memMb: await attr(page, 'data-mem-mb'),
   stage: `${await attr(page, 'data-stage-w')}x${await attr(page, 'data-stage-h')}`,
 });
+
+// The drawer must not resize or rebuild the stage. The discriminators are the
+// live rect (a dropped scrollbar widens 1277 -> 1292), `data-stage-w` once it
+// settles, and `data-draws`/`data-raster-px` (a redraw bumps both).
+const stageSnapshot = async page => {
+  const rect = await stageRect(page);
+  return {
+    rectW: rect.width,
+    rectH: rect.height,
+    stageW: await attr(page, 'data-stage-w'),
+    stageH: await attr(page, 'data-stage-h'),
+    draws: await attr(page, 'data-draws'),
+    rasterPx: await attr(page, 'data-raster-px'),
+    scale: await attr(page, 'data-scale'),
+    tx: await attr(page, 'data-tx'),
+    ty: await attr(page, 'data-ty'),
+  };
+};
 
 const override = (page, width, height, dpr) => page.call('Emulation.setDeviceMetricsOverride', {
   width, height, deviceScaleFactor: dpr, mobile: false,
@@ -399,14 +434,187 @@ async function caseA(base) {
     assert.ok(tooltip.includes(excerpt(0)), `step 4: tooltip shows the excerpt, got ${JSON.stringify(tooltip)}`);
     assert.ok(!tooltip.includes('FULL-CONTENT-TAIL-MARKER'), 'step 4: the tooltip never carries the full content');
 
-    // Step 5: click node 0 opens the detail panel with the fetched body.
+    // Step 5: click node 0 opens the bottom drawer with the fetched body. The
+    // drawer contract: closed and absent before the first open, 320 px and
+    // non-modal after, no stage resize, live stage above it, one click on a
+    // second node updates in place, the header button and Esc both close, and a
+    // close restores focus without scrolling.
+    const beforeDrawer = await stageSnapshot(page);
+    // R1: the universal hook exists and reads false before any node is clicked.
+    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'step 5: the drawer is closed before the click');
+    // R2: Teleport has not mounted the shell yet.
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-testid="graph-drawer"]')`),
+      null,
+      'step 5: the drawer node does not exist before the first open',
+    );
+
     await page.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: node0.x, y: node0.y, button: 'left', buttons: 1, clickCount: 1 });
     await page.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: node0.x, y: node0.y, button: 'left', buttons: 0, clickCount: 1 });
-    await waitFor(page, 'document.querySelector(\'[data-testid="graph-detail"]\')', 'detail panel');
-    const detailText = await page.evaluate('document.querySelector(\'[data-testid="graph-detail"]\').textContent');
-    assert.ok(detailText.includes('Alpha'), `step 5: the detail shows the project label, got ${JSON.stringify(detailText)}`);
-    assert.ok(detailText.includes('FULL-CONTENT-TAIL-MARKER'), 'step 5: the detail shows the fetched full content');
-    assert.deepEqual(page.state.detailHits, ['mem-node-00'], 'step 5: exactly one detail read for node 0');
+    await waitFor(page, `document.querySelector('[data-testid="graph-drawer"]')`, 'graph-drawer');
+    await waitFor(page, `document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail"]')`, 'graph-detail inside drawer');
+
+    // R3: bottom, 320 px, non-modal, Teleported outside the panel.
+    const shell = await page.evaluate(`(() => {
+      const d = document.querySelector('[data-testid="graph-drawer"]');
+      const s = d && d.closest('.thaw-overlay-drawer');
+      if (!s) return null;
+      const r = s.getBoundingClientRect();
+      return {
+        role: s.getAttribute('role'),
+        ariaModal: s.getAttribute('aria-modal'),
+        className: s.className,
+        offsetHeight: s.offsetHeight,
+        bottomGap: window.innerHeight - r.bottom,
+        inPanel: document.querySelector('[data-testid="graph-panel"]').contains(s),
+        heading: (document.querySelector('.thaw-drawer-header-title__heading') || {}).textContent || null,
+        backdrop: document.querySelector('.thaw-overlay-drawer__backdrop'),
+      };
+    })()`);
+    assert.ok(shell, 'step 5: the drawer shell is missing');
+    assert.equal(shell.role, 'dialog', 'R3: the shell is a dialog');
+    assert.equal(shell.ariaModal, 'false', 'R3: a NonModal drawer sets aria-modal=false');
+    assert.ok(shell.className.includes('thaw-overlay-drawer--position-bottom'), `R3: not bottom-anchored, got ${shell.className}`);
+    assert.equal(shell.offsetHeight, 320, 'R3: DrawerSize::Small is 320 px');
+    assert.ok(shell.bottomGap <= 1, `R3: the drawer is not flush with the viewport bottom, gap ${shell.bottomGap}`);
+    assert.equal(shell.inPanel, false, 'R3: the Teleported drawer must sit outside .graph-panel');
+    assert.equal(shell.heading, 'Memory details', 'R3: the header heading is missing');
+    assert.equal(shell.backdrop, null, 'R3: a NonModal drawer has no backdrop');
+
+    // R4: the fetched body lives inside the drawer, and only one read happened.
+    const drawerText = await page.evaluate(`document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail"]').textContent`);
+    assert.ok(drawerText.includes('Alpha'), `R4: the drawer shows the project label, got ${JSON.stringify(drawerText)}`);
+    assert.ok(drawerText.includes('FULL-CONTENT-TAIL-MARKER'), 'R4: the drawer shows the fetched full content');
+    assert.deepEqual(page.state.detailHits, ['mem-node-00'], 'R4: exactly one detail read for node 0');
+
+    // R5: focus enters the drawer; the action slot landed; Tab wraps both ways.
+    await waitFor(page, `document.activeElement && document.activeElement.getAttribute('data-testid') === 'graph-drawer'`, 'focus enters the drawer');
+    assert.equal(await activeTestId(page), 'graph-drawer', 'R5: focus lands on the drawer shell');
+    assert.equal(
+      await page.evaluate(`(() => { const b = document.querySelector('[data-testid="graph-drawer-close"]'); return b && b.parentElement ? b.parentElement.className : null; })()`),
+      'thaw-drawer-header-title__action',
+      'R5: the close button is in the DrawerHeaderTitleAction slot',
+    );
+    const tabFrom = shift => page.evaluate(`(() => {
+      const el = document.activeElement || document.body;
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true, shiftKey: ${shift} }));
+      return document.activeElement ? document.activeElement.getAttribute('data-testid') : null;
+    })()`);
+    assert.equal(await tabFrom(false), 'graph-drawer-close', 'R5: Tab from the shell reaches the close button');
+    assert.equal(await tabFrom(true), null, 'R5: Shift+Tab from the close button reaches the explorer link');
+    assert.equal(
+      await page.evaluate(`(() => { const a = document.activeElement; return a ? (a.tagName === 'A' && a.textContent) : null; })()`),
+      'Open in Explorer',
+      'R5: Shift+Tab lands on the explorer link',
+    );
+    assert.equal(await tabFrom(false), 'graph-drawer-close', 'R5: Tab from the explorer link wraps to the close button');
+
+    // R6: the open did not resize or rebuild the stage. Poll the settled width:
+    // the attribute trails the rect after a lock injection.
+    await settle(400);
+    await waitFor(
+      page,
+      `document.querySelector('[data-testid="graph-status"]').getAttribute('data-stage-w') === ${JSON.stringify(beforeDrawer.stageW)}`,
+      'stage width unchanged while the drawer is open',
+    );
+    assert.deepEqual(await stageSnapshot(page), beforeDrawer, 'R6: opening the drawer resizes or rebuilds the stage');
+
+    // R7: non-modal — the stage above the drawer is live.
+    const probe = await page.evaluate(`(() => {
+      const rect = document.querySelector('[data-testid="graph-stage"]').getBoundingClientRect();
+      const el = document.elementFromPoint(rect.left + 20, rect.top + 20);
+      return el ? {
+        inStage: Boolean(el.closest('[data-testid="graph-stage"]')),
+        inDrawer: Boolean(document.querySelector('[data-testid="graph-drawer"]').contains(el)),
+      } : null;
+    })()`);
+    assert.ok(probe && probe.inStage, `R7: the stage above the drawer is not hit-testable, got ${JSON.stringify(probe)}`);
+    assert.equal(probe.inDrawer, false, 'R7: the probe point must not land in the drawer');
+
+    // R8: one click on a second node updates the open drawer in place.
+    await page.evaluate(`window.__drawer = document.querySelector('[data-testid="graph-drawer"]'); true`);
+    const node1 = await nodeScreen(page, 1);
+    await mouse(page, 'mousePressed', node1.x, node1.y);
+    await mouse(page, 'mouseReleased', node1.x, node1.y);
+    await waitFor(
+      page,
+      `(() => { const d = document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail"]'); return d && d.textContent.includes('Memory 1 '); })()`,
+      'drawer shows Memory 1',
+    );
+    const r8 = await page.evaluate(`(() => {
+      const d = document.querySelector('[data-testid="graph-drawer"]');
+      return {
+        same: d === window.__drawer,
+        open: document.querySelector('[data-testid="graph-status"]').getAttribute('data-drawer-open'),
+        text: d.querySelector('[data-testid="graph-detail"]').textContent,
+      };
+    })()`);
+    assert.equal(r8.same, true, 'R8: the drawer element is not remounted on the second node');
+    assert.equal(r8.open, 'true', 'R8: the drawer stays open');
+    assert.ok(r8.text.includes('Memory 1'), 'R8: the drawer shows node 1');
+    assert.ok(!r8.text.includes('Memory 0 '), 'R8: the drawer no longer shows node 0');
+    assert.deepEqual(page.state.detailHits, ['mem-node-00', 'mem-node-01'], 'R8: exactly one read per click');
+
+    // R9: the header button closes cleanly and hands focus back.
+    await page.evaluate(`document.querySelector('[data-testid="graph-drawer-close"]').click(); true`);
+    await waitClosed(page, 'R9 drawer closed');
+    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'R9: the header button closes the drawer');
+    assert.equal(
+      await page.evaluate(`getComputedStyle(document.querySelector('.thaw-overlay-drawer')).display`),
+      'none',
+      'R9: the closed drawer is display:none',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-testid="graph-detail"]')`),
+      null,
+      'R9: the detail container is gone after the close',
+    );
+    assert.equal(page.state.detailHits.length, 2, 'R9: closing issues no detail read');
+    await waitFor(page, `document.activeElement && document.activeElement.getAttribute('data-testid') === 'graph-stage'`, 'focus returns to the stage');
+    await waitFor(
+      page,
+      `document.querySelector('[data-testid="graph-status"]').getAttribute('data-stage-w') === ${JSON.stringify(beforeDrawer.stageW)}`,
+      'stage width unchanged after the close',
+    );
+    await settle(150);
+    assert.deepEqual(await stageSnapshot(page), beforeDrawer, 'R9/R6: closing resizes or rebuilds nothing');
+
+    // R10: Esc closes from the stage, and reopening re-fetches the same node.
+    const node0b = await nodeScreen(page, 0);
+    await mouse(page, 'mousePressed', node0b.x, node0b.y);
+    await mouse(page, 'mouseReleased', node0b.x, node0b.y);
+    await waitFor(
+      page,
+      `(() => {
+        const s = document.querySelector('[data-testid="graph-status"]');
+        const d = document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail"]');
+        return s.getAttribute('data-drawer-open') === 'true' && Boolean(d) && d.textContent.includes('Memory 0 ');
+      })()`,
+      'drawer reopens on node 0',
+    );
+    assert.deepEqual(page.state.detailHits, ['mem-node-00', 'mem-node-01', 'mem-node-00'], 'R10: reopening re-fetches the same node');
+    await settle(120);
+    await page.evaluate(`document.querySelector('[data-testid="graph-stage"]').focus(); true`);
+    await pressEsc(page);
+    await waitClosed(page, 'R10 drawer closed by Escape');
+    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'R10: Escape closes the drawer');
+    await waitFor(page, `document.activeElement && document.activeElement.getAttribute('data-testid') === 'graph-stage'`, 'focus returns to the stage after Escape');
+    assert.deepEqual(await stageSnapshot(page), beforeDrawer, 'R10: the Escape close resizes or rebuilds nothing');
+
+    // R14: closing restores focus without scrolling the page.
+    await page.evaluate(`window.scrollTo(0, 150); true`);
+    await settle(60);
+    const node0c = await nodeScreen(page, 0);
+    await mouse(page, 'mousePressed', node0c.x, node0c.y);
+    await mouse(page, 'mouseReleased', node0c.x, node0c.y);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-drawer-open') === 'true'`, 'drawer opens after the scroll');
+    assert.equal(await page.evaluate('window.scrollY'), 150, 'R14: opening does not scroll the page');
+    await page.evaluate(`document.querySelector('[data-testid="graph-drawer-close"]').click(); true`);
+    await waitClosed(page, 'R14 drawer closed');
+    const scrollY = await page.evaluate('window.scrollY');
+    assert.ok(Math.abs(scrollY - 150) <= 1, `R14: closing restores the page scroll, got ${scrollY}`);
+    assert.equal(await activeTestId(page), 'graph-stage', 'R14: focus returns to the stage after the guarded close');
+    await page.evaluate(`window.scrollTo(0, 0); true`);
 
     // Step 6: the layer toggle changes edges, never visibility.
     const edgeCount = await attr(page, 'data-edge-count');
@@ -444,6 +652,9 @@ async function caseA(base) {
       mountScale: mount,
       scale: zoomed,
       filteredVisible: afterFilter,
+      drawerOpen: true,
+      drawerHeight: shell.offsetHeight,
+      hits: page.state.detailHits.length,
     }));
   } finally {
     await page.close();
@@ -477,12 +688,54 @@ async function caseC(base) {
     page.state.detailStatus = 404;
     await load(page, base);
     assert.equal(await attr(page, 'data-node-count'), String(N), 'case C: the graph is loaded');
+    const beforeDrawer = await stageSnapshot(page);
+
+    // R11: the 404 surfaces inside the drawer and the graph is untouched.
     const node0 = await nodeScreen(page, 0);
     await page.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: node0.x, y: node0.y, button: 'left', buttons: 1, clickCount: 1 });
     await page.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: node0.x, y: node0.y, button: 'left', buttons: 0, clickCount: 1 });
-    await waitFor(page, 'document.querySelector(\'[data-testid="graph-detail-removed"]\')', 'graph-detail-removed');
-    assert.equal(await attr(page, 'data-node-count'), String(N), 'case C: the graph is untouched by a 404');
-    console.log('PASS C', JSON.stringify({ nodeCount: N, removed: true }));
+    await waitFor(page, `document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail-removed"]')`, 'removed inside the drawer');
+    const r11 = await page.evaluate(`(() => {
+      const el = document.querySelector('[data-testid="graph-detail-removed"]');
+      const drawer = document.querySelector('[data-testid="graph-drawer"]');
+      return {
+        text: el ? el.textContent : null,
+        contained: Boolean(el && drawer && drawer.contains(el)),
+        open: document.querySelector('[data-testid="graph-status"]').getAttribute('data-drawer-open'),
+      };
+    })()`);
+    assert.equal(r11.text, 'This memory no longer exists.', 'R11: the 404 message is exact');
+    assert.equal(r11.contained, true, 'R11: the removed message is inside the drawer');
+    assert.equal(r11.open, 'true', 'R11: the drawer opens for the 404');
+    assert.equal(await attr(page, 'data-node-count'), String(N), 'R11: the graph is untouched by a 404');
+    assert.deepEqual(await stageSnapshot(page), beforeDrawer, 'R11: the 404 read resizes or rebuilds nothing');
+
+    // Close by Escape and wait for the transition to finish before the next click.
+    await pressEsc(page);
+    await waitClosed(page, 'C drawer closed by Escape');
+    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'R11: Escape closes the 404 drawer');
+
+    // R12: a 500 surfaces as the error state, drawer-scoped.
+    page.state.detailStatus = 500;
+    const node0b = await nodeScreen(page, 0);
+    await page.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: node0b.x, y: node0b.y, button: 'left', buttons: 1, clickCount: 1 });
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: node0b.x, y: node0b.y, button: 'left', buttons: 0, clickCount: 1 });
+    await waitFor(page, `document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail-error"]')`, 'error inside the drawer');
+    const r12 = await page.evaluate(`(() => {
+      const el = document.querySelector('[data-testid="graph-detail-error"]');
+      const drawer = document.querySelector('[data-testid="graph-drawer"]');
+      return {
+        text: el ? el.textContent : null,
+        contained: Boolean(el && drawer && drawer.contains(el)),
+        open: document.querySelector('[data-testid="graph-status"]').getAttribute('data-drawer-open'),
+      };
+    })()`);
+    assert.equal(r12.text, 'The memory could not be loaded.', 'R12: the 500 message is exact');
+    assert.equal(r12.contained, true, 'R12: the error message is inside the drawer');
+    assert.equal(r12.open, 'true', 'R12: the drawer opens for the 500');
+    assert.deepEqual(page.state.detailHits, ['mem-node-00', 'mem-node-00'], 'R12: two detail reads for the same id');
+
+    console.log('PASS C', JSON.stringify({ nodeCount: N, removed: true, failed: true, reads: page.state.detailHits.length }));
   } finally {
     await page.close();
   }
@@ -1143,6 +1396,11 @@ async function caseI(base) {
       null,
       'I/2: the detail panel opens for the picked node',
     );
+
+    // R13: close the drawer before the pan, or I/3's shift-drag lands on it.
+    await pressEsc(page);
+    await waitClosed(page, 'I/2 drawer closed by Escape');
+    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'I/2: Escape closes the drawer before the pan');
 
     // I/3: a shift-drag pans in plane px: 200 screen px at 25 deg is
     // (230.54, -13.69), not (200, 0). The screen delta folded as tx reads 200.

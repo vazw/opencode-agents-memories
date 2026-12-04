@@ -1692,3 +1692,30 @@ body {
   border-radius: 0.25rem;
   pointer-events: none;
 }
+
+/* The drawer's shell: header + scrollable detail, inside thaw's 320 px frame
+   (`overflow: hidden`), so the detail must scroll here or a long memory is clipped. */
+.graph-drawer {
+  align-self: stretch;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.graph-drawer > [data-testid="graph-detail"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 1.5rem 1rem;
+}
+
+/* The drawer's scroll lock injects `html { overflow: hidden; }` on open. Dropping
+   the 15 px scrollbar widens the stage by exactly that much — a ResizeObserver
+   resize, hence a re-raster the owner forbade. `overflow-y: scroll` keeps the
+   scrollbar through the lock (MEASURED delta 0); the page therefore keeps
+   scrolling while the drawer is open: /graph never truly locks scroll. Scoped with
+   :has() so no other route pays for the permanent scrollbar. */
+html:has(.graph-panel) {
+  overflow-y: scroll;
+}
