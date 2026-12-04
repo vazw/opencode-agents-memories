@@ -919,6 +919,128 @@ async function caseG(base) {
   }
 }
 
+// H: the project filter gates the pick, not just the draw. Node 1 (world
+// 1260,1200, project Bravo) is the nearer node at a point 6 CSS px from it, so
+// under the Alpha filter today's unfiltered pick still reaches it: a tooltip
+// rings and a click opens a detail for a node that is not drawn.
+async function caseH(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 1);
+    await load(page, base);
+    await pinStage(page, 1292, 896);
+
+    // Premise check: the stage-scale hook published by the mount fit. It is
+    // not a refit detector — the natural short side is already 896, so a refit
+    // gives 0.224 too.
+    const s = Number(await attr(page, 'data-scale'));
+    console.log(`H: data-scale=${s}`);
+    assert.ok(Math.abs(s - 0.224) < 1e-6, `H: data-scale ${s} != fitted 0.224`);
+
+    // Both distances at the click point, derived from the hook. Node 1 is the
+    // nearer (6 px) but hidden under Alpha; node 0, the only visible node, is
+    // out of the 8 px pick radius.
+    const rect = await stageRect(page);
+    const tx = Number(await attr(page, 'data-tx'));
+    const ty = Number(await attr(page, 'data-ty'));
+    const px = rect.left + 1260 * s + tx + 6;
+    const py = rect.top + 1200 * s + ty;
+    const d1 = 6;
+    const d0 = 60 * s + 6;
+    assert.ok(d1 < 8, `H: hidden node 1 must be inside the pick radius, d1=${d1}`);
+    assert.ok(d0 > 8, `H: visible node 0 must be outside the pick radius, d0=${d0}`);
+    console.log(`H: ${JSON.stringify({ s, d0, d1 })}`);
+
+    const setFilter = async value => {
+      await page.evaluate(`(() => {
+        const select = document.querySelector('[data-testid="graph-project-filter"]');
+        select.value = ${JSON.stringify(value)};
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      await settle(120);
+    };
+
+    // H/a: a hidden node is unhoverable.
+    await setFilter('0');
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button: 'none', buttons: 0 });
+    await settle(120);
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-testid="graph-tooltip"]')`),
+      null,
+      'H/a: a filtered-out node must not hover',
+    );
+
+    // H/b: a hidden node is unclickable; no detail read is issued for it.
+    await mouse(page, 'mousePressed', px, py);
+    await mouse(page, 'mouseReleased', px, py);
+    await settle(120);
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-testid="graph-detail"]')`),
+      null,
+      'H/b: a filtered-out node must not open the detail panel',
+    );
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-testid="graph-detail-loading"]')`),
+      null,
+      'H/b: no detail request may be in flight',
+    );
+    assert.equal(page.state.detailHits.length, 0, 'H/b: no detail fetch for the hidden node');
+
+    // H/c: the filter change drops stale marks. Select node 1 under All
+    // projects, then filter around it.
+    await setFilter('');
+    await page.call('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2), button: 'none', buttons: 0,
+    });
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: px - 6, y: py, button: 'none', buttons: 0 });
+    await settle(120);
+    assert.notEqual(
+      await page.evaluate(`document.querySelector('[data-testid="graph-tooltip"]')`),
+      null,
+      'H/c: node 1 hovers when the filter keeps it',
+    );
+    await mouse(page, 'mousePressed', px - 6, py);
+    await mouse(page, 'mouseReleased', px - 6, py);
+    await settle(250);
+    assert.notEqual(
+      await page.evaluate(`document.querySelector('[data-testid="graph-detail"]')`),
+      null,
+      'H/c: node 1 opens its detail when the filter keeps it',
+    );
+    assert.equal(page.state.detailHits.length, 1, 'H/c: exactly one detail read for node 1');
+
+    // Bravo still contains node 1: the tooltip goes (hover is always cleared)
+    // but the selection must survive.
+    await setFilter('1');
+    assert.equal(
+      await page.evaluate(`document.querySelector('[data-testid="graph-tooltip"]')`),
+      null,
+      'H/c: a filter change clears hover even when the node stays visible',
+    );
+    assert.notEqual(
+      await page.evaluate(`document.querySelector('[data-testid="graph-detail"]')`),
+      null,
+      'H/c: a selection the new filter keeps must survive',
+    );
+
+    // Alpha hides node 1: the selection and its panel go with the dot.
+    await setFilter('0');
+    for (const testId of ['graph-tooltip', 'graph-detail', 'graph-detail-loading']) {
+      assert.equal(
+        await page.evaluate(`document.querySelector('[data-testid="${testId}"]')`),
+        null,
+        `H/c: ${testId} must be gone once the filter hides the selected node`,
+      );
+    }
+
+    assert.deepEqual(page.failures, [], 'case H: no failed fulfilments');
+    console.log('PASS H', JSON.stringify({ s, d0, d1, hidden: 1, filter: 0 }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -930,6 +1052,7 @@ const CASES = [
   ['E', caseE],
   ['F', caseF],
   ['G', caseG],
+  ['H', caseH],
 ];
 
 const selectCases = () => {

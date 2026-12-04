@@ -5,8 +5,8 @@
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{
     DragState, GraphMap, Grid, MAX_RASTER_PX, OVL_MAX_PX, RasterPlan, RebuildCause, Transform,
-    detail_request, neighbours, observe_size, overlay_px, pan_needs_rebuild, preview_affine,
-    raster_plan, rebuilds_after, visible, visible_edges, wheel_factor,
+    detail_request, keeps_node, neighbours, observe_size, overlay_px, pan_needs_rebuild,
+    preview_affine, raster_plan, rebuilds_after, visible, visible_edges, wheel_factor,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -166,6 +166,28 @@ fn test_grid_hit_returns_none_outside_radius() {
 }
 
 #[wasm_bindgen_test]
+fn test_grid_hit_filtered_skips_a_nearer_hidden_node() {
+    // Node 0 is nearer the query (distance 1) but rejected; node 1 is at
+    // distance 4 and accepted. A predicate-ignoring implementation returns 0.
+    let grid = Grid::new(&[(0.0, 0.0), (5.0, 0.0)], 8.0);
+    assert_eq!(
+        grid.hit_filtered(1.0, 0.0, 8.0, |index| index == 1),
+        Some(1),
+        "a rejected nearer node must not shadow the accepted one"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_grid_hit_filtered_returns_none_when_every_node_in_radius_is_hidden() {
+    let grid = Grid::new(&[(0.0, 0.0)], 8.0);
+    assert_eq!(
+        grid.hit_filtered(0.0, 0.0, 8.0, |_| false),
+        None,
+        "rejected candidates never become a hit"
+    );
+}
+
+#[wasm_bindgen_test]
 fn test_filter_predicate_keeps_every_node_when_unfiltered() {
     assert_eq!(visible(&[0, 1, 2], None), vec![true, true, true]);
 }
@@ -177,6 +199,45 @@ fn test_filter_predicate_matches_project_index_only() {
         vec![false, true, false, false],
         "the filter compares each node's project index, never its own index"
     );
+}
+
+// Slot 3 is the project, slot 4 the type. Both nodes keep them disagreeing so
+// a predicate that reads the type slot answers `true` for node 0 under Bravo.
+fn two_project_map() -> GraphMap {
+    let wire = r#"{"version":"0123456789ab","nodes":[["a",1.5,2.5,0,1,0,3,"ex"],["b",5.5,2.5,1,0,0,2,"ey"]],"projects":[{"tag":"t0","label":"Alpha","count":1},{"tag":"t1","label":"Bravo","count":1}],"types":["fact","decision"],"edges":[],"tagEdges":[]}"#;
+    serde_json::from_str(wire).expect("the wire shape decodes")
+}
+
+#[wasm_bindgen_test]
+fn test_keeps_node_filters_on_the_project_slot() {
+    let map = two_project_map();
+    assert!(
+        !keeps_node(&map, Some(1), 0),
+        "node 0 is project 0, type 1: a type-slot predicate would keep it"
+    );
+    assert!(keeps_node(&map, Some(1), 1), "node 1 is project 1");
+    assert!(keeps_node(&map, None, 0), "no filter keeps every node");
+    assert!(
+        !keeps_node(&map, Some(2), 0),
+        "a filter past the last project keeps nothing"
+    );
+    assert!(!keeps_node(&map, None, 9), "a missing node is not kept");
+}
+
+#[wasm_bindgen_test]
+fn test_keeps_node_agrees_with_visible() {
+    let map = two_project_map();
+    let projects: Vec<usize> = map.nodes.iter().map(|node| node.3).collect();
+    for filter in [None, Some(0), Some(1)] {
+        let drawn = visible(&projects, filter);
+        for index in 0..map.nodes.len() {
+            assert_eq!(
+                keeps_node(&map, filter, index),
+                drawn[index],
+                "the pick and the draw must agree on node {index} under {filter:?}"
+            );
+        }
+    }
 }
 
 #[wasm_bindgen_test]

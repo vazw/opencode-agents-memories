@@ -200,8 +200,16 @@ impl Grid {
         }
     }
 
-    /// The nearest point within `radius` of `(x, y)`, or `None`.
-    pub fn hit(&self, x: f32, y: f32, radius: f32) -> Option<usize> {
+    /// The nearest point within `radius` of `(x, y)` that `keep` accepts.
+    /// A rejected point never shadows an accepted one: the scan keeps looking
+    /// and returns the nearest accepted candidate, or `None`.
+    pub fn hit_filtered(
+        &self,
+        x: f32,
+        y: f32,
+        radius: f32,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let radius = radius.max(0.0);
         let span = (radius / self.cell).ceil() as i32;
         let (cx, cy) = cell_of(x, y, self.cell);
@@ -212,6 +220,9 @@ impl Grid {
                     continue;
                 };
                 for &index in bucket {
+                    if !keep(index) {
+                        continue;
+                    }
                     let (px, py) = self.points[index];
                     let distance = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
                     if distance <= radius && best.is_none_or(|(_, seen)| distance < seen) {
@@ -222,6 +233,11 @@ impl Grid {
         }
         best.map(|(index, _)| index)
     }
+
+    /// The nearest point within `radius` of `(x, y)`, or `None`.
+    pub fn hit(&self, x: f32, y: f32, radius: f32) -> Option<usize> {
+        self.hit_filtered(x, y, radius, |_| true)
+    }
 }
 
 /// Which nodes the project filter keeps. `None` keeps every node.
@@ -230,6 +246,14 @@ pub fn visible(projects: &[usize], filter: Option<usize>) -> Vec<bool> {
         None => vec![true; projects.len()],
         Some(project) => projects.iter().map(|&p| p == project).collect(),
     }
+}
+
+/// Whether the project filter keeps node `index`. The single rule shared by the
+/// draw's `visible` and the pick: the project index is `GraphNode`'s slot 3.
+pub fn keeps_node(map: &GraphMap, filter: Option<usize>, index: usize) -> bool {
+    map.nodes
+        .get(index)
+        .is_some_and(|node| filter.is_none_or(|project| node.3 == project))
 }
 
 /// The neighbours of node `i` in a flat `u32` pair list, both directions.
@@ -867,9 +891,17 @@ pub fn GraphPanel() -> impl IntoView {
         let t = transform.get_untracked();
         let world = ((offset.0 - t.tx) / t.scale, (offset.1 - t.ty) / t.scale);
         let radius = 8.0 / t.scale;
+        let filter = filter.get_untracked();
         grid.with_untracked(|grid| {
-            grid.as_ref()
-                .and_then(|grid| grid.hit(world.0, world.1, radius))
+            grid.as_ref().and_then(|grid| {
+                grid.hit_filtered(world.0, world.1, radius, |index| {
+                    map.with_untracked(|payload| {
+                        payload
+                            .as_ref()
+                            .is_some_and(|payload| keeps_node(payload, filter, index))
+                    })
+                })
+            })
         })
     };
 
@@ -1081,8 +1113,21 @@ pub fn GraphPanel() -> impl IntoView {
                     data-testid="graph-project-filter"
                     prop:value=move || value.map(|index| index.to_string()).unwrap_or_default()
                     on:change=move |event: leptos::ev::Event| {
-                        let raw = event_target_value(&event);
-                        filter.set(raw.parse::<usize>().ok());
+                        let next = event_target_value(&event).parse::<usize>().ok();
+                        filter.set(next);
+                        hover.set(None);
+                        let kept = selected.get_untracked().is_some_and(|index| {
+                            map.with_untracked(|payload| {
+                                payload
+                                    .as_ref()
+                                    .is_some_and(|payload| keeps_node(payload, next, index))
+                            })
+                        });
+                        if !kept {
+                            selected.set(None);
+                            detail.set(DetailState::Idle);
+                            detail_id.set(None);
+                        }
                         redraw(render, rebuilds, RebuildCause::Filter);
                     }
                 >
