@@ -45,6 +45,14 @@ web-sys = { version = "0.3", features = [
     "Location",
     "CanvasRenderingContext2d",
     "ResizeObserver",
+    "HtmlCanvasElement",
+    "Event",
+    "WebGl2RenderingContext",
+    "WebGlBuffer",
+    "WebGlProgram",
+    "WebGlShader",
+    "WebGlUniformLocation",
+    "WebGlVertexArrayObject",
 ] }
 js-sys = "0.3"
 base64 = "0.22"

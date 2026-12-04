@@ -1622,10 +1622,9 @@ body {
   font-size: 0.85rem;
 }
 
-/* Memory Explorer Graph (Step 9). The force-directed canvas map. The panel
-   owns the strip colour: the translated stage leaves a band of the container
-   showing while a drag is live, and `overflow: hidden` keeps that band inside
-   the panel. `--app-bg` aliases the shell's own surface token from graph.rs. */
+/* Memory Explorer Graph. The sphere canvas fills the stage; the panel owns the
+   surface colour and the stage clips it. `--app-bg` aliases the shell's own
+   surface token from graph.rs. */
 .graph-panel {
   display: flex;
   flex-direction: column;
@@ -1645,36 +1644,18 @@ body {
   height: calc(100dvh - var(--app-header-h, 56px) - 3rem);
   cursor: grab;
   touch-action: none;
-  /* The clip is part of the shipped composite and is applied in stage space, so
-     the margin canvas inside the translated `.graph-move` slides through it.
-     A `translate3d` on this element instead would cut the margin away and show
-     the panel background. It also clips the tooltip at the stage's right/bottom
-     edge (it used to be clipped one padding box further out, by `.graph-panel`).
+  /* The clip is the stage box; the canvas is inset to it and never translated,
+     so the sphere cannot spill. It also clips the tooltip at the stage's
+     right/bottom edge.
      ponytail: accepted, not fixed — the tooltip is `max-width: 22rem`; upgrade
      path is to flip it left of the cursor when `x > stage_w - 120`. */
   overflow: hidden;
 }
 
-/* The pan translate target: one level below the clipped stage. */
-.graph-move {
-  position: absolute;
-  inset: 0;
-  will-change: transform;
-}
-
+/* The one canvas: Canvas2D today, a WebGL2 pass-through over the same frame
+   when the probe finds one. It fills the stage and is sized in device px. */
 .graph-stage canvas {
   position: absolute;
-}
-
-/* The base canvas gets its margin box inline from `draw_base` and must not
-   inherit `inset: 0`; `transform-origin` is the box's top-left, or every
-   preview is wrong while the computed matrix looks right. */
-.graph-stage [data-testid="graph-canvas"] {
-  transform-origin: 0 0;
-  will-change: transform;
-}
-
-.graph-stage [data-testid="graph-overlay"] {
   inset: 0;
   width: 100%;
   height: 100%;

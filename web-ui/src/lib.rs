@@ -12,6 +12,7 @@ pub mod core_screens;
 pub mod dialog_focus;
 pub mod export_import;
 pub mod graph;
+pub mod graph_scene;
 pub mod layout;
 pub mod nav;
 pub mod paths;

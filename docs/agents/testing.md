@@ -28,7 +28,7 @@ cd web-ui && node scripts/check-class-coverage.mjs --self-test --min-emitted=191
   fixture 9 is the *unresolvable identifier inside a block* discriminator — a block that yields one
   known token and one identifier the const map cannot resolve must still report 1 residue, or a known
   branch would buy an unknown one a silent pass.
-- Census and triple: `sites=232 literal=205 const=22 brace=5 residue=0` and
+- At the wave-6 worktree (historical): census and triple: `sites=232 literal=205 const=22 brace=5 residue=0` and
   `emitted=191 hooks=191 missing=0 dead=0 unresolved=0` (issue-118 wave 6, MEASURED 2026-11-17 at
   the wave-6 worktree on wave 5's landed `70fde7e` base: wave 5 left `emitted=189 hooks=189
   sites=230 literal=203 const=22 brace=5`; wave 6 −1 (`stats-buckets`) +3 (`stats-errors-trigger`,
@@ -38,7 +38,9 @@ cd web-ui && node scripts/check-class-coverage.mjs --self-test --min-emitted=191
 - Arc: the baseline at `81ba4ca` was `sites=187 literal=173 const=13 brace=1 residue=0` /
   `emitted=175 hooks=58 missing=117 dead=0`. The repair wave closed all 117 and added six hooks
   (`skills-empty`, four `confirm-gate*`, `agents-prompt` — the last retired by issues 115/116), so
-  **175/58/117 → 181/181/0 at that wave** (191/191/0 today — see the census above). The `--min-emitted=191` floor is a ratchet: a
+  **175/58/117 → 181/181/0 at that wave** (205/205/0 today — see the census above). Re-derived
+  2026-12-04 at the `graph-drawer-r3` commit plus this wave: `sites=254 literal=227 const=22 brace=5
+  residue=0`, `emitted=205 hooks=205` after the `graph-move` retirement (206 before). The `--min-emitted=191` floor is a ratchet: a
   deleted rule is caught as `missing>0`, a wholesale stylesheet revert as `emitted<191`.
 - `.githooks/pre-commit` runs the same command whenever a `web-ui/` path is staged (missing `node`
   fails the commit — never a silent skip), and `scripts/test-pre-commit.sh` case 17 proves the gate
