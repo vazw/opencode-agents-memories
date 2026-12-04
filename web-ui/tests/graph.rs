@@ -4,9 +4,11 @@
 
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{
-    DragState, GraphMap, Grid, MAX_RASTER_PX, OVL_MAX_PX, RasterPlan, RebuildCause, Transform,
-    detail_request, keeps_node, neighbours, observe_size, overlay_px, pan_needs_rebuild,
-    preview_affine, raster_plan, rebuilds_after, visible, visible_edges, wheel_factor,
+    DragState, GraphMap, Grid, MAX_RASTER_PX, OVL_MAX_PX, RasterPlan, RebuildCause, SPIN_3D,
+    Transform, detail_request, keeps_node, neighbours, observe_size, overlay_px, pan_needs_rebuild,
+    pick_world, preview_affine, raster_plan, rebuilds_after, spin_distance, spin_project,
+    spin_screen, spin_tilt, spin_transform, spin_unproject, visible, visible_edges, wheel_factor,
+    zoom_at_spun,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -534,5 +536,131 @@ fn test_mount_latch_survives_a_zero_size_first_observation() {
     assert!(
         close(scale, 0.224),
         "the real box must still adopt the fit, got {scale}"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_spin_unproject_inverts_the_projection_at_every_rest_angle() {
+    // Theta 0 is *not* the identity: the tilt scales y by cos(phi) and the
+    // perspective divides, so the projection must be driven as well as its
+    // inverse — a projection-only test would pass a broken pair.
+    let corners = [
+        (-1677.75f32, -1002.0f32),
+        (1677.75, -1002.0),
+        (-1677.75, 1002.0),
+        (1677.75, 1002.0),
+        (0.0, 0.0),
+    ];
+    for theta in [-25.0f32, -12.5, 0.0, 12.5, 25.0] {
+        let tilt = spin_tilt(theta);
+        let d = spin_distance();
+        for (u, v) in corners {
+            let (x, y) = spin_project(u, v, theta, tilt, d);
+            let (back_u, back_v) = spin_unproject(x, y, theta, tilt, d);
+            assert!(
+                (back_u - u).abs() <= 1e-2 && (back_v - v).abs() <= 1e-2,
+                "round trip drifted at theta {theta}: ({u}, {v}) -> ({back_u}, {back_v})"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_spin_tilt_is_zero_at_rest_and_the_tilt_at_the_clamp() {
+    // The +-30 samples are the clamp's discriminator: without `.min(1.0)` the
+    // mutant returns 9.6 / -9.6 there. The else arm keeps the documented escape
+    // hatch usable — flipping SPIN_3D must keep the suite green.
+    let expected = if SPIN_3D {
+        vec![
+            (0.0, 0.0),
+            (12.5, 4.0),
+            (25.0, 8.0),
+            (-25.0, 8.0),
+            (30.0, 8.0),
+            (-30.0, 8.0),
+        ]
+    } else {
+        vec![
+            (0.0, 0.0),
+            (12.5, 0.0),
+            (25.0, 0.0),
+            (-25.0, 0.0),
+            (30.0, 0.0),
+            (-30.0, 0.0),
+        ]
+    };
+    for (theta, want) in expected {
+        assert_eq!(
+            spin_tilt(theta),
+            want,
+            "spin_tilt({theta}) under SPIN_3D = {SPIN_3D}"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_pick_world_round_trips_a_node_at_every_rest_angle() {
+    // The case-H stage at the mount fit. Skipping the unprojection lands node 0
+    // at world (1260, 1051) at 25 deg, not (1200, 1200).
+    let stage = (1292.0f32, 896.0f32);
+    let t = Transform {
+        scale: 0.224,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    let world = (1200.0f32, 1200.0f32);
+    for theta in [-25.0f32, 0.0, 25.0] {
+        let (px, py) = spin_screen(world, stage, (0.0, 0.0), t, theta);
+        let (wx, wy) = pick_world((px, py), stage, (0.0, 0.0), t, theta);
+        assert!(
+            (wx - world.0).abs() <= 1e-2 && (wy - world.1).abs() <= 1e-2,
+            "pick at theta {theta} landed on ({wx}, {wy})"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_zoom_at_spun_keeps_the_world_point_under_the_cursor() {
+    // Plain `zoom_at` ignores theta: at 25 deg the cursor maps to plane u 300
+    // instead of 351.35, a 51.35 px drift.
+    let stage = (1292.0f32, 896.0f32);
+    let t = Transform {
+        scale: 0.224,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    let cursor = (946.0f32, 548.0f32); // 300 px right, 100 down of the centre
+    let theta = 25.0f32;
+    let before = pick_world(cursor, stage, (0.0, 0.0), t, theta);
+    let zoomed = zoom_at_spun(t, cursor, stage, theta, 1.3);
+    let after = pick_world(cursor, stage, (0.0, 0.0), zoomed, theta);
+    assert!(
+        (after.0 - before.0).abs() <= 1e-2 && (after.1 - before.1).abs() <= 1e-2,
+        "the anchor drifted: {:?} -> {:?}",
+        before,
+        after
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_spin_transform_is_todays_string_at_rest() {
+    // theta 0 early-returns before SPIN_3D, spin_tilt or spin_distance is read,
+    // so this string is the same on both arms — which is why flipping the hatch
+    // cannot red the rest geometry cases A, D and F assert.
+    assert_eq!(spin_transform(7.0, -3.0, 0.0), "translate3d(7px, -3px, 0)");
+}
+
+#[wasm_bindgen_test]
+fn test_spin_transform_keeps_the_pan_inside_the_rotation() {
+    // The translate is last (innermost), so it is a plane-space pan. Emitting it
+    // first makes case I/3 read 200 instead of 230.5.
+    assert_eq!(
+        spin_transform(200.0, 37.0, 25.0),
+        if SPIN_3D {
+            "perspective(2200px) rotateX(8deg) rotateY(25deg) translate3d(200px, 37px, 0)"
+        } else {
+            "perspective(1000000px) rotateX(0deg) rotateY(25deg) translate3d(200px, 37px, 0)"
+        },
+        "the pan stays the innermost translate on both arms"
     );
 }

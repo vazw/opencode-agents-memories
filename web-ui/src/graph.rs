@@ -147,6 +147,144 @@ pub fn wheel_factor(delta_y: f32) -> f32 {
     (-delta_y * 0.0015).exp()
 }
 
+// ---------------------------------------------------------------------------
+// The spin: the drag turns the plate, and every pick inverts the turn.
+// ---------------------------------------------------------------------------
+
+/// The drag's spin gain: 200 CSS px of travel reach the clamp.
+pub const SPIN_PER_PX: f32 = 0.125;
+/// The spin clamp, degrees either side of square.
+pub const SPIN_MAX_DEG: f32 = 25.0;
+/// The plate's tilt at full spin, degrees. Zero at rest.
+pub const SPIN_TILT_DEG: f32 = 8.0;
+/// The camera distance for the tilt's perspective.
+pub const SPIN_PERSPECTIVE_PX: f32 = 2200.0;
+/// The shipping look. `true` is B1 (perspective + tilt); `false` is the
+/// documented escape hatch, a flat `scaleX(cos theta)` whose only 3D cue is the
+/// sprite shading. Flip only after a live measurement on the target says so.
+pub const SPIN_3D: bool = true;
+
+/// The tilt at `theta`: 0 at rest, `SPIN_TILT_DEG` at the clamp. A constant
+/// tilt would move every node at rest and break the published `matrix(...)`.
+pub fn spin_tilt(theta_deg: f32) -> f32 {
+    if !SPIN_3D {
+        return 0.0;
+    }
+    SPIN_TILT_DEG * (theta_deg.abs() / SPIN_MAX_DEG).min(1.0)
+}
+
+/// The projection distance: the look's camera, or the affine arm's near-infinity.
+pub fn spin_distance() -> f32 {
+    if SPIN_3D { SPIN_PERSPECTIVE_PX } else { 1.0e6 }
+}
+
+/// Plane px, measured from the stage centre, to stage-local px relative to it.
+pub fn spin_project(u: f32, v: f32, theta_deg: f32, tilt_deg: f32, d: f32) -> (f32, f32) {
+    let (sin_t, cos_t) = theta_deg.to_radians().sin_cos();
+    let (sin_p, cos_p) = tilt_deg.to_radians().sin_cos();
+    let x1 = u * cos_t;
+    let z1 = -u * sin_t;
+    let y2 = v * cos_p - z1 * sin_p;
+    let z2 = v * sin_p + z1 * cos_p;
+    let s = d / (d - z2);
+    (x1 * s, y2 * s)
+}
+
+/// The exact inverse of `spin_project`. `d` must be positive; `|theta| <= 25`
+/// and `|tilt| <= 8` keep both cosines positive.
+pub fn spin_unproject(x: f32, y: f32, theta_deg: f32, tilt_deg: f32, d: f32) -> (f32, f32) {
+    if d <= 0.0 {
+        return (x, y);
+    }
+    let (sin_t, cos_t) = theta_deg.to_radians().sin_cos();
+    let (sin_p, cos_p) = tilt_deg.to_radians().sin_cos();
+    let s = 1.0 + (y * (sin_p / cos_p) - x * (sin_t / cos_t) / cos_p) / d;
+    (
+        x / (cos_t * s),
+        (y - x * (sin_t / cos_t) * sin_p) / (s * cos_p),
+    )
+}
+
+/// The stage-local px a node is composited at under `theta` and the live pan.
+pub fn spin_screen(
+    world: (f32, f32),
+    stage: (f32, f32),
+    live: (f32, f32),
+    t: Transform,
+    theta_deg: f32,
+) -> (f32, f32) {
+    let (cx, cy) = (stage.0 / 2.0, stage.1 / 2.0);
+    let u = world.0 * t.scale + t.tx + live.0 - cx;
+    let v = world.1 * t.scale + t.ty + live.1 - cy;
+    let (px, py) = spin_project(u, v, theta_deg, spin_tilt(theta_deg), spin_distance());
+    (cx + px, cy + py)
+}
+
+/// Stage-local px to world under the spin: the inverse of `spin_screen`.
+pub fn pick_world(
+    screen: (f32, f32),
+    stage: (f32, f32),
+    live: (f32, f32),
+    t: Transform,
+    theta_deg: f32,
+) -> (f32, f32) {
+    let (cx, cy) = (stage.0 / 2.0, stage.1 / 2.0);
+    let (u, v) = spin_unproject(
+        screen.0 - cx,
+        screen.1 - cy,
+        theta_deg,
+        spin_tilt(theta_deg),
+        spin_distance(),
+    );
+    (
+        (u + cx - live.0 - t.tx) / t.scale,
+        (v + cy - live.1 - t.ty) / t.scale,
+    )
+}
+
+/// Zoom keeping the world point under `cursor` fixed under the spin. The cursor
+/// is unprojected once, so the anchor is exact at any rest angle; `t` must be
+/// the live transform (the in-flight pan already folded into `tx`/`ty`).
+pub fn zoom_at_spun(
+    t: Transform,
+    cursor: (f32, f32),
+    stage: (f32, f32),
+    theta_deg: f32,
+    factor: f32,
+) -> Transform {
+    let (cx, cy) = (stage.0 / 2.0, stage.1 / 2.0);
+    let (u, v) = spin_unproject(
+        cursor.0 - cx,
+        cursor.1 - cy,
+        theta_deg,
+        spin_tilt(theta_deg),
+        spin_distance(),
+    );
+    let world = ((u + cx - t.tx) / t.scale, (v + cy - t.ty) / t.scale);
+    let scale = clamp_scale(t.scale * factor);
+    Transform {
+        scale,
+        tx: u + cx - world.0 * scale,
+        ty: v + cy - world.1 * scale,
+    }
+}
+
+/// The `.graph-move` transform. The pan translate is the last (innermost)
+/// operation, so it is a plane-space pan: `tx += dx` stays exact at any angle.
+/// At rest the string is exactly today's: any `perspective()` here would make
+/// the computed transform a `matrix3d` even at theta 0 and move every
+/// `matrix(1, 0, 0, 1, ...)` assertion in cases A, D and F.
+pub fn spin_transform(dx: f32, dy: f32, theta_deg: f32) -> String {
+    if theta_deg == 0.0 {
+        return format!("translate3d({dx}px, {dy}px, 0)");
+    }
+    format!(
+        "perspective({}px) rotateX({}deg) rotateY({theta_deg}deg) translate3d({dx}px, {dy}px, 0)",
+        spin_distance(),
+        spin_tilt(theta_deg)
+    )
+}
+
 /// The CSS affine that shows a bitmap baked at `baked` under the live `live`,
 /// for a canvas box whose left/top sit at `-margin_x` / `-margin_y`.
 /// Returns (k, bx, by) for `translate3d(bx px, by px, 0) scale(k)`, applied
@@ -629,15 +767,23 @@ fn draw_base(
     ctx.stroke();
 
     ctx.set_global_alpha(0.85);
-    ctx.set_fill_style_str(&colour);
+    // A3 bead: an offset shadow disc under the node's own colour, so the dot
+    // reads as a sphere on the tilted plate. Step 1a measured 4.0 ms median for
+    // 6,399 nodes (bare disc 2.1 ms; seven-sprite blit 547.7 ms) on this raster
+    // shape, so the bead is the shipping look.
     for (index, node) in map.nodes.iter().enumerate() {
         if !shown.get(index).copied().unwrap_or(false) {
             continue;
         }
         let radius = (2.0 + (node.6 as f32).sqrt().min(6.0)) as f64 * dpr;
         let (x, y) = screen_point(node, scale, tx, ty, dpr);
+        ctx.set_fill_style_str("rgba(40, 40, 40, 0.55)");
         ctx.begin_path();
-        let _ = ctx.arc(x, y, radius, 0.0, std::f64::consts::TAU);
+        let _ = ctx.arc(x + dpr, y + dpr, radius, 0.0, std::f64::consts::TAU);
+        ctx.fill();
+        ctx.set_fill_style_str(&colour);
+        ctx.begin_path();
+        let _ = ctx.arc(x, y, radius * 0.9, 0.0, std::f64::consts::TAU);
         ctx.fill();
     }
 }
@@ -703,6 +849,13 @@ pub fn GraphPanel() -> impl IntoView {
     let selected = RwSignal::new(None::<usize>);
     let hover = RwSignal::new(None::<usize>);
     let drag = RwSignal::new((0.0f32, 0.0f32));
+    // The plate's spin angle in degrees, written by a drag and read only by the
+    // compositor (via `spin_transform`), the tooltip and the pick inverse.
+    let theta = RwSignal::new(0.0f32);
+    // The gesture's mode, latched at pointerdown: a drag never changes meaning
+    // under the hand. Touch pans — there is no shift key on a touch screen.
+    let spin_mode = StoredValue::new(false);
+    let theta0 = StoredValue::new(0.0f32);
     let rebuilds = RwSignal::new(0u32);
     let render = RwSignal::new(0u32);
     // The last base-bitmap rebuild's wall time in integer ms, exposed as
@@ -868,12 +1021,13 @@ pub fn GraphPanel() -> impl IntoView {
     });
 
     // The pan translate lives on the `.graph-move` wrapper, so both canvases
-    // move while the stage's clip stays put in stage space.
+    // move while the stage's clip stays put in stage space. At rest
+    // `spin_transform` returns exactly the shipped `translate3d(dx, dy, 0)`.
     Effect::new(move |_| {
         let (dx, dy) = drag.get();
         if let Some(wrapper) = move_ref.get() {
             let style = web_sys::HtmlElement::style(&wrapper);
-            let _ = style.set_property("transform", &format!("translate3d({dx}px, {dy}px, 0)"));
+            let _ = style.set_property("transform", &spin_transform(dx, dy, theta.get()));
         }
     });
 
@@ -889,7 +1043,17 @@ pub fn GraphPanel() -> impl IntoView {
 
     let hit_at = move |offset: (f32, f32)| {
         let t = transform.get_untracked();
-        let world = ((offset.0 - t.tx) / t.scale, (offset.1 - t.ty) / t.scale);
+        // The pick inverts the composited spin, so a click at 25 deg lands on
+        // the node under the cursor. The disc is 8 plane px in world units; its
+        // screen footprint is 5.6-11.6 px at the clamp, so it is the
+        // world-nearest node, not necessarily the screen-nearest.
+        let world = pick_world(
+            offset,
+            (stage_w.get_untracked(), stage_h.get_untracked()),
+            drag.get_untracked(),
+            t,
+            theta.get_untracked(),
+        );
         let radius = 8.0 / t.scale;
         let filter = filter.get_untracked();
         grid.with_untracked(|grid| {
@@ -956,21 +1120,59 @@ pub fn GraphPanel() -> impl IntoView {
         let at = (event.client_x() as f32, event.client_y() as f32);
         let live = drag.get_untracked();
         drag_state.update_value(|state| state.begin(at, live));
+        // Latched here: shift pressed mid-gesture changes nothing, and a touch
+        // drag pans because a touch screen has no shift key.
+        let spin = !event.shift_key() && event.pointer_type() != "touch";
+        spin_mode.set_value(spin);
+        theta0.set_value(theta.get_untracked());
     };
 
     let on_move = move |event: leptos::ev::PointerEvent| {
         let current = (event.client_x() as f32, event.client_y() as f32);
         let active = drag_state.with_value(|state| state.active);
         if active {
-            let (dx, dy) = drag_state.with_value(|state| state.travel(current));
+            let travel = drag_state.with_value(|state| state.travel(current));
             drag_state.update_value(|state| {
-                state.moved = state.moved || dx.abs() > 3.0 || dy.abs() > 3.0;
+                state.moved = state.moved || travel.0.abs() > 3.0 || travel.1.abs() > 3.0;
             });
-            drag.set((dx, dy));
-            if pan_needs_rebuild(dx, dy, stage_w.get_untracked(), stage_h.get_untracked()) {
-                commit_pan(dx, dy, current);
+            if spin_mode.get_value() {
+                theta.set(
+                    (theta0.get_value() + travel.0 * SPIN_PER_PX)
+                        .clamp(-SPIN_MAX_DEG, SPIN_MAX_DEG),
+                );
+                // Fall through to the hover pick so the tooltip follows the
+                // turning plane.
+            } else {
+                // Both endpoints go through `stage_cursor`: `DragState::travel`
+                // is client px while the unprojection needs stage-local px, and
+                // converting one endpoint only leaves the plane origin off by
+                // `rect.left`. The result is a plane-space delta, because
+                // `commit_pan` adds it to `tx`/`ty` and the translate is
+                // innermost in `spin_transform`.
+                let centre = (stage_w.get_untracked() / 2.0, stage_h.get_untracked() / 2.0);
+                let theta_now = theta.get_untracked();
+                let at = |local: (f32, f32)| {
+                    spin_unproject(
+                        local.0 - centre.0,
+                        local.1 - centre.1,
+                        theta_now,
+                        spin_tilt(theta_now),
+                        spin_distance(),
+                    )
+                };
+                let start_local = stage_cursor(drag_state.with_value(|state| state.start));
+                let now_local = stage_cursor(current);
+                let base = drag_state.with_value(|state| state.base);
+                let (dx, dy) = (
+                    base.0 + at(now_local).0 - at(start_local).0,
+                    base.1 + at(now_local).1 - at(start_local).1,
+                );
+                drag.set((dx, dy));
+                if pan_needs_rebuild(dx, dy, stage_w.get_untracked(), stage_h.get_untracked()) {
+                    commit_pan(dx, dy, current);
+                }
+                return;
             }
-            return;
         }
         let next = hit_at(stage_cursor(current));
         if hover.get_untracked() != next {
@@ -987,10 +1189,16 @@ pub fn GraphPanel() -> impl IntoView {
         if moved {
             // Settle: fold the residual into the transform and reset the
             // wrapper in one batch with the draw. A zero residual must not
-            // redraw (a mid-drag re-base already consumed the travel).
-            let (dx, dy) = drag_state.with_value(|state| state.travel(current));
-            if dx != 0.0 || dy != 0.0 {
-                commit_pan(dx, dy, current);
+            // redraw (a mid-drag re-base already consumed the travel). A spin
+            // committed nothing — `drag` stayed 0.
+            if !spin_mode.get_value() {
+                // Commit the plane delta (`drag`), never `DragState::travel`:
+                // travel is client px, and at 25 deg 200 px of screen drag is
+                // 230.5 plane px.
+                let (dx, dy) = drag.get_untracked();
+                if dx != 0.0 || dy != 0.0 {
+                    commit_pan(dx, dy, current);
+                }
             }
         } else if let Some(index) = hit_at(stage_cursor(current)) {
             select_node(index);
@@ -1019,7 +1227,13 @@ pub fn GraphPanel() -> impl IntoView {
                 ty: t.ty + dy,
             }
         };
-        transform.set(live.zoom_at(cursor, factor));
+        transform.set(zoom_at_spun(
+            live,
+            cursor,
+            (stage_w.get_untracked(), stage_h.get_untracked()),
+            theta.get_untracked(),
+            factor,
+        ));
         drag.set((0.0, 0.0));
         if drag_state.with_value(|state| state.active) {
             let at = (event.client_x() as f32, event.client_y() as f32);
@@ -1174,7 +1388,16 @@ pub fn GraphPanel() -> impl IntoView {
         else {
             return ().into_any();
         };
-        let (x, y) = t.to_screen((node.1, node.2));
+        // The tooltip is a sibling of `.graph-move`, so it needs the forward
+        // projection; it reads `theta` tracked or it would stay at the
+        // unrotated spot while the plate turns.
+        let (x, y) = spin_screen(
+            (node.1, node.2),
+            (stage_w.get(), stage_h.get()),
+            (0.0, 0.0),
+            t,
+            theta.get(),
+        );
         view! {
             <p
                 data-testid="graph-tooltip"
@@ -1262,6 +1485,7 @@ pub fn GraphPanel() -> impl IntoView {
                 data-edge-count=move || edge_count().to_string()
                 data-visible-count=move || visible_count().to_string()
                 data-scale=scale
+                data-theta=move || format!("{}", theta.get())
                 data-tx=offset_x
                 data-ty=offset_y
                 data-dpr=dpr

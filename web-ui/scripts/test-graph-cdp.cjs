@@ -366,7 +366,7 @@ async function caseA(base) {
       rebuilds: await attr(page, 'data-rebuilds'),
     };
     const origin = await stageRect(page);
-    await mouse(page, 'mousePressed', origin.left + 200, origin.top + 200);
+    await mouse(page, 'mousePressed', origin.left + 200, origin.top + 200, { modifiers: 8 });
     await mouse(page, 'mouseMoved', origin.left + 230, origin.top + 215, { buttons: 1 });
     await mouse(page, 'mouseMoved', origin.left + 260, origin.top + 230, { buttons: 1 });
     await mouse(page, 'mouseReleased', origin.left + 260, origin.top + 230);
@@ -383,7 +383,7 @@ async function caseA(base) {
     // Fold the live strip into the transform with one drag past the budget, so
     // the wrapper is untranslated and the hover maths below need no live delta.
     // `nodeScreen` then reads data-tx/data-ty straight off the status.
-    await mouse(page, 'mousePressed', origin.left + 200, origin.top + 200);
+    await mouse(page, 'mousePressed', origin.left + 200, origin.top + 200, { modifiers: 8 });
     await mouse(page, 'mouseMoved', origin.left + 660, origin.top + 200, { buttons: 1 });
     await mouse(page, 'mouseReleased', origin.left + 660, origin.top + 200);
     await settle(150);
@@ -507,7 +507,7 @@ async function caseD(base) {
       const x0 = r.left + 200;
       const y0 = r.top + 200;
       const fire = (type, x, y, buttons) => stage.dispatchEvent(new PointerEvent(type, {
-        bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, buttons,
+        bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, buttons, shiftKey: true,
       }));
       fire('pointerdown', x0, y0, 1);
       const frames = [];
@@ -578,7 +578,7 @@ async function caseD(base) {
     assert.equal(await attr(page, 'data-tx'), '0', 'pass 5: fresh reload starts at tx 0');
     const origin = await stageRect(page);
     await page.call('Input.dispatchMouseEvent', {
-      type: 'mousePressed', x: origin.left + 200, y: origin.top + 200, button: 'left', buttons: 1, clickCount: 1,
+      type: 'mousePressed', x: origin.left + 200, y: origin.top + 200, button: 'left', buttons: 1, clickCount: 1, modifiers: 8,
     });
     await page.call('Input.dispatchMouseEvent', {
       type: 'mouseMoved', x: origin.left + 620, y: origin.top + 200, button: 'left', buttons: 1,
@@ -676,7 +676,7 @@ const PAN_FRAMES = count => `new Promise(resolve => {
   const x0 = r.left + 200;
   const y0 = r.top + 200;
   const fire = (type, x, y, buttons) => stage.dispatchEvent(new PointerEvent(type, {
-    bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, buttons,
+    bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, buttons, shiftKey: true,
   }));
   fire('pointerdown', x0, y0, 1);
   const frames = [];
@@ -747,7 +747,7 @@ async function caseF(base) {
     const band = await stageRect(page); // captured before this pass's own drag
     const bandX = band.left + 200;
     const bandY = band.top + Math.round(band.height / 2);
-    await mouse(page, 'mousePressed', bandX, bandY);
+    await mouse(page, 'mousePressed', bandX, bandY, { modifiers: 8 });
     for (const step of [100, 200, 300, 400]) {
       await mouse(page, 'mouseMoved', bandX + step, bandY, { buttons: 1 });
       const covered = await page.evaluate(
@@ -813,7 +813,7 @@ async function caseG(base) {
     const draws0 = Number(await attrRequired(page, 'data-draws'));
     const rebuilds0 = await attr(page, 'data-rebuilds');
 
-    await mouse(page, 'mousePressed', rect.left + cx, rect.top + cy);
+    await mouse(page, 'mousePressed', rect.left + cx, rect.top + cy, { modifiers: 8 });
     await mouse(page, 'mouseMoved', rect.left + cx + dx, rect.top + cy, { buttons: 1 });
     // Premise: the wrapper is translated and the move has not committed.
     assert.equal(await attr(page, 'data-rebuilds'), rebuilds0, 'G 1a: the 200 px move did not re-base');
@@ -1041,6 +1041,135 @@ async function caseH(base) {
   }
 }
 
+// I: a plain drag spins the plate (the pick inverts the turn, the composited
+// transform carries it) and a shift-drag still pans, in plane px. Fresh state
+// first, the pan last, so every figure is the state the test is actually in.
+async function caseI(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 1);
+    await load(page, base);
+    await pinStage(page, 1292, 896);
+    const rect = await stageRect(page);
+    const x0 = rect.left + rect.width / 2;
+    const y0 = rect.top + rect.height / 2;
+
+    // I/1: 200 px x 0.125 deg/px reaches the clamp, and a spin never re-rasters.
+    const draws0 = Number(await attrRequired(page, 'data-draws'));
+    await mouse(page, 'mousePressed', x0, y0);
+    for (const step of [50, 100, 150, 200]) {
+      await mouse(page, 'mouseMoved', x0 + step, y0, { buttons: 1 });
+    }
+    await mouse(page, 'mouseReleased', x0 + 200, y0);
+    await settle(120);
+    assert.equal(Number(await attrRequired(page, 'data-theta')), 25, 'I/1: 200 px reaches the clamp');
+    assert.equal(await attr(page, 'data-tx'), '0', 'I/1: a spin never pans');
+    assert.equal(Number(await attrRequired(page, 'data-draws')), draws0, 'I/1: a spin never re-rasters');
+
+    // A second drag restarts from the same centre: 400 px still clamps at 25.
+    await mouse(page, 'mousePressed', x0, y0);
+    for (const step of [100, 200, 300, 400]) {
+      await mouse(page, 'mouseMoved', x0 + step, y0, { buttons: 1 });
+    }
+    await mouse(page, 'mouseReleased', x0 + 400, y0);
+    await settle(120);
+    assert.equal(Number(await attrRequired(page, 'data-theta')), 25, 'I/1: 400 px still clamps at 25');
+    assert.equal(await attr(page, 'data-tx'), '0', 'I/1: the second spin never pans either');
+
+    // I/2: the pick at 25 deg lands on the node under the cursor, still tx 0.
+    // Every number is read live from the hooks, never a constant.
+    const live = {
+      s: Number(await attrRequired(page, 'data-scale')),
+      tx: Number(await attrRequired(page, 'data-tx')),
+      ty: Number(await attrRequired(page, 'data-ty')),
+      theta: Number(await attrRequired(page, 'data-theta')),
+      w: Number(await attrRequired(page, 'data-stage-w')),
+      h: Number(await attrRequired(page, 'data-stage-h')),
+    };
+    // The harness's copy of the closed form the handler inverts.
+    const project = world => {
+      const cx = live.w / 2;
+      const cy = live.h / 2;
+      const u = world.x * live.s + live.tx - cx;
+      const v = world.y * live.s + live.ty - cy;
+      const t = (live.theta * Math.PI) / 180;
+      const p = ((8 * Math.abs(live.theta)) / 25 * Math.PI) / 180;
+      const x1 = u * Math.cos(t);
+      const z1 = -u * Math.sin(t);
+      const y2 = v * Math.cos(p) - z1 * Math.sin(p);
+      const z2 = v * Math.sin(p) + z1 * Math.cos(p);
+      const k = 2200 / (2200 - z2);
+      return { x: rect.left + cx + x1 * k, y: rect.top + cy + y2 * k };
+    };
+    const nodeWorld = i => ({
+      x: WORLD.x0 + WORLD.step * (i % COLS),
+      y: WORLD.y0 + WORLD.step * Math.floor(i / COLS),
+    });
+    const p0 = project(nodeWorld(0));
+    let neighbourPx = Infinity;
+    for (let i = 1; i < N; i += 1) {
+      const p = project(nodeWorld(i));
+      neighbourPx = Math.min(neighbourPx, Math.hypot(p.x - p0.x, p.y - p0.y));
+    }
+    const unrotated = {
+      x: rect.left + live.w / 2 + (nodeWorld(0).x * live.s + live.tx - live.w / 2),
+      y: rect.top + live.h / 2 + (nodeWorld(0).y * live.s + live.ty - live.h / 2),
+    };
+    const naivePx = Math.hypot(unrotated.x - p0.x, unrotated.y - p0.y);
+    console.log(`I/2: ${JSON.stringify({ s: live.s, theta: live.theta, neighbourPx: Number(neighbourPx.toFixed(2)), naivePx: Number(naivePx.toFixed(2)), p0 })}`);
+    assert.ok(neighbourPx > 8, `I/2: the nearest projected neighbour must be outside the 8 px disc, got ${neighbourPx}`);
+    assert.ok(naivePx > 8, `I/2: the unrotated point must be outside the 8 px disc, got ${naivePx}`);
+
+    await page.call('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x: p0.x, y: p0.y, button: 'none', buttons: 0,
+    });
+    await settle(120);
+    const tooltip = await page.evaluate(`(() => {
+      const el = document.querySelector('[data-testid="graph-tooltip"]');
+      return el ? { left: parseFloat(el.style.left), text: el.textContent } : null;
+    })()`);
+    assert.ok(tooltip, 'I/2: the projected point must hover a node');
+    const wantLeft = p0.x - rect.left + 12;
+    assert.ok(
+      Math.abs(tooltip.left - wantLeft) <= 1,
+      `I/2: tooltip left ${tooltip.left} != projected x + 12 (${wantLeft})`,
+    );
+    await mouse(page, 'mousePressed', p0.x, p0.y);
+    await mouse(page, 'mouseReleased', p0.x, p0.y);
+    await settle(250);
+    assert.deepEqual(page.state.detailHits, ['mem-node-00'], 'I/2: the pick at 25 deg lands on node 0');
+    assert.notEqual(
+      await page.evaluate(`document.querySelector('[data-testid="graph-detail"]')`),
+      null,
+      'I/2: the detail panel opens for the picked node',
+    );
+
+    // I/3: a shift-drag pans in plane px: 200 screen px at 25 deg is
+    // (230.54, -13.69), not (200, 0). The screen delta folded as tx reads 200.
+    await mouse(page, 'mousePressed', x0, y0, { modifiers: 8 });
+    await mouse(page, 'mouseMoved', x0 + 200, y0, { buttons: 1, modifiers: 8 });
+    await mouse(page, 'mouseReleased', x0 + 200, y0);
+    await settle(120);
+    assert.equal(Number(await attrRequired(page, 'data-theta')), 25, 'I/3: a shift-drag never spins');
+    const tx = Number(await attrRequired(page, 'data-tx'));
+    const ty = Number(await attrRequired(page, 'data-ty'));
+    assert.ok(Math.abs(tx - 230.5) <= 2, `I/3: data-tx ${tx} != 230.5 +- 2 (the plane delta of 200 px at 25 deg)`);
+    assert.ok(Math.abs(ty + 13.7) <= 2, `I/3: data-ty ${ty} != -13.7 +- 2`);
+
+    assert.deepEqual(page.failures, [], 'case I: no failed fulfilments');
+    console.log('PASS I', JSON.stringify({
+      theta: live.theta,
+      tx,
+      ty,
+      node: 0,
+      neighbourPx: Number(neighbourPx.toFixed(2)),
+      naivePx: Number(naivePx.toFixed(2)),
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -1053,6 +1182,7 @@ const CASES = [
   ['F', caseF],
   ['G', caseG],
   ['H', caseH],
+  ['I', caseI],
 ];
 
 const selectCases = () => {
