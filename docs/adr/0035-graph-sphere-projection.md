@@ -1,6 +1,7 @@
 # 0035 — The graph sphere maps the layout with a Lambert azimuthal equal-area projection
 
 - **Status:** Accepted (owner ruling, 2026-12-05)
+- **Superseded in part by:** [0036](0036-flat-graph-layout.md) — flat layout, no sphere, no WebGL (2026-12-05).
 - **Date:** 2026-12-05
 - **Builds on:** the sphere renderer (commit `02b276c`, `web-ui/src/graph_scene.rs`), whose module doc
   pinned the map, the camera and the cull as hand constants; and the A/B wave report

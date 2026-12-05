@@ -1,6 +1,6 @@
 //! The force-directed Memory Explorer Graph's pure core. Every test drives the
-//! public `web_ui::graph` seams; no canvas pixel is asserted. The sphere maths
-//! lives in `tests/graph_scene.rs`.
+//! public `web_ui::graph` seams; no canvas pixel is asserted. The disc map and
+//! scene maths live in `tests/graph_scene.rs`.
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen_test::wasm_bindgen_test;

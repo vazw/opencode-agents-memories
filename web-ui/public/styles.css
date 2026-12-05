@@ -1622,7 +1622,7 @@ body {
   font-size: 0.85rem;
 }
 
-/* Memory Explorer Graph. The sphere canvas fills the stage; the panel owns the
+/* Memory Explorer Graph. The canvas fills the stage; the panel owns the
    surface colour and the stage clips it. `--app-bg` aliases the shell's own
    surface token from graph.rs. */
 .graph-panel {
@@ -1645,15 +1645,15 @@ body {
   cursor: grab;
   touch-action: none;
   /* The clip is the stage box; the canvas is inset to it and never translated,
-     so the sphere cannot spill. It also clips the tooltip at the stage's
+     so the flat map cannot spill. It also clips the tooltip at the stage's
      right/bottom edge.
      ponytail: accepted, not fixed — the tooltip is `max-width: 22rem`; upgrade
      path is to flip it left of the cursor when `x > stage_w - 120`. */
   overflow: hidden;
 }
 
-/* The one canvas: Canvas2D today, a WebGL2 pass-through over the same frame
-   when the probe finds one. It fills the stage and is sized in device px. */
+/* The one canvas: a Canvas2D draw of the flat map. It fills the stage and is
+   sized in device px. */
 .graph-stage canvas {
   position: absolute;
   inset: 0;
