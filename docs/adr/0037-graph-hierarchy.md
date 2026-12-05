@@ -93,13 +93,16 @@ the worst disc; the cap alone buys 3.68x / 6.47x, and the total change from the 
   mid-angle); `m >= 9` fills all eight bands with `floor(m/8)`..`ceil(m/8)` nodes — 2,1,1,1,1,1,1,1 at
   `m = 9`, 3x8 at `m = 24`, 6,5,5,5,5,5,5,5 at `m = 41`, 9,8,8,8,9,8,8,8 at `m = 66`. The 28 live
   projects fall in three buckets: 8 at `m <= 8`, 11 between 9 and 66, 9 at `m >= 81`.
-- Project sectors are not uniform: the largest is 172.2 deg, the smallest 3.4 deg, and the ring
-  separation between neighbouring roots is `13.48 px * scale`.
+- Project sectors are not uniform: the largest is 172.2 deg, the smallest 3.4 deg. A uniform 28-way
+  split would put neighbouring roots `2 * R_P * sin(PI/28) * MOUNT = 13.48 px * scale` apart; the
+  count-fair ring spaces them unevenly around that.
 - Paint cost is unchanged in kind: 2.4 ms p50 / 3.1 ms p95 (nodes 1.3, edges 1.3, hierarchy
-  +0.4 / +1.2), 2.9 % of a frame; a cold raster is 169.1 ms. The frame pair 83.9 ms (dpr 2) / 33.4 ms
-  (dpr 1) is **REPORTED** by the harness timer, not re-derived here, and in this container (headless
-  software Canvas2D) the lag is compositor-bound. On the owner's machine that stays **INFERRED**. The
-  two levers (rAF coalescing, drag dpr 1) stand either way; no raster cache is added.
+  +0.4 / +1.2) — a few percent of a frame; a cold raster is 169.1 ms. The
+  frame p95 is 81.2 ms at dpr 2 and 67.4 ms at dpr 1, MEASURED by the harness timer in the Step-9
+  full-suite run of `test-graph-cdp.cjs` on this commit; the pre-implementation A/B read 83.9 / 33.4
+  and is not the shipped figure. In this container (headless software Canvas2D) the lag is
+  compositor-bound. On the owner's machine that stays **INFERRED**. The two levers (rAF coalescing,
+  drag dpr 1) stand either way; no raster cache is added.
 - **Determinism and filter invariance.** Every sort is `(key.total_cmp, ..., index)` and the map is
   built once from the full payload, so a filter change repaints without moving anything. Non-finite
   coordinates fall back to radius 0, a project index is clamped below `P`, and an empty band or an empty
@@ -109,7 +112,11 @@ the worst disc; the cap alone buys 3.68x / 6.47x, and the total change from the 
 
 ## Verification
 
-- wasm: 318 -> 325 (22 -> 29 in `tests/graph_scene.rs`: 10 added, 3 rewritten in place, 2 deleted).
+- wasm: 318 -> 325. In `tests/graph_scene.rs` 22 -> 29: 18 fns keep their name; 3 are deleted
+  (`…puts_the_median_node_at_the_stage_centre`, `…small_bands_keep_true_angles`,
+  `…band_pass_preserves_radius`); `…points_lie_within_the_unit_disc` is renamed to
+  `…points_lie_in_their_sector_and_the_annulus`; 10 are new (22 - 3 + 10 = 29, the rename carried in
+  place by name comparison).
 - CDP: `PASS A B C D E F G H I P Q` in one run; case P is P1, P2, P3, P5, P6, P7, P8 and case Q is
   Q1-Q5 (profile label and centre, project roots on the ring, a memory in its own sector, the three edge
   alphas with their clearances, the rAF coalescer). Case F additionally proves the drag dpr and the
