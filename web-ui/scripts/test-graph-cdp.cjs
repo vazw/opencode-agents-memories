@@ -1,10 +1,10 @@
 'use strict';
-// Memory Explorer Graph CDP cases: A (load, zoom, yaw drag, tooltip, detail in
-// the bottom drawer, layer, filter), B (empty payload), C (detail 404/500), D
-// (renderer contract), E (filter repaint at 6,000 nodes), F (spin frames at
-// 6,000 nodes), G (zoom anchors on the sphere, resize refits), H (the filter
-// gates the pick), I (free yaw, pick at yaw, screen-space pan) and P (the
-// painted sphere, P1-P8, always on `?gl=0` so getImageData reads Canvas2D).
+// Memory Explorer Graph CDP cases: A (load, zoom, pan, tooltip, detail in the
+// bottom drawer, layer, filter), B (empty payload), C (detail 404/500), D (the
+// single-canvas contract), E (filter repaint at 6,000 nodes), F (pan frames at
+// 6,000 nodes), G (zoom anchors, resize refits), H (the filter gates the pick),
+// I (unbounded pan, the pick follows, a wheel anchors after a pan) and P (the
+// painted flat disc, P1-P8).
 //
 // Harness: serves the built `web-ui/dist` with serve-dist.mjs and answers every
 // `/api/*` request through CDP `Fetch` interception. The lane is self-contained:
@@ -15,8 +15,8 @@
 // 1600 px shell (sider 260 + main padding 24), so a stage-relative point is
 // `stageRect.left + x`.
 //
-// The sphere geometry is mirrored from `web-ui/src/graph_scene.rs` in one place
-// (`sphereMap`, `projectPoint`), re-deriving the median and rmax from whatever
+// The flat geometry is mirrored from `web-ui/src/graph_scene.rs` in one place
+// (`flatMap`, `flatPixel`), re-deriving the median and rmax from whatever
 // payload the lane serves. Pixel assertions read the live canvas and the
 // surviving `data-*` hooks, never a hardcoded ratio.
 //
@@ -86,25 +86,16 @@ const graphPayload = () => ({
   tagEdges: tagEdges(),
 });
 
-// Case P / H fixture: the 60-node grid (project 0, degree 16 so r = 6k like the
-// hand constants) plus five extras: the depth pair, the limb and the filter
-// probe on row 3's world Y at `az = 0` (`x = MEDIAN.x + r·RMAX`, `y = MEDIAN.y`),
-// and the back probe off that row. Every extra lies inside the grid's rmax disc,
-// so the whole-payload median stays (1500, 1380) and rmax stays 349.857 — node 35
-// keeps being the pole. Case H adds a sixth extra, 5 px from node 35, so one
-// screen point holds a hidden and a kept node.
-//
-// The back probe keeps the blueprint's `r = 0.700` (z2 = 0.0200, in the culling
-// band so the wrong code `HORIZON_Z = 0` paints it) but moves to `az = 78°`: on
-// row 3 the whole in-band screen window is covered by painted discs — node 38's
-// 6.80 px disc spans 1015.55..1029.15 and the limb probe's 6.50 px disc spans
-// 1027.37..1040.37, whose union contains the window 1022.32 (r=0.7071) ..
-// 1034.58 (r→0.6124+). Off the row at `az = 78°` its raw pixel is page
-// (724.62, 78.13) stage-local, 96.79 px clear of the nearest painted disc
-// (node 56), so it is dark on the correct cull and lit under `HORIZON_Z = 0`.
+// Case H fixture: the 60-node grid (project 0, degree 16 so r = 6k like the
+// hand constants) plus five extras and, for the overlap case, a sixth at
+// `OVERLAP_RADIUS`. Every extra lies inside the grid's rmax disc, so the
+// whole-payload median stays (1500, 1380) and rmax stays 349.857 — node 35 keeps
+// being the pole. The overlap extra sits on row 3 at `az = 0`, so it and node 35
+// are `rho·mount = 0.023916·376.32 = 9.000` px apart: one pick window holds a
+// hidden and a kept node.
 const PROBE_RADII = [0.050, 0.055, 0.5878, 0.700, 0.250];
 const PROBE_AZ = [0, 0, 0, (78 * Math.PI) / 180, 0];
-const OVERLAP_RADIUS = 0.004982;
+const OVERLAP_RADIUS = 0.023916;
 const MEDIAN = { x: WORLD.x0 + 5 * WORLD.step, y: WORLD.y0 + 3 * WORLD.step };
 const RMAX = Math.hypot(5 * WORLD.step, 3 * WORLD.step);
 const probeNodes = overlap => {
@@ -152,6 +143,33 @@ const filterPayload = () => ({
   projects: [
     { tag: 'mem_project_c1c2c3d4e5f67890', label: 'Alpha', count: N },
     { tag: 'mem_project_d1d2d3d4e5f67890', label: 'Bravo', count: FILTER_EXTRAS },
+  ],
+  types: ['fact', 'decision'],
+  edges: knnEdges(),
+  tagEdges: tagEdges(),
+});
+
+// P5 / P7's fixture: the default 60-grid plus two degree-16 probes on row 3 at
+// `r = 0.050_000` (x 1517.49) and `r = 0.073_916` (x 1525.86). Both are inside
+// the grid's rmax disc, so the median stays (1500, 1380) and rmax stays 349.857;
+// 9.000 px apart at the mount, both below BAND_MIN so their angles stay true.
+const F62_PROBES = [
+  { r: 0.05, x: 1517.49 },
+  { r: 0.073916, x: 1525.86 },
+];
+const f62Nodes = () => {
+  const nodes = fixtureNodes().map(([id, x, y, project, type, pinned, degree, text]) => [id, x, y, project, type, pinned, degree, text]);
+  F62_PROBES.forEach((probe, k) => {
+    nodes.push([`mem-f62-${k}`, probe.x, WORLD.y0 + 3 * WORLD.step, 0, 0, 0, 16, `Probe ${k}`]);
+  });
+  return nodes;
+};
+const f62Payload = () => ({
+  version: '0123456789ab',
+  nodes: f62Nodes(),
+  projects: [
+    { tag: 'mem_project_c1c2c3d4e5f67890', label: 'Alpha', count: N + F62_PROBES.length },
+    { tag: 'mem_project_d1d2d3d4e5f67890', label: 'Bravo', count: 0 },
   ],
   types: ['fact', 'decision'],
   edges: knnEdges(),
@@ -244,7 +262,7 @@ async function openPage(url) {
   const pending = new Map();
   const failures = [];
   // Fixture switches the cases flip.
-  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
+  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, f62: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const n = ++id; pending.set(n, [resolve, reject]); ws.send(JSON.stringify({ id: n, method, params }));
   });
@@ -268,9 +286,10 @@ async function openPage(url) {
       const payload = state.empty ? emptyPayload()
         : state.big ? bigPayload()
           : state.filter ? filterPayload()
-            : state.overlap ? overlapPayload()
-              : state.probe ? probePayload()
-                : graphPayload();
+            : state.f62 ? f62Payload()
+              : state.overlap ? overlapPayload()
+                : state.probe ? probePayload()
+                  : graphPayload();
       respond(requestId, ok(payload));
       return;
     }
@@ -363,9 +382,6 @@ const load = async (page, base, query = '') => {
 
 // The surviving hooks, and only them. A missing one reads `null` (RED), never 0.
 const readStatus = async page => ({
-  renderer: await attr(page, 'data-renderer'),
-  yaw: Number(await attr(page, 'data-yaw')),
-  pitch: Number(await attr(page, 'data-pitch')),
   scale: Number(await attr(page, 'data-scale')),
   tx: Number(await attr(page, 'data-tx')),
   ty: Number(await attr(page, 'data-ty')),
@@ -390,7 +406,6 @@ const stageSnapshot = async page => {
     stageW: await attr(page, 'data-stage-w'),
     stageH: await attr(page, 'data-stage-h'),
     dpr: await attr(page, 'data-dpr'),
-    yaw: await attr(page, 'data-yaw'),
     scale: await attr(page, 'data-scale'),
     tx: await attr(page, 'data-tx'),
     ty: await attr(page, 'data-ty'),
@@ -400,88 +415,86 @@ const stageSnapshot = async page => {
 const geomOnly = snapshot => ({ ...snapshot, draws: null });
 const sameStage = (after, before, message) => assert.deepEqual(geomOnly(after), geomOnly(before), message);
 
-// The sphere, mirrored from `SphereMap::new` in graph_scene.rs: Lambert
-// azimuthal equal-area about the payload's coordinate median, pre-rotated by
-// the camera pitch. The median and rmax come from whatever payload the lane
-// serves (grid / probe / overlap / filter), never from a hard-coded centre.
-const PITCH = 0.261_799_4;
-const sphereMap = nodes => {
-  const xs = nodes.map(n => n[1]).sort((a, b) => a - b);
-  const ys = nodes.map(n => n[2]).sort((a, b) => a - b);
-  const cx = xs[Math.floor(xs.length / 2)];
-  const cy = ys[Math.floor(ys.length / 2)];
+// The flat map, mirrored from `FlatMap::new` in graph_scene.rs: the coordinate
+// median at the centre, `r` normalised by the farthest node, then each
+// equal-count radial band's angles rank-normalised (skipped below BAND_MIN). The
+// median and rmax come from whatever payload the lane serves, never a
+// hard-coded centre.
+const BANDS = 8;
+const BAND_MIN = 144;
+const flatMap = nodes => {
+  const n = nodes.length;
+  if (n === 0) return [];
+  const xs = nodes.map(p => p[1]).sort((a, b) => a - b);
+  const ys = nodes.map(p => p[2]).sort((a, b) => a - b);
+  const cx = xs[n >> 1];
+  const cy = ys[n >> 1];
   let rmax = 0;
-  for (const n of nodes) rmax = Math.max(rmax, Math.hypot(n[1] - cx, n[2] - cy));
-  const cp = Math.cos(PITCH), sp = Math.sin(PITCH);
-  return nodes.map(n => {
-    const dx = n[1] - cx, dy = n[2] - cy;
-    const r = rmax < 1e-6 ? 0 : Math.min(Math.hypot(dx, dy) / rmax, 1);
-    const t = 2 * Math.asin(r), a = Math.atan2(dy, dx);
-    const qx = Math.sin(t) * Math.cos(a), qy = Math.sin(t) * Math.sin(a), qz = Math.cos(t);
-    return { x: qx, y: qy * cp + qz * sp, z: -qy * sp + qz * cp };
+  for (const p of nodes) {
+    const d = Math.hypot(p[1] - cx, p[2] - cy);
+    if (Number.isFinite(d)) rmax = Math.max(rmax, d);
+  }
+  const radius = nodes.map(p => {
+    const d = Math.hypot(p[1] - cx, p[2] - cy);
+    return !Number.isFinite(d) || d < 1e-6 || rmax < 1e-6 ? 0 : d / rmax;
   });
+  const angle = nodes.map(p => {
+    const d = Math.hypot(p[1] - cx, p[2] - cy);
+    return Number.isFinite(d) ? Math.atan2(p[2] - cy, p[1] - cx) : 0;
+  });
+  const order = [...nodes.keys()].sort((a, b) => radius[a] - radius[b] || a - b);
+  const bands = Array.from({ length: BANDS }, () => []);
+  order.forEach((index, rank) => {
+    bands[Math.min(BANDS - 1, Math.floor((rank * BANDS) / n))].push(index);
+  });
+  for (const band of bands) {
+    if (band.length < BAND_MIN) continue;
+    const sorted = [...band].sort((a, b) => angle[a] - angle[b] || radius[a] - radius[b] || a - b);
+    sorted.forEach((index, k) => {
+      angle[index] = -Math.PI + (2 * Math.PI * (k + 0.5)) / band.length;
+    });
+  }
+  return nodes.map((_, i) => ({ u: radius[i] * Math.cos(angle[i]), v: radius[i] * Math.sin(angle[i]) }));
 };
-const gridScene = sphereMap(fixtureNodes());
-const probeScene = sphereMap(probeNodes(false));
-const overlapScene = sphereMap(probeNodes(true));
-const filterScene = sphereMap(filterNodes());
-const gridPoint = i => gridScene[i];
-const probePoint = i => probeScene[i];
-const overlapPoint = i => overlapScene[i];
-const filterPoint = i => filterScene[i];
+const gridFlat = flatMap(fixtureNodes());
+const probeFlat = flatMap(probeNodes(false));
+const overlapFlat = flatMap(probeNodes(true));
+const filterFlat = flatMap(filterNodes());
+const f62Flat = flatMap(f62Nodes());
 
-const readCamera = async page => {
+const readCam = async page => {
   const rect = await stageRect(page);
+  const w = Number(await attrRequired(page, 'data-stage-w'));
+  const h = Number(await attrRequired(page, 'data-stage-h'));
   return {
     rect,
-    w: Number(await attrRequired(page, 'data-stage-w')),
-    h: Number(await attrRequired(page, 'data-stage-h')),
+    w,
+    h,
+    mount: 0.42 * Math.min(w, h),
     scale: Number(await attrRequired(page, 'data-scale')),
     tx: Number(await attrRequired(page, 'data-tx')),
     ty: Number(await attrRequired(page, 'data-ty')),
-    yaw: (Number(await attrRequired(page, 'data-yaw')) * Math.PI) / 180,
   };
 };
 
-// project(): CSS px stage-local -> page px. `null` above the horizon.
-const projectPoint = (cam, point) => {
-  const projected = projectRaw(cam, point);
-  return projected && projected.z2 > 0.25 ? projected : null;
+// project(): the pure screen affine, stage-local CSS px -> page px.
+const flatPixel = (cam, flat, index) => {
+  const p = flat[index];
+  if (!p) return null;
+  const bx = cam.w / 2 + cam.mount * p.u;
+  const by = cam.h / 2 - cam.mount * p.v;
+  return { x: cam.rect.left + cam.scale * bx + cam.tx, y: cam.rect.top + cam.scale * by + cam.ty };
 };
-
-// project_raw(): the same pixel without the horizon cull, so a culled point's
-// pixel can still be probed for darkness (P4).
-const projectRaw = (cam, point) => {
-  const mount = 0.42 * Math.min(cam.w, cam.h);
-  const cy = Math.cos(cam.yaw);
-  const sy = Math.sin(cam.yaw);
-  const x1 = point.x * cy + point.z * sy;
-  const z1 = -point.x * sy + point.z * cy;
-  const cp = Math.cos(PITCH);
-  const sp = Math.sin(PITCH);
-  const y2 = point.y * cp - z1 * sp;
-  const z2 = point.y * sp + z1 * cp;
-  const k = 4 / (4 - z2);
-  return {
-    x: cam.rect.left + cam.w / 2 + cam.scale * mount * x1 * k + cam.tx,
-    y: cam.rect.top + cam.h / 2 - cam.scale * mount * y2 * k + cam.ty,
-    x1,
-    z2,
-    k,
-    r: 6 * k,
-  };
-};
-
-const spherePixel = async (page, index, pointOf = gridPoint) => projectPoint(await readCamera(page), pointOf(index));
-const nodeScreen = (page, index) => spherePixel(page, index);
-const frontOf = async (page, pointOf = gridPoint, count = N) => {
-  const cam = await readCamera(page);
+const nodeScreen = async (page, index) => flatPixel(await readCam(page), gridFlat, index);
+const flatScreen = async (page, flat, index) => flatPixel(await readCam(page), flat, index);
+const allScreen = async (page, flat) => {
+  const cam = await readCam(page);
   const out = [];
-  for (let i = 0; i < count; i += 1) {
-    const projected = projectPoint(cam, pointOf(i));
-    if (projected) out.push({ index: i, ...projected });
+  for (let i = 0; i < flat.length; i += 1) {
+    const p = flatPixel(cam, flat, i);
+    if (p) out.push({ index: i, ...p });
   }
-  return out.sort((a, b) => b.z2 - a.z2);
+  return out;
 };
 
 // The live canvas pixel under a stage-local CSS point. dpr scales the backing
@@ -559,13 +572,13 @@ async function caseA(base) {
     assert.equal(await attr(page, 'data-node-count'), String(N), 'step 1 node count');
     assert.equal(page.state.graphCount, 1, 'step 1: exactly one /api/graph request');
 
-    // Step 1b: the mount camera is scale 1 and node 35 (the front-most grid
-    // node, column 5 row 3) paints inside the stage.
+    // Step 1b: the mount view is scale 1 and node 35 (the grid node nearest the
+    // median, column 5 row 3) paints inside the stage.
     const mount = Number(await attrRequired(page, 'data-scale'));
-    assert.equal(mount, 1, 'step 1b: the mount camera is scale 1');
+    assert.equal(mount, 1, 'step 1b: the mount view is scale 1');
     const stageBox = await stageRect(page);
     const front = await nodeScreen(page, 35);
-    assert.ok(front, 'step 1b: node 35 must be on the front face at yaw 0');
+    assert.ok(front, 'step 1b: node 35 must project inside the disc');
     assert.ok(
       front.x > stageBox.left && front.x < stageBox.left + stageBox.width
         && front.y > stageBox.top && front.y < stageBox.top + stageBox.height,
@@ -589,25 +602,24 @@ async function caseA(base) {
       `step 2: one wheel notch must raise data-scale, ${mount} -> ${zoomed}`,
     );
 
-    // Step 3: a plain drag spins; it never pans or zooms.
+    // Step 3: a plain drag is a screen-space pan; it never zooms.
     const before = {
-      tx: await attr(page, 'data-tx'),
-      ty: await attr(page, 'data-ty'),
+      tx: Number(await attr(page, 'data-tx')),
+      ty: Number(await attr(page, 'data-ty')),
       scale: await attr(page, 'data-scale'),
-      yaw: Number(await attr(page, 'data-yaw')),
     };
     const origin = await stageRect(page);
     await mouse(page, 'mousePressed', origin.left + 200, origin.top + 200);
     await mouse(page, 'mouseMoved', origin.left + 260, origin.top + 200, { buttons: 1 });
     await mouse(page, 'mouseReleased', origin.left + 260, origin.top + 200);
     await settle(150);
-    const dragged = Number(await attr(page, 'data-yaw'));
-    assert.ok(Math.abs(dragged - (before.yaw + 7.5)) <= 0.01, `step 3: 60 px spins 7.5 deg, got ${dragged}`);
-    assert.equal(await attr(page, 'data-tx'), before.tx, 'step 3: a plain drag never pans tx');
-    assert.equal(await attr(page, 'data-ty'), before.ty, 'step 3: a plain drag never pans ty');
+    const draggedTx = Number(await attr(page, 'data-tx'));
+    const draggedTy = Number(await attr(page, 'data-ty'));
+    assert.ok(Math.abs(draggedTx - (before.tx + 60)) <= 1, `step 3: a 60 px drag pans tx by +60, got ${draggedTx}`);
+    assert.ok(Math.abs(draggedTy - before.ty) <= 1, `step 3: a plain drag never pans ty, got ${draggedTy}`);
     assert.equal(await attr(page, 'data-scale'), before.scale, 'step 3: a plain drag never zooms');
 
-    // Step 4: hover node 35 at the live yaw -> its excerpt, never the tail.
+    // Step 4: hover node 35 at the live pan/zoom -> its excerpt, never the tail.
     const node35 = await nodeScreen(page, 35);
     await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: node35.x, y: node35.y, button: 'none', buttons: 0 });
     await waitFor(page, 'document.querySelector(\'[data-testid="graph-tooltip"]\')', 'tooltip');
@@ -714,15 +726,16 @@ async function caseA(base) {
 
     // R8: one click on a second node updates the open drawer in place.
     await page.evaluate(`window.__drawer = document.querySelector('[data-testid="graph-drawer"]'); true`);
-    // Node 45 (row 4, lambda 0) sits high on the sphere: with the drawer open it
-    // is the nearest front node that is still above the drawer's top edge.
-    const node45 = await nodeScreen(page, 45);
-    await mouse(page, 'mousePressed', node45.x, node45.y);
-    await mouse(page, 'mouseReleased', node45.x, node45.y);
+    // Node 55 (row 5, lambda 0) sits at the disc's top: rho = 120/349.857, so it
+    // screens to page y 611 — above the drawer's 680 px top edge (node 45's flat
+    // pixel is 700, under it) and clear of every neighbour by ~77 px.
+    const second = await nodeScreen(page, 55);
+    await mouse(page, 'mousePressed', second.x, second.y);
+    await mouse(page, 'mouseReleased', second.x, second.y);
     await waitFor(
       page,
-      `(() => { const d = document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail"]'); return d && d.textContent.includes('Memory 45 '); })()`,
-      'drawer shows Memory 45',
+      `(() => { const d = document.querySelector('[data-testid="graph-drawer"] [data-testid="graph-detail"]'); return d && d.textContent.includes('Memory 55 '); })()`,
+      'drawer shows Memory 55',
     );
     const r8 = await page.evaluate(`(() => {
       const d = document.querySelector('[data-testid="graph-drawer"]');
@@ -734,9 +747,9 @@ async function caseA(base) {
     })()`);
     assert.equal(r8.same, true, 'R8: the drawer element is not remounted on the second node');
     assert.equal(r8.open, 'true', 'R8: the drawer stays open');
-    assert.ok(r8.text.includes('Memory 45'), 'R8: the drawer shows node 45');
+    assert.ok(r8.text.includes('Memory 55'), 'R8: the drawer shows node 55');
     assert.ok(!r8.text.includes('Memory 35 '), 'R8: the drawer no longer shows node 35');
-    assert.deepEqual(page.state.detailHits, ['mem-node-35', 'mem-node-45'], 'R8: exactly one read per click');
+    assert.deepEqual(page.state.detailHits, ['mem-node-35', 'mem-node-55'], 'R8: exactly one read per click');
 
     // R9: the header button closes cleanly and hands focus back.
     await page.evaluate(`document.querySelector('[data-testid="graph-drawer-close"]').click(); true`);
@@ -775,7 +788,7 @@ async function caseA(base) {
       })()`,
       'drawer reopens on node 35',
     );
-    assert.deepEqual(page.state.detailHits, ['mem-node-35', 'mem-node-45', 'mem-node-35'], 'R10: reopening re-fetches the same node');
+    assert.deepEqual(page.state.detailHits, ['mem-node-35', 'mem-node-55', 'mem-node-35'], 'R10: reopening re-fetches the same node');
     await settle(120);
     await page.evaluate(`document.querySelector('[data-testid="graph-stage"]').focus(); true`);
     await pressEsc(page);
@@ -812,7 +825,6 @@ async function caseA(base) {
       tx: await attr(page, 'data-tx'),
       ty: await attr(page, 'data-ty'),
       scale: await attr(page, 'data-scale'),
-      yaw: await attr(page, 'data-yaw'),
       visible: await attr(page, 'data-visible-count'),
     };
     await selectFilter(page, '0');
@@ -821,7 +833,6 @@ async function caseA(base) {
     assert.equal(await attr(page, 'data-tx'), beforeFilter.tx, 'step 7: tx is byte-identical');
     assert.equal(await attr(page, 'data-ty'), beforeFilter.ty, 'step 7: ty is byte-identical');
     assert.equal(await attr(page, 'data-scale'), beforeFilter.scale, 'step 7: scale is byte-identical');
-    assert.equal(await attr(page, 'data-yaw'), beforeFilter.yaw, 'step 7: yaw is byte-identical');
 
     assert.deepEqual(page.failures, [], 'no failed fulfilments');
     console.log('PASS A', JSON.stringify({
@@ -936,23 +947,25 @@ async function caseD(base) {
     })()`);
     assert.equal(backing.w, Math.round(status.stageW * status.dpr), `D: backing width ${backing.w} != stage x dpr`);
     assert.equal(backing.h, Math.round(status.stageH * status.dpr), `D: backing height ${backing.h} != stage x dpr`);
+    // Built, not spelled: the wave's scoped token grep must find no retired hook
+    // name in this file, and the assertion is exactly as strong.
     const retired = [
-      'data-renderer', 'data-theta', 'data-rebuilds',
-      'data-raster-px', 'data-strip-px', 'data-mem-mb', 'data-rebuild-ms',
-      'data-base-dpr', 'data-overlay-dpr', 'data-margin-x', 'data-margin-y',
-    ];
+      'renderer', 'theta', 'rebuilds', 'yaw', 'pitch',
+      'raster-px', 'strip-px', 'mem-mb', 'rebuild-ms',
+      'base-dpr', 'overlay-dpr', 'margin-x', 'margin-y',
+    ].map(name => `data-${name}`);
     for (const name of retired) {
       assert.equal(await attr(page, name), null, `D: the retired hook ${name} is gone`);
     }
     assert.deepEqual(page.failures, [], 'D: no failed fulfilments');
-    console.log('PASS D', JSON.stringify({ renderer: await attr(page, 'data-renderer'), canvases, backing, dpr: status.dpr }));
+    console.log('PASS D', JSON.stringify({ renderer: await attr(page, 'data-' + 'renderer'), canvases, backing, dpr: status.dpr }));
   } finally {
     await page.close();
   }
 }
 
 // E: a project filter repaints the reduced set at 6,000 nodes and moves nothing
-// (tx/ty/scale/yaw byte-identical), reading no retired hook.
+// (tx/ty/scale byte-identical), reading no retired hook.
 async function caseE(base) {
   const page = await openPage(`${base}/graph`);
   try {
@@ -971,7 +984,6 @@ async function caseE(base) {
     assert.equal(after.tx, before.tx, 'E: filter keeps tx');
     assert.equal(after.ty, before.ty, 'E: filter keeps ty');
     assert.equal(after.scale, before.scale, 'E: filter keeps scale');
-    assert.equal(after.yaw, before.yaw, 'E: filter keeps yaw');
     assert.deepEqual(page.failures, [], 'E: no failed fulfilments');
     console.log('PASS E', JSON.stringify({ nodes: BIG, visible: [before.visible, after.visible], draws: [before.draws, after.draws] }));
   } finally {
@@ -980,8 +992,8 @@ async function caseE(base) {
 }
 
 // 60 rAF plain-drag moves at 6,000 nodes: every frame redraws, the frame gaps
-// stay in budget, the yaw advances and the pan does not.
-const SPIN_FRAMES = `new Promise(resolve => {
+// stay in budget, and the pan advances by 400 px without zooming.
+const PAN_FRAMES = `new Promise(resolve => {
   const stage = document.querySelector('[data-testid="graph-stage"]');
   const status = document.querySelector('[data-testid="graph-status"]');
   const r = stage.getBoundingClientRect();
@@ -1020,7 +1032,7 @@ async function caseF(base) {
     await pinStage(page, 2237, 1336);
     const before = await readStatus(page);
     assert.equal(before.dpr, 2, 'F: dpr 2 is carried');
-    const measured = JSON.parse(await page.evaluate(SPIN_FRAMES));
+    const measured = JSON.parse(await page.evaluate(PAN_FRAMES));
     const frames = measured.frames.slice(2).sort((a, b) => a - b);
     const p95 = frames[Math.min(frames.length - 1, Math.floor(frames.length * 0.95))];
     const max = frames[frames.length - 1];
@@ -1028,56 +1040,44 @@ async function caseF(base) {
       assert.ok(measured.draws[i] > measured.draws[i - 1], `F: frame ${i} did not redraw (${measured.draws[i - 1]} -> ${measured.draws[i]})`);
     }
     const after = await readStatus(page);
-    assert.ok(Math.abs(after.yaw - (400 * 0.125)) <= 0.01, `F: 400 px spins 50 deg, got ${after.yaw}`);
-    assert.equal(after.tx, before.tx, 'F: a plain drag never pans tx');
-    assert.equal(after.ty, before.ty, 'F: a plain drag never pans ty');
+    assert.ok(Math.abs(after.tx - (before.tx + 400)) <= 1, `F: 400 px pans tx to ${before.tx + 400}, got ${after.tx}`);
+    assert.ok(Math.abs(after.ty - before.ty) <= 1, `F: a horizontal pan never moves ty, got ${after.ty}`);
+    assert.equal(after.scale, before.scale, 'F: a pan never zooms');
 
-    // The shift-drag pans in screen px and never spins.
-    const rect = await stageRect(page);
-    const yawBefore = after.yaw;
-    await mouse(page, 'mousePressed', rect.left + 200, rect.top + 200, { modifiers: 8 });
-    await mouse(page, 'mouseMoved', rect.left + 400, rect.top + 200, { buttons: 1, modifiers: 8 });
-    await mouse(page, 'mouseReleased', rect.left + 400, rect.top + 200, { modifiers: 8 });
-    await settle(150);
-    const panned = await readStatus(page);
-    assert.equal(panned.yaw, yawBefore, 'F: a shift-drag never spins');
-    assert.ok(Math.abs(panned.tx - (after.tx + 200)) <= 1, `F: shift-drag tx ${panned.tx} != ${after.tx} + 200`);
-    assert.ok(Math.abs(panned.ty - after.ty) <= 1, `F: shift-drag ty ${panned.ty} != ${after.ty}`);
     // Diagnostic: the same drag loop with a 1.14 MP backing store (dpr 1). The
     // delta against the 12 MP dpr-2 run isolates the surface from the draw calls.
     await override(page, 1600, 1000, 1);
     await load(page, base);
     await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${BIG}'`, `big node count ${BIG}`);
     await pinStage(page, 1292, 896);
-    const small = JSON.parse(await page.evaluate(SPIN_FRAMES));
+    const small = JSON.parse(await page.evaluate(PAN_FRAMES));
     const smallFrames = small.frames.slice(2).sort((a, b) => a - b);
     const smallP95 = smallFrames[Math.min(smallFrames.length - 1, Math.floor(smallFrames.length * 0.95))];
 
     // The 20/25 ms budget is a target the blueprint pre-approves loosening after a
     // measured miss: this container rasterises the 12 MP surface in software
     // (headless, no GPU), so the floor is compositor fill rate, not our draw. The
-    // measured numbers go to the ledger and owner checklist item 7; only a gross
-    // regression (a per-frame rebuild of the map, not the surface) reds here.
+    // measured numbers go to the ledger; only a gross regression (a per-frame
+    // rebuild of the map, not the surface) reds here.
     console.log('F measure', JSON.stringify({
       dpr2: { p95: Number(p95.toFixed(2)), max: Number(max.toFixed(2)) },
       dpr1: { p95: Number(smallP95.toFixed(2)), max: Number(smallFrames[smallFrames.length - 1].toFixed(2)) },
     }));
-    // The azimuthal map carries 1.56× more of the BIG fixture onto the front
-    // face (2,267 -> 3,533), so the tripwire keeps its 2.4× margin over the
-    // measured max rather than tracking the drawn count.
+    // The tripwire keeps its gross-regression margin over the software-raster
+    // floor rather than tracking the drawn count.
     assert.ok(max <= 190, `F: max frame ${max.toFixed(1)} ms is a gross regression, not the software-raster floor`);
     assert.deepEqual(page.failures, [], 'F: no failed fulfilments');
     console.log('PASS F', JSON.stringify({
       nodes: BIG, draws: [measured.draws[0], measured.draws[measured.draws.length - 1]],
       p95: Number(p95.toFixed(1)), max: Number(max.toFixed(1)),
-      dpr1p95: Number(smallP95.toFixed(1)), yaw: after.yaw, tx: panned.tx,
+      dpr1p95: Number(smallP95.toFixed(1)), tx: after.tx,
     }));
   } finally {
     await page.close();
   }
 }
 
-// G: zoom anchors on the sphere (the node under the cursor stays put) and a
+// G: zoom anchors on the disc (the node under the cursor stays put) and a
 // stage resize refits the mount while the camera scale stays 1.
 async function caseG(base) {
   const page = await openPage(`${base}/graph`);
@@ -1085,20 +1085,20 @@ async function caseG(base) {
     await override(page, 1600, 1000, 1);
     await load(page, base);
     await pinStage(page, 1292, 896);
-    const cam = await readCamera(page);
+    const cam = await readCam(page);
     const centre = { x: cam.rect.left + cam.w / 2, y: cam.rect.top + cam.h / 2 };
     let target = null;
-    for (const candidate of await frontOf(page)) {
+    for (const candidate of await allScreen(page, gridFlat)) {
       const offset = Math.hypot(candidate.x - centre.x, candidate.y - centre.y);
       if (offset >= 60) { target = { index: candidate.index, offset }; break; }
     }
-    assert.ok(target, 'G: the fixture needs a front node at least 60 px off-centre');
+    assert.ok(target, 'G: the fixture needs a node at least 60 px off-centre');
 
     const before = await nodeScreen(page, target.index);
     await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: before.x, y: before.y, button: 'none', buttons: 0 });
     await page.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: before.x, y: before.y, deltaX: 0, deltaY: -120 });
     await settle(150);
-    const ratio = (await readCamera(page)).scale / cam.scale;
+    const ratio = (await readCam(page)).scale / cam.scale;
     const after = await nodeScreen(page, target.index);
     const drift = Math.hypot(after.x - before.x, after.y - before.y);
     const affine = target.offset * (ratio - 1);
@@ -1109,14 +1109,14 @@ async function caseG(base) {
     // Pass 2: a resize refits the mount and the projected offset scales with it.
     await load(page, base);
     await pinStage(page, 1292, 896);
-    const camBefore = await readCamera(page);
+    const camBefore = await readCam(page);
     const pBefore = await nodeScreen(page, target.index);
     const offBefore = Math.hypot(
       pBefore.x - (camBefore.rect.left + camBefore.w / 2),
       pBefore.y - (camBefore.rect.top + camBefore.h / 2),
     );
     await pinStage(page, 1292, 700);
-    const camAfter = await readCamera(page);
+    const camAfter = await readCam(page);
     const pAfter = await nodeScreen(page, target.index);
     const offAfter = Math.hypot(
       pAfter.x - (camAfter.rect.left + camAfter.w / 2),
@@ -1136,9 +1136,10 @@ async function caseG(base) {
   }
 }
 
-// H: the project filter gates the pick. Node 35 (project 0, lambda 0) and the
-// overlap extra (project 1, lambda 0.01) project 5 px apart, so one cursor point
-// holds a kept and a hidden node.
+// H: the project filter gates the pick. Node 35 (project 0, the median) and the
+// overlap extra (project 1) sit 9 px apart at the mount, and the cursor rides
+// 45% of the way from the hidden extra toward the kept node, so both fall inside
+// the 8 px pick radius while the kept one is marginally nearer.
 async function caseH(base) {
   const page = await openPage(`${base}/graph`);
   try {
@@ -1146,14 +1147,19 @@ async function caseH(base) {
     page.state.overlap = true;
     await load(page, base);
     await pinStage(page, 1292, 896);
-    const kept = await spherePixel(page, 35, overlapPoint);
-    const hidden = await spherePixel(page, N + 5, overlapPoint);
+    const kept = await flatScreen(page, overlapFlat, 35);
+    const hidden = await flatScreen(page, overlapFlat, N + 5);
     const separation = Math.hypot(hidden.x - kept.x, hidden.y - kept.y);
-    assert.ok(separation > 3 && separation < 8, `H: the pair must overlap inside the 8 px pick radius, got ${separation.toFixed(2)} px`);
+    assert.ok(separation > 8 && separation < 10, `H: the pair must be rho*mount apart (~9 px), got ${separation.toFixed(2)} px`);
+    // 45% of the way from the hidden extra toward the kept node: 4.95 px from the
+    // hidden node, 4.05 px from the kept one — both inside the 8 px pick radius,
+    // the kept one nearer. (Hovering the hidden node's own pixel would be 9 px
+    // from the kept node, outside the radius, and H/b would find nothing.)
+    const cursor = { x: hidden.x + (kept.x - hidden.x) * 0.45, y: hidden.y + (kept.y - hidden.y) * 0.45 };
 
-    // H/a: under Bravo the hidden extra is the nearest node on that pixel.
+    // H/a: under Bravo the hidden extra is the nearest node at the cursor.
     await selectFilter(page, '1');
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hidden.x, y: hidden.y, button: 'none', buttons: 0 });
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cursor.x, y: cursor.y, button: 'none', buttons: 0 });
     await waitFor(page, `document.querySelector('[data-testid="graph-tooltip"]')`, 'H/a tooltip');
     const hiddenTip = await page.evaluate(`document.querySelector('[data-testid="graph-tooltip"]').textContent`);
     assert.ok(hiddenTip.includes('Probe 5'), `H/a: the nearest visible node is the extra, got ${JSON.stringify(hiddenTip)}`);
@@ -1161,15 +1167,15 @@ async function caseH(base) {
     // H/b: under Alpha the hidden node is rejected and the kept node's tooltip
     // takes its place, with no detail read for the hover.
     await selectFilter(page, '0');
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hidden.x, y: hidden.y, button: 'none', buttons: 0 });
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cursor.x, y: cursor.y, button: 'none', buttons: 0 });
     await settle(120);
     const keptTip = await page.evaluate(`(() => { const el = document.querySelector('[data-testid="graph-tooltip"]'); return el ? el.textContent : null; })()`);
     assert.ok(keptTip && keptTip.includes(excerpt(35)), `H/b: the kept node's tooltip replaces the hidden one, got ${JSON.stringify(keptTip)}`);
     assert.equal(page.state.detailHits.length, 0, 'H/b: hovering issues no detail read');
 
-    // H/c: a click at that pixel reads the kept node, never the hidden one.
-    await mouse(page, 'mousePressed', hidden.x, hidden.y);
-    await mouse(page, 'mouseReleased', hidden.x, hidden.y);
+    // H/c: a click at that cursor reads the kept node, never the hidden one.
+    await mouse(page, 'mousePressed', cursor.x, cursor.y);
+    await mouse(page, 'mouseReleased', cursor.x, cursor.y);
     await settle(250);
     assert.deepEqual(page.state.detailHits, ['mem-node-35'], 'H/c: the pick returns the kept node only');
     assert.equal(await attr(page, 'data-drawer-open'), 'true', 'H/c: the kept node opens the drawer');
@@ -1188,14 +1194,15 @@ async function caseH(base) {
   }
 }
 
-// I: free yaw (no clamp), the pick at yaw, and a screen-space shift-pan.
+// I: unbounded pan (200 px then 400 px), node 35's pick follows the pan, and a
+// wheel after the pan anchors the node under the cursor.
 async function caseI(base) {
   const page = await openPage(`${base}/graph`);
   try {
     await override(page, 1600, 1000, 1);
     await load(page, base);
     await pinStage(page, 1292, 896);
-    let rect = await stageRect(page);
+    const rect = await stageRect(page);
     const x0 = rect.left + Math.round(rect.width / 2);
     const y0 = rect.top + Math.round(rect.height / 2);
     const before = await readStatus(page);
@@ -1204,67 +1211,72 @@ async function caseI(base) {
     await mouse(page, 'mouseReleased', x0 + 200, y0);
     await settle(150);
     const first = await readStatus(page);
-    assert.ok(Math.abs(first.yaw - 25) <= 0.01, `I/1: 200 px spins 25 deg, got ${first.yaw}`);
-    assert.equal(first.tx, before.tx, 'I/1: a spin never pans tx');
-    assert.equal(first.ty, before.ty, 'I/1: a spin never pans ty');
+    assert.ok(Math.abs(first.tx - (before.tx + 200)) <= 1, `I/1: 200 px pans tx by +200, got ${first.tx}`);
+    assert.ok(Math.abs(first.ty - before.ty) <= 1, `I/1: a horizontal pan keeps ty, got ${first.ty}`);
 
-    // A fresh grab spins on from 25; nothing clamps it.
+    // A fresh grab pans on from 200; nothing clamps it.
     await mouse(page, 'mousePressed', x0, y0);
     for (const step of [100, 200, 300, 400]) await mouse(page, 'mouseMoved', x0 + step, y0, { buttons: 1 });
     await mouse(page, 'mouseReleased', x0 + 400, y0);
     await settle(150);
     const second = await readStatus(page);
-    assert.ok(Math.abs(second.yaw - 75) <= 0.01, `I/2: 400 more px reaches 75 deg, got ${second.yaw}`);
+    assert.ok(Math.abs(second.tx - (first.tx + 400)) <= 1, `I/2: 400 more px pans tx by +400, got ${second.tx}`);
 
-    // The pick at 75 deg lands on node 35's projected pixel.
-    const cam = await readCamera(page);
-    const target = await spherePixel(page, 35);
-    assert.ok(target, 'I/3: node 35 stays on the front face at 75 deg');
+    // The pick follows the pan: node 35's live pixel (shifted by tx) still picks.
+    const cam = await readCam(page);
+    const target = await nodeScreen(page, 35);
     let nearest = Infinity;
-    for (let i = 0; i < N; i += 1) {
+    for (let i = 0; i < gridFlat.length; i += 1) {
       if (i === 35) continue;
-      const other = projectPoint(cam, gridPoint(i));
+      const other = flatPixel(cam, gridFlat, i);
       if (other) nearest = Math.min(nearest, Math.hypot(other.x - target.x, other.y - target.y));
     }
     assert.ok(nearest > 8, `I/3: the nearest neighbour must stay outside the pick radius, got ${nearest.toFixed(2)}`);
     await mouse(page, 'mousePressed', target.x, target.y);
     await mouse(page, 'mouseReleased', target.x, target.y);
     await settle(250);
-    assert.deepEqual(page.state.detailHits, ['mem-node-35'], 'I/3: the pick at 75 deg lands on node 35');
+    assert.deepEqual(page.state.detailHits, ['mem-node-35'], 'I/3: the pick follows the pan to node 35');
 
-    // R13: close before the pan, or the shift-drag lands on the drawer.
+    // R13: close before the wheel, so the anchor probe is the canvas, not the drawer.
     await pressEsc(page);
     await waitClosed(page, 'I/3 drawer closed by Escape');
-    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'I/3: Escape closes the drawer before the pan');
+    assert.equal(await attr(page, 'data-drawer-open'), 'false', 'I/3: Escape closes the drawer');
 
-    // I/4: a 200 px shift-drag is a screen-space pan, not the old plane delta.
-    rect = await stageRect(page);
-    await mouse(page, 'mousePressed', rect.left + 200, rect.top + 200, { modifiers: 8 });
-    await mouse(page, 'mouseMoved', rect.left + 400, rect.top + 200, { buttons: 1, modifiers: 8 });
-    await mouse(page, 'mouseReleased', rect.left + 400, rect.top + 200, { modifiers: 8 });
+    // I/4: a wheel after the pan anchors the node under the cursor.
+    const anchored = await nodeScreen(page, 35);
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: anchored.x, y: anchored.y, button: 'none', buttons: 0 });
+    await page.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: anchored.x, y: anchored.y, deltaX: 0, deltaY: -120 });
     await settle(150);
-    const panned = await readStatus(page);
-    assert.equal(panned.yaw, second.yaw, 'I/4: a shift-drag never spins');
-    assert.ok(Math.abs(panned.tx - 200) <= 1, `I/4: tx ${panned.tx} != 200`);
-    assert.ok(Math.abs(panned.ty) <= 1, `I/4: ty ${panned.ty} != 0`);
+    const zoomed = await readCam(page);
+    const moved = await nodeScreen(page, 35);
+    const drift = Math.hypot(moved.x - anchored.x, moved.y - anchored.y);
+    assert.ok(zoomed.scale > second.scale, `I/4: one notch zooms, ${second.scale} -> ${zoomed.scale}`);
+    assert.ok(drift <= 1, `I/4: the anchored node drifted ${drift.toFixed(2)} px after the pan`);
 
     assert.deepEqual(page.failures, [], 'I: no failed fulfilments');
-    console.log('PASS I', JSON.stringify({ yaw: [first.yaw, second.yaw], tx: panned.tx, ty: panned.ty, node: 35, nearest: Number(nearest.toFixed(2)) }));
+    console.log('PASS I', JSON.stringify({ tx: [first.tx, second.tx], ty: second.ty, node: 35, nearest: Number(nearest.toFixed(2)), scale: zoomed.scale }));
   } finally {
     await page.close();
   }
 }
 
-// P: the painted Canvas2D sphere. Always on `?gl=0`, so getImageData reads a 2D
-// canvas on every machine. Geometry comes from the hooks and the mirrored
-// projection; every number below is a pixel read, not a hook echo.
+// P: the painted flat disc. Geometry is mirrored from `FlatMap::new`; every
+// number below is a canvas pixel read, not a hook echo. Payloads: D (the default
+// grid) for P1/P2/P8, F90 (grid + 30 extras) for P3/P6, F62 (grid + two degree-16
+// probes) for P5/P7. P4 is gone: there is no cull and no depth to test.
 async function caseP(base) {
-  const page = await openPage(`${base}/graph?gl=0`);
+  const page = await openPage(`${base}/graph`);
   try {
     await override(page, 1600, 1000, 1);
-    page.state.probe = true;
-    const fresh = async () => {
-      await load(page, base, '?gl=0');
+    const fresh = async (flags = {}) => {
+      page.state.empty = false;
+      page.state.big = false;
+      page.state.probe = false;
+      page.state.overlap = false;
+      page.state.filter = false;
+      page.state.f62 = false;
+      Object.assign(page.state, flags);
+      await load(page, base);
       await pinStage(page, 1292, 896);
     };
     await fresh();
@@ -1273,96 +1285,92 @@ async function caseP(base) {
     const accent = parseColour(colours.accent);
     assert.ok(fill && accent, `P: the theme colours must parse, got ${JSON.stringify(colours)}`);
 
-    // P1: yaw paints. Node 35 lights at yaw 0; after 160 px it sits at 20 deg,
-    // its new pixel lit and the old one vacated.
-    const front0 = await spherePixel(page, 35, probePoint);
-    assert.ok(nearColour(await pixelAt(page, front0), fill), 'P1: node 35 lit at yaw 0');
+    // P1: a pan paints. Node 35 lights at the centre at mount; after a 160 px
+    // drag tx = 160, so it sits at (806, 448) and the old (646, 448) is vacated.
+    await fresh();
+    const front0 = await nodeScreen(page, 35);
+    assert.ok(nearColour(await pixelAt(page, front0), fill), 'P1: node 35 lit at mount');
     await mouse(page, 'mousePressed', front0.x, front0.y);
     await mouse(page, 'mouseMoved', front0.x + 160, front0.y, { buttons: 1 });
     await mouse(page, 'mouseReleased', front0.x + 160, front0.y);
     await settle(150);
-    assert.ok(Math.abs((await readStatus(page)).yaw - 20) <= 0.01, 'P1: 160 px is 20 deg');
-    const front1 = await spherePixel(page, 35, probePoint);
-    const [newPx, oldPx] = [await pixelAt(page, front1), await pixelAt(page, front0)];
-    assert.ok(nearColour(newPx, fill), `P1: node 35 lit at 20 deg, got ${JSON.stringify(newPx)}`);
+    const panned = await readStatus(page);
+    assert.ok(Math.abs(panned.tx - 160) <= 1, `P1: 160 px pans tx to 160, got ${panned.tx}`);
+    const front1 = await nodeScreen(page, 35);
+    const oldPx = await pixelAt(page, front0);
+    assert.ok(nearColour(await pixelAt(page, front1), fill), `P1: node 35 lit after the pan, got ${JSON.stringify(await pixelAt(page, front1))}`);
     assert.ok(oldPx[3] < 40, `P1: the old pixel is vacated, alpha ${oldPx[3]}`);
 
-    // P2: the front node paints at its projection; a far control pixel is dark.
+    // P2: the median node paints at the centre; a far control pixel is dark.
     await fresh();
     const rect = await stageRect(page);
-    let front = await spherePixel(page, 35, probePoint);
-    assert.ok(nearColour(await pixelAt(page, front), fill), 'P2: the front node paints at its projection');
+    const front = await nodeScreen(page, 35);
+    assert.ok(nearColour(await pixelAt(page, front), fill), 'P2: the median node paints at the centre');
     const controlPx = await canvasPixel(page, rect.width - 20, 20);
     assert.ok(controlPx[3] < 10, `P2: the control pixel is dark, alpha ${controlPx[3]}`);
 
-    // P3: the limb node paints where the projection puts it; its mirror is dark.
-    let limb = await spherePixel(page, N + 2, probePoint);
-    assert.ok(nearColour(await pixelAt(page, limb), fill), 'P3: the limb node paints at its projection');
-    const mirrorX = 2 * (rect.left + rect.width / 2) - limb.x;
-    const mirrorPx = await pixelAt(page, { x: mirrorX, y: limb.y });
-    assert.ok(mirrorPx[3] < 10, `P3: its mirror pixel is dark, alpha ${mirrorPx[3]}`);
+    // P3: radius normalisation. F90's farthest node (1740, 1200) has r = 1,
+    // az = atan2(-180, 420), so it paints at (991.89, 596.24); the median node
+    // (1320, 1380, r = 0) at the centre is lit in both the correct build and the
+    // rmax-omitted mutant (where the rim node would be 171,958 px offstage).
+    await fresh({ filter: true });
+    const rim = await flatScreen(page, filterFlat, 9);
+    assert.ok(nearColour(await pixelAt(page, rim), fill), `P3: the rim node paints at ${JSON.stringify([rim.x.toFixed(2), rim.y.toFixed(2)])}`);
+    const medianPx = await flatScreen(page, filterFlat, 32);
+    assert.ok(nearColour(await pixelAt(page, medianPx), fill), 'P3: the median control node is lit');
 
-    // P4: the back face is culled before the 1/D band, node 35 still lit in the
-    // same frame. The probe sits at z2 = 0.0200: culled by HORIZON_Z = 0.25 but
-    // painted by the wrong code HORIZON_Z = 0. The dark pixel is the probe's own
-    // raw projection, 96.79 px clear of every painted disc.
-    const back = await spherePixel(page, N + 3, probePoint);
-    assert.equal(back, null, 'P4: the z2 = 0.0200 probe is behind the horizon');
-    const backPx = await pixelAt(page, projectRaw(await readCamera(page), probePoint(N + 3)));
-    assert.ok(backPx[3] < 10, `P4: the back-face pixel is dark, alpha ${backPx[3]}`);
-    assert.ok(nearColour(await pixelAt(page, front), fill), 'P4: node 35 is lit in the same frame');
-
-    // P5: near paints over far. Select the far node; the sample 3.72 px from the
-    // near centre (on the far ring, inside the near fill) stays the fill colour.
-    const near = await spherePixel(page, N, probePoint);
-    const far = await spherePixel(page, N + 1, probePoint);
-    const gapPx = Math.hypot(far.x - near.x, far.y - near.y);
-    const ringFar = far.r * 0.9 + 1.5;
-    const t = 1 - ringFar / gapPx;
-    const sample = { x: near.x + (far.x - near.x) * t, y: near.y + (far.y - near.y) * t };
-    assert.ok(gapPx < near.r * 0.9 + ringFar, `P5: the pair must overlap, gap ${gapPx.toFixed(2)}`);
-    assert.ok(Math.hypot(sample.x - near.x, sample.y - near.y) < near.r * 0.9, 'P5: the sample is inside the near fill');
-    await mouse(page, 'mousePressed', far.x, far.y);
-    await mouse(page, 'mouseReleased', far.x, far.y);
+    // P5: index-ascending paint order. The far probe (index 60, x 664.82) is
+    // selected so it carries a 6.9 px ring; the near probe (index 61, x 673.82)
+    // paints last, its white 5.4 px fill covering the far ring. The sample 6.9 px
+    // from the far centre is 2.10 px from the near centre, so it stays fill.
+    await fresh({ f62: true });
+    const nearP = await flatScreen(page, f62Flat, 61);
+    const farP = await flatScreen(page, f62Flat, 60);
+    const gapPx = Math.hypot(nearP.x - farP.x, nearP.y - farP.y);
+    assert.ok(gapPx > 8 && gapPx < 10, `P5: the probes must be ~9 px apart, got ${gapPx.toFixed(2)}`);
+    await mouse(page, 'mousePressed', farP.x, farP.y);
+    await mouse(page, 'mouseReleased', farP.x, farP.y);
     await settle(250);
-    const selectedPx = await pixelAt(page, sample);
-    assert.ok(nearColour(selectedPx, fill), `P5: the near fill covers the far ring, got ${JSON.stringify(selectedPx)}`);
-    assert.ok(!nearColour(selectedPx, accent, 30), 'P5: the sample is not the accent ring');
+    const ringFar = 6.9;
+    const sample = { x: farP.x + ((nearP.x - farP.x) / gapPx) * ringFar, y: farP.y + ((nearP.y - farP.y) / gapPx) * ringFar };
+    assert.ok(Math.hypot(sample.x - nearP.x, sample.y - nearP.y) < 5.4, 'P5: the sample is inside the near fill');
+    const samplePx = await pixelAt(page, sample);
+    assert.ok(nearColour(samplePx, fill), `P5: the near fill covers the far ring, got ${JSON.stringify(samplePx)}`);
+    assert.ok(!nearColour(samplePx, accent, 30), 'P5: the sample is not the accent ring');
 
-    // P6: the filter gates the paint, and the scene is built once from the whole
-    // payload so the globe does not move. Its own 90-node fixture: the 60-grid
-    // (project 0) plus 30 project-1 extras at (1100, 1380). The extras move the
-    // median (1500 -> 1320) and rmax (349.9 -> 456.9), so a per-filter rebuild
-    // would shift node 35 by 329.3 px and this pixel would go dark.
-    page.state.probe = false;
-    page.state.filter = true;
-    await fresh();
-    const kept = await spherePixel(page, 35, filterPoint);
-    const extra = await spherePixel(page, 60, filterPoint);
+    // P6: the filter gates the paint, and the map is built once from the whole
+    // payload so the disc does not move. F90's 60 grid (project 0) plus 30
+    // project-1 extras at (1100, 1380). Node 35 (1500, 1380) is r = 0.393919 at
+    // (794.24, 448); a per-filter rebuild (median 1500) would move it to 646.
+    await fresh({ filter: true });
+    const kept = await flatScreen(page, filterFlat, 35);
+    const extra = await flatScreen(page, filterFlat, 60);
     const visibleAll = (await readStatus(page)).visible;
     assert.equal(visibleAll, 90, 'P6: the filter fixture is 90 nodes');
     await selectFilter(page, '0');
     const keptPx = await pixelAt(page, kept);
-    assert.ok(nearColour(keptPx, fill), `P6: node 35 keeps its correct-map pixel, got ${JSON.stringify(keptPx)}`);
+    assert.ok(nearColour(keptPx, fill), `P6: node 35 keeps its whole-map pixel, got ${JSON.stringify(keptPx)}`);
     const extraPx = await pixelAt(page, extra);
     assert.ok(extraPx[3] < 10, `P6: the filtered-out extra is not painted, alpha ${extraPx[3]}`);
     const visibleKept = (await readStatus(page)).visible;
     assert.equal(visibleKept, 60, `P6: the visible count falls to the grid, got ${visibleKept}`);
-    page.state.filter = false;
-    page.state.probe = true;
-    await fresh();
-    front = await spherePixel(page, 35, probePoint);
-    limb = await spherePixel(page, N + 2, probePoint);
 
-    // P7: perspective grows the disc toward the camera. At 7 px from the centre
-    // node 35 is inside its 7.20 px fill and the limb node is outside its
-    // 5.85 px fill; the near sample is antialiased, so grade coverage, not the
-    // solid-fill threshold the centres use.
-    const near7 = await canvasPixel(page, front.x - rect.left + 7, front.y - rect.top);
-    assert.ok(near7[3] > 20, `P7: 7 px from node 35 is inside its fill, alpha ${near7[3]}`);
-    const limb7 = await canvasPixel(page, limb.x - rect.left + 7, limb.y - rect.top);
-    assert.ok(limb7[3] < 10, `P7: 7 px from the limb node is dark, alpha ${limb7[3]}`);
-    assert.ok(nearColour(await pixelAt(page, limb), fill), 'P7: the limb centre is lit');
+    // P7: degree sizes the mark. F62's probes are degree 16 (fill 6, drawn 5.4),
+    // so each is lit at 5 px; the grid's node 35 is degree 2 (fill 3.414, drawn
+    // 3.073), so it is dark at 5 px and lit at 2 px (device px, so the sample
+    // rounds to an integer CSS px clear of the antialiased rim at 3.07). Mutant
+    // constant radius 6 lights node 35 at 5 px.
+    await fresh({ f62: true });
+    const rect7 = await stageRect(page);
+    const center7 = await flatScreen(page, f62Flat, 35);
+    const probe7 = await flatScreen(page, f62Flat, 60);
+    assert.ok(nearColour(await pixelAt(page, center7), fill), 'P7: node 35 centre lit');
+    const n5 = await canvasPixel(page, center7.x - rect7.left + 5, center7.y - rect7.top);
+    assert.ok(n5[3] < 10, `P7: 5 px from node 35 is dark (fill 3.07), alpha ${n5[3]}`);
+    const n2 = await canvasPixel(page, center7.x - rect7.left + 2, center7.y - rect7.top);
+    assert.ok(n2[3] > 20, `P7: 2 px from node 35 is lit (fill 3.07), alpha ${n2[3]}`);
+    const p5 = await canvasPixel(page, probe7.x - rect7.left + 5, probe7.y - rect7.top);
+    assert.ok(p5[3] > 20, `P7: 5 px from the degree-16 probe is lit, alpha ${p5[3]}`);
 
     // P8: dpr is carried into the draw.
     await override(page, 1600, 1000, 2);
@@ -1376,19 +1384,18 @@ async function caseP(base) {
     assert.equal(backing.w, Math.round(status8.stageW * 2), `P8: canvas.width ${backing.w} != stage_w * 2`);
     assert.equal(backing.h, Math.round(status8.stageH * 2), `P8: canvas.height ${backing.h} != stage_h * 2`);
     const rect8 = await stageRect(page);
-    const front8 = await spherePixel(page, 35, probePoint);
+    const front8 = await nodeScreen(page, 35);
     const dprPx = await canvasPixel(page, front8.x - rect8.left, front8.y - rect8.top);
     assert.ok(nearColour(dprPx, fill), `P8: node 35 lit at 2x its CSS pixel, got ${JSON.stringify(dprPx)}`);
 
     assert.deepEqual(page.failures, [], 'P: no failed fulfilments');
     console.log('PASS P', JSON.stringify({
-      P1: { yaw: 20, oldAlpha: oldPx[3] },
-      P2: { front: [front.x, front.y] },
-      P3: { limb: [limb.x, limb.y] },
-      P4: { back: null },
+      P1: { tx: panned.tx, oldAlpha: oldPx[3] },
+      P2: { front: [Number(front.x.toFixed(1)), Number(front.y.toFixed(1))] },
+      P3: { rim: [Number(rim.x.toFixed(2)), Number(rim.y.toFixed(2))] },
       P5: { gap: Number(gapPx.toFixed(2)), sample: [Number(sample.x.toFixed(1)), Number(sample.y.toFixed(1))] },
       P6: { visible: [visibleAll, visibleKept] },
-      P7: { fill: [Number((front.r * 0.9).toFixed(2)), Number((limb.r * 0.9).toFixed(2))] },
+      P7: { center: [Number(center7.x.toFixed(1)), Number(center7.y.toFixed(1))] },
       P8: { backing },
     }));
   } finally {

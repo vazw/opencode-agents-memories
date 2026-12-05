@@ -1,12 +1,11 @@
 //! The Memory Explorer Graph screen.
 //!
 //! One force-directed map of the whole memory store: the server lays out every
-//! memory once, `graph_scene` maps it onto a unit sphere and projects it through
-//! a fixed pinhole camera, and this component's draw effect owns the single
-//! `Frame` both the canvas and the pick read. A kNN edge layer is the default, a
-//! chain-capped shared-tag layer is the toggle, the project filter changes
-//! visibility only, and clicking a node opens the bottom drawer that reads the
-//! full memory on demand.
+//! memory once, `graph_scene` maps it onto a flat, centre-dense unit disc, and
+//! this component's draw effect owns the single `Frame` both the canvas and the
+//! pick read. A kNN edge layer is the default, a chain-capped shared-tag layer is
+//! the toggle, the project filter changes visibility only, and clicking a node
+//! opens the bottom drawer that reads the full memory on demand.
 //!
 //! Nothing here is physics: positions come over the wire.
 
@@ -27,8 +26,7 @@ use crate::api::envelope::ApiError;
 use crate::api_request::{self, RequestSpec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
-    Camera, Frame, Mark, PICK_RADIUS, PITCH, SphereMap, YAW_PER_PX, draw_canvas2d, pick_frame,
-    project, wrap_pi, zoom_about,
+    FlatMap, Frame, Mark, PICK_RADIUS, View, draw_canvas2d, pick_frame, project, zoom_about,
 };
 use crate::paths::{self, EndpointId};
 
@@ -87,8 +85,8 @@ pub const MIN_SCALE: f32 = 0.05;
 /// The zoom clamp's ceiling.
 pub const MAX_SCALE: f32 = 40.0;
 
-/// The camera zoom and the pan translate, CSS px. `scale` is clamped so
-/// `unproject` never divides by zero.
+/// The zoom and the pan translate, CSS px. `scale` is clamped so the zoom
+/// ratio stays finite and non-zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
     pub scale: f32,
@@ -278,7 +276,7 @@ pub fn GraphPanel() -> impl IntoView {
     };
 
     let map = RwSignal::new(None::<GraphMap>);
-    let scene = RwSignal::new(None::<SphereMap>);
+    let scene = RwSignal::new(None::<FlatMap>);
     let load_error = RwSignal::new(false);
     let transform = RwSignal::new(Transform::default());
     let filter = RwSignal::new(None::<usize>);
@@ -288,18 +286,14 @@ pub fn GraphPanel() -> impl IntoView {
     // ponytail: no UI writes a pin yet; the mark exists so the ring has a slot
     // and a later "pin this memory" control is one `set`. Upgrade: write it.
     let pinned = RwSignal::new(None::<usize>);
-    // The sphere's yaw in radians, written by a plain drag.
-    let camera_yaw = RwSignal::new(0.0f32);
     let stage_w = RwSignal::new(0.0f32);
     let stage_h = RwSignal::new(0.0f32);
     let draws = RwSignal::new(0u32);
     let detail = RwSignal::new(DetailState::Idle);
     let detail_id = RwSignal::new(None::<String>);
 
-    // The gesture's mode, latched at pointerdown: a drag never changes meaning
+    // The pan anchor, latched at pointerdown: a drag never changes meaning
     // under the hand.
-    let shift = StoredValue::new(false);
-    let yaw0 = StoredValue::new(0.0f32);
     let tx0 = StoredValue::new(0.0f32);
     let ty0 = StoredValue::new(0.0f32);
     let drag_state = StoredValue::new(DragState::default());
@@ -387,7 +381,7 @@ pub fn GraphPanel() -> impl IntoView {
     });
 
     // One whole-store read on mount; the payload never refreshes itself. The
-    // map and the sphere it becomes are written as two statements, so the draw
+    // map and the disc it becomes are written as two statements, so the draw
     // effect tracks both.
     leptos::task::spawn_local({
         let auth = auth.clone();
@@ -395,7 +389,7 @@ pub fn GraphPanel() -> impl IntoView {
             let spec = RequestSpec::get(paths::endpoint(EndpointId::GetGraph).template);
             match api_request::request::<GraphMap>(&spec, &auth).await {
                 Ok(payload) => {
-                    scene.set(Some(SphereMap::new(&payload)));
+                    scene.set(Some(FlatMap::new(&payload)));
                     map.set(Some(payload));
                 }
                 Err(_) => load_error.set(true),
@@ -405,13 +399,11 @@ pub fn GraphPanel() -> impl IntoView {
 
     // The draw. Every input that changes the painted frame is read tracked;
     // `draws` is written and never read here.
-    let camera = move || {
+    let view = move || {
         let t = transform.get();
-        Camera {
-            yaw: camera_yaw.get(),
-            pitch: PITCH,
-            mount: Camera::mount_for(stage_w.get(), stage_h.get()),
-            zoom: t.scale,
+        View {
+            mount: View::mount_for(stage_w.get(), stage_h.get()),
+            scale: t.scale,
             tx: t.tx,
             ty: t.ty,
             w: stage_w.get(),
@@ -421,9 +413,8 @@ pub fn GraphPanel() -> impl IntoView {
     };
     Effect::new(move |_| {
         let payload = map.get();
-        let sphere = scene.get();
+        let flat = scene.get();
         let (w, h) = (stage_w.get(), stage_h.get());
-        let yaw = camera_yaw.get();
         let t = transform.get();
         let filter_now = filter.get();
         let layer_now = layer.get();
@@ -440,8 +431,8 @@ pub fn GraphPanel() -> impl IntoView {
 
         let empty = empty_map();
         let map_ref = payload.as_ref().unwrap_or(&empty);
-        let empty_sphere = SphereMap { points: Vec::new() };
-        let scene_ref = sphere.as_ref().unwrap_or(&empty_sphere);
+        let empty_flat = FlatMap { points: Vec::new() };
+        let scene_ref = flat.as_ref().unwrap_or(&empty_flat);
 
         // The selected node's neighbours, resolved once per frame: per-node
         // `neighbours` would rescan every edge 6,000 times.
@@ -469,11 +460,9 @@ pub fn GraphPanel() -> impl IntoView {
             }
         };
 
-        let camera = Camera {
-            yaw,
-            pitch: PITCH,
-            mount: Camera::mount_for(w, h),
-            zoom: t.scale,
+        let view = View {
+            mount: View::mount_for(w, h),
+            scale: t.scale,
             tx: t.tx,
             ty: t.ty,
             w,
@@ -482,7 +471,7 @@ pub fn GraphPanel() -> impl IntoView {
         };
         let (fill, accent) = theme_colours();
         frame.update_value(|frame| {
-            frame.build(map_ref, scene_ref, &camera, filter_now, layer_now, mark_of);
+            frame.build(map_ref, scene_ref, &view, filter_now, layer_now, mark_of);
             canvas.set_width(frame.w);
             canvas.set_height(frame.h);
             draw_canvas2d(&ctx2d, frame, &fill, &accent);
@@ -490,7 +479,7 @@ pub fn GraphPanel() -> impl IntoView {
         draws.update(|count| *count += 1);
     });
 
-    // The stage's client rect drives the camera — never the window's.
+    // The stage's client rect drives the view — never the window's.
     let publish_stage = move |stage: &web_sys::Element| {
         stage_w.set(stage.client_width().max(1) as f32);
         stage_h.set(stage.client_height().max(1) as f32);
@@ -578,9 +567,7 @@ pub fn GraphPanel() -> impl IntoView {
         event.prevent_default();
         let at = (event.client_x() as f32, event.client_y() as f32);
         drag_state.update_value(|state| state.begin(at));
-        shift.set_value(event.shift_key());
         let t = transform.get_untracked();
-        yaw0.set_value(camera_yaw.get_untracked());
         tx0.set_value(t.tx);
         ty0.set_value(t.ty);
     };
@@ -592,17 +579,13 @@ pub fn GraphPanel() -> impl IntoView {
             if dx.abs() > 3.0 || dy.abs() > 3.0 {
                 drag_state.update_value(|state| state.moved = true);
             }
-            if shift.get_value() {
-                let (x0, y0) = (tx0.get_value(), ty0.get_value());
-                transform.update(|t| {
-                    t.tx = x0 + dx;
-                    t.ty = y0 + dy;
-                });
-            } else {
-                camera_yaw.set(wrap_pi(yaw0.get_value() + dx * YAW_PER_PX));
-            }
-            // A drag never sets `hover`: the tooltip would chase the spinning
-            // sphere, and a shift-pan would read as a pick.
+            let (x0, y0) = (tx0.get_value(), ty0.get_value());
+            transform.update(|t| {
+                t.tx = x0 + dx;
+                t.ty = y0 + dy;
+            });
+            // A drag never sets `hover`: the tooltip would chase the pan and a
+            // pan would read as a pick.
             return;
         }
         let next = hit_at(stage_cursor(current));
@@ -621,7 +604,7 @@ pub fn GraphPanel() -> impl IntoView {
             select_node(index);
         }
         // Disarmed on both paths: `on_move` gates only on `active`, so a settle
-        // that left it set would make the next plain hover spin.
+        // that left it set would make the next plain hover pan.
         drag_state.update_value(|state| state.end());
     };
 
@@ -634,9 +617,9 @@ pub fn GraphPanel() -> impl IntoView {
     let on_wheel = move |event: leptos::ev::WheelEvent| {
         event.prevent_default();
         let cursor = stage_cursor((event.client_x() as f32, event.client_y() as f32));
-        let next = zoom_about(camera(), cursor, wheel_factor(event.delta_y() as f32));
+        let next = zoom_about(view(), cursor, wheel_factor(event.delta_y() as f32));
         transform.set(Transform {
-            scale: next.zoom,
+            scale: next.scale,
             tx: next.tx,
             ty: next.ty,
         });
@@ -670,7 +653,6 @@ pub fn GraphPanel() -> impl IntoView {
     let scale = move || format!("{}", transform.get().scale);
     let offset_x = move || format!("{}", transform.get().tx.round() as i64);
     let offset_y = move || format!("{}", transform.get().ty.round() as i64);
-    let yaw_deg = move || format!("{:.3}", camera_yaw.get().to_degrees());
     let dpr = move || format!("{}", device_dpr());
     let draw_count = move || draws.get().to_string();
 
@@ -744,11 +726,11 @@ pub fn GraphPanel() -> impl IntoView {
         }) else {
             return ().into_any();
         };
-        let camera = camera();
+        let view = view();
         let anchor = scene.with(|scene| {
             scene
                 .as_ref()
-                .and_then(|scene| project(scene, &camera, index))
+                .and_then(|scene| project(scene, &view, index))
         });
         let Some((x, y)) = anchor else {
             return ().into_any();
@@ -846,8 +828,6 @@ pub fn GraphPanel() -> impl IntoView {
                 data-edge-count=move || edge_count().to_string()
                 data-visible-count=move || visible_count().to_string()
                 data-scale=scale
-                data-yaw=yaw_deg
-                data-pitch="15"
                 data-tx=offset_x
                 data-ty=offset_y
                 data-dpr=dpr

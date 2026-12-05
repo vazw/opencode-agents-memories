@@ -1,21 +1,21 @@
-//! The pure 3-D sphere scene: the map, the camera, the frame and its pick.
+//! The pure flat graph scene: the disc map, the view, the frame and its pick.
 //! Every test drives `web_ui::graph_scene` directly; no canvas pixel is read.
 #![cfg(target_arch = "wasm32")]
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{PI, TAU};
 
 use wasm_bindgen_test::wasm_bindgen_test;
-use web_ui::graph::GraphMap;
+use web_ui::graph::{GraphMap, Layer};
 use web_ui::graph_scene::{
-    Camera, Frame, HORIZON_Z, Mark, NodeVertex, PICK_RADIUS, PITCH, ScenePoint, SphereMap,
-    perspective_k, pick_frame, project, ring_radius, unproject, zoom_about,
+    BAND_MIN, BANDS, FlatMap, FlatPoint, Frame, Mark, NodeVertex, PICK_RADIUS, View, pick_frame,
+    project, ring_radius, zoom_about,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
     (a - b).abs() <= tol
 }
 
-/// A one-project, `n`-node map with the given wire coordinates.
+/// A one-project, `n`-node map with the given wire coordinates, degree 16.
 fn map_with(points: &[(f32, f32)]) -> GraphMap {
     let nodes = points
         .iter()
@@ -69,33 +69,6 @@ fn map_nodes(n: usize, project: usize, edges: Vec<u32>) -> GraphMap {
     }
 }
 
-/// A point on the unit sphere at latitude 0 and longitude `lambda`.
-fn equatorial(lambda: f32) -> ScenePoint {
-    ScenePoint {
-        x: lambda.sin(),
-        y: 0.0,
-        z: lambda.cos(),
-    }
-}
-
-/// A point on the unit sphere at longitude `lambda`, latitude `phi`.
-fn sphere_point(lambda: f32, phi: f32) -> ScenePoint {
-    ScenePoint {
-        x: phi.cos() * lambda.sin(),
-        y: phi.sin(),
-        z: phi.cos() * lambda.cos(),
-    }
-}
-
-/// A point on the unit sphere whose rotated depth at pitch 0, yaw 0 is `z`.
-fn at_depth(z: f32) -> ScenePoint {
-    ScenePoint {
-        x: (1.0 - z * z).max(0.0).sqrt(),
-        y: 0.0,
-        z,
-    }
-}
-
 /// A `rows`×`cols` lattice at the CDP fixture's world origin, `step` apart.
 fn grid_map(rows: usize, cols: usize, step: f32) -> GraphMap {
     let mut points = Vec::with_capacity(rows * cols);
@@ -108,12 +81,10 @@ fn grid_map(rows: usize, cols: usize, step: f32) -> GraphMap {
 }
 
 /// The CDP stage's box at mount, 1292×896, mount = 376.32.
-fn stage_camera() -> Camera {
-    Camera {
-        yaw: 0.0,
-        pitch: PITCH,
+fn stage_view() -> View {
+    View {
         mount: 376.32,
-        zoom: 1.0,
+        scale: 1.0,
         tx: 0.0,
         ty: 0.0,
         w: 1292.0,
@@ -122,12 +93,11 @@ fn stage_camera() -> Camera {
     }
 }
 
-fn camera() -> Camera {
-    Camera {
-        yaw: 0.0,
-        pitch: 0.0,
+/// A 400×400 box, mount 120.
+fn view() -> View {
+    View {
         mount: 120.0,
-        zoom: 1.0,
+        scale: 1.0,
         tx: 0.0,
         ty: 0.0,
         w: 400.0,
@@ -136,12 +106,50 @@ fn camera() -> Camera {
     }
 }
 
-fn scene_of(points: Vec<ScenePoint>) -> SphereMap {
-    SphereMap { points }
+/// The coordinate median about which `FlatMap::new` centres the disc.
+fn median_of(map: &GraphMap) -> (f32, f32) {
+    let n = map.nodes.len();
+    let mut xs: Vec<f32> = map.nodes.iter().map(|node| node.1).collect();
+    let mut ys: Vec<f32> = map.nodes.iter().map(|node| node.2).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
+    (xs[n / 2], ys[n / 2])
+}
+
+/// Every node's normalised radius, recomputed from the wire coordinates.
+fn radii(map: &GraphMap) -> Vec<f32> {
+    let (cx, cy) = median_of(map);
+    let mut rmax = 0.0f32;
+    for node in &map.nodes {
+        rmax = rmax.max((node.1 - cx).hypot(node.2 - cy));
+    }
+    map.nodes
+        .iter()
+        .map(|node| {
+            let d = (node.1 - cx).hypot(node.2 - cy);
+            if d < 1e-6 || rmax < 1e-6 {
+                0.0
+            } else {
+                d / rmax
+            }
+        })
+        .collect()
+}
+
+/// Each node's equal-count band, recomputed from the normalised radii.
+fn bands_of(radius: &[f32]) -> Vec<usize> {
+    let n = radius.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| radius[a].total_cmp(&radius[b]).then(a.cmp(&b)));
+    let mut bands = vec![0usize; n];
+    for (rank, &index) in order.iter().enumerate() {
+        bands[index] = ((rank * BANDS) / n).min(BANDS - 1);
+    }
+    bands
 }
 
 #[wasm_bindgen_test]
-fn test_sphere_map_points_lie_on_the_unit_sphere() {
+fn test_flat_map_points_lie_within_the_unit_disc() {
     let mut points = Vec::new();
     for row in 0..64 {
         for col in 0..64 {
@@ -149,109 +157,51 @@ fn test_sphere_map_points_lie_on_the_unit_sphere() {
         }
     }
     let map = map_with(&points);
-    let scene = SphereMap::new(&map);
-    assert_eq!(scene.points.len(), 64 * 64);
-    for (index, point) in scene.points.iter().enumerate() {
-        let norm = (point.x * point.x + point.y * point.y + point.z * point.z).sqrt();
+    let flat = FlatMap::new(&map);
+    assert_eq!(flat.points.len(), 64 * 64);
+    for (index, point) in flat.points.iter().enumerate() {
+        let norm = point.u.hypot(point.v);
         assert!(
-            close(norm, 1.0, 1e-4),
-            "node {index} is off the unit sphere: norm {norm}"
+            norm <= 1.0 + 1e-4,
+            "node {index} is off the unit disc: hypot {norm}; the rmax-omitted mutant puts the rim at rmax"
         );
     }
 }
 
 #[wasm_bindgen_test]
-fn test_projection_matches_the_hand_computed_pixels() {
-    let scene = scene_of(vec![
-        equatorial(0.0),
-        equatorial(0.2 * PI),
-        equatorial(1.25),
-    ]);
-    let camera = camera();
-
-    let (sx, sy) = project(&scene, &camera, 0).expect("lambda 0 is in front");
-    assert!(
-        close(sx, 200.00, 0.01) && close(sy, 200.00, 0.01),
-        "lambda 0 -> ({sx}, {sy})"
-    );
-
-    let (sx, sy) = project(&scene, &camera, 1).expect("lambda 0.2pi is in front");
-    assert!(
-        close(sx, 288.42, 0.01) && close(sy, 200.00, 0.01),
-        "lambda 0.2pi -> ({sx}, {sy})"
-    );
-
-    let (sx, sy) = project(&scene, &camera, 2).expect("lambda 1.25 is in front");
-    assert!(
-        close(sx, 323.62, 0.01) && close(sy, 200.00, 0.01),
-        "lambda 1.25 -> ({sx}, {sy})"
-    );
-
-    // Yaw 60 deg on the lambda 0 node: x1 = sin 60, z1 = cos 60, k = 4/3.5.
-    let turned = Camera {
-        yaw: 60.0f32.to_radians(),
-        ..camera
+fn test_flat_projection_matches_the_hand_computed_pixels() {
+    let flat = FlatMap {
+        points: vec![
+            FlatPoint { u: 0.0, v: 0.0 },
+            FlatPoint { u: 0.5, v: 0.0 },
+            FlatPoint { u: 0.0, v: -0.5 },
+        ],
     };
-    let (sx, sy) = project(&scene, &turned, 0).expect("yaw 60 keeps it in front");
-    assert!(
-        close(sx, 318.77, 0.01) && close(sy, 200.00, 0.01),
-        "yaw 60 -> ({sx}, {sy})"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_projection_with_pitch_matches_the_hand_computed_pixel() {
-    // A direct scene point at latitude 0.2014: the camera's pitch term is the
-    // subject, so the map cannot supply it. p = (0, 0.2000412, 0.9797875),
-    // y2 = py·cosP − pz·sinP = −0.060363, z2 = 0.998177, k = 4/(4 − z2).
-    let scene = scene_of(vec![sphere_point(0.0, 0.2014)]);
-    let camera = stage_camera();
-    let (sx, sy) = project(&scene, &camera, 0).expect("the point is in front");
-    assert!(
-        close(sx, 646.00, 0.5) && close(sy, 478.27, 0.5),
-        "the point -> ({sx}, {sy}); the pitch-term-add mutant or the plus-screen-y mutant fails here"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_azimuthal_map_puts_the_median_node_at_the_stage_centre() {
-    // The 60-grid's coordinate median is (1500, 1380) — sorted x index 30 is
-    // column 5, sorted y index 30 is row 3 — so node 35 is the pole.
-    let scene = SphereMap::new(&grid_map(6, 10, 60.0));
-    let camera = stage_camera();
-    let (sx, sy) = project(&scene, &camera, 35).expect("the pole is in front");
-    assert!(
-        close(sx, 646.00, 0.5) && close(sy, 448.00, 0.5),
-        "node 35 -> ({sx}, {sy}); dropping the pitch pre-rotation puts it 128.41 px low"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_azimuthal_map_is_monotone_in_radius() {
-    // Nodes 35/45/55 share az = π/2 with map radii 0 / 60/349.857 / 120/349.857.
-    // Distance is measured from the stage centre (w/2, h/2), which is where the
-    // pole must land — measuring from `project(35)` would make d(35) ≡ 0 and let
-    // any map pass.
-    let scene = SphereMap::new(&grid_map(6, 10, 60.0));
-    let camera = stage_camera();
-    let (cx, cy) = (camera.w / 2.0, camera.h / 2.0);
-    let distance = |index: usize| {
-        let (sx, sy) = project(&scene, &camera, index).expect("a front node");
-        ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt()
+    let view = view();
+    let expect = |index: usize, x: f32, y: f32, why: &str| {
+        let (sx, sy) = project(&flat, &view, index)
+            .unwrap_or_else(|| panic!("{why}: missing, expected ({x}, {y})"));
+        assert!(
+            close(sx, x, 0.01) && close(sy, y, 0.01),
+            "{why}: ({sx}, {sy}) != ({x}, {y})"
+        );
     };
-    let (d35, d45, d55) = (distance(35), distance(45), distance(55));
-    assert!(d35 < 0.5, "the pole sits at the centre, got {d35}");
-    assert!(
-        d35 < d45 && d45 < d55,
-        "screen radius must grow with map radius: {d35} / {d45} / {d55}"
+    expect(0, 200.0, 200.0, "the centre");
+    expect(1, 260.0, 200.0, "u = 0.5 to the right");
+    expect(
+        2,
+        200.0,
+        260.0,
+        "v = −0.5 is downward; the h/2 + mutant gives 140",
     );
 }
 
 #[wasm_bindgen_test]
-fn test_azimuthal_map_hand_constants() {
-    // A 7-node ray through the median: rmax = 10, so r = |x| / 10 and az is 0
-    // or π. At r = 0.5, θ = π/3: offset = 120·sin θ·(4/(4 − cos θ)) = 118.769.
-    let scene = SphereMap::new(&map_with(&[
+fn test_flat_map_puts_the_median_node_at_the_stage_centre() {
+    // Eight nodes on a ray plus a far outlier. Sorted x is −10,−5,−3,0,3,5,10,1000,
+    // so xs[4] = 3 and ys[4] = 0: node 4 is the coordinate median and has r = 0.
+    // The mean would be x = 125 and would put node 4 off the centre.
+    let map = map_with(&[
         (-10.0, 0.0),
         (-5.0, 0.0),
         (-3.0, 0.0),
@@ -259,193 +209,243 @@ fn test_azimuthal_map_hand_constants() {
         (3.0, 0.0),
         (5.0, 0.0),
         (10.0, 0.0),
-    ]));
-    let camera = Camera {
-        pitch: PITCH,
-        ..camera()
+        (1000.0, 0.0),
+    ]);
+    let flat = FlatMap::new(&map);
+    let (sx, sy) = project(&flat, &view(), 4).expect("the median is in the disc");
+    assert!(
+        close(sx, 200.0, 0.5) && close(sy, 200.0, 0.5),
+        "node 4 -> ({sx}, {sy}); the mean-instead-of-median mutant moves it"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_hand_constants() {
+    // A 7-node ray through the median at y = 0: rmax = 10, so r = |x| / 10 and the
+    // band pass never runs (7 nodes). At scale 2.5, mount 120: node 5 (r 0.5) sits
+    // at 2.5·(200 + 60) = 650, node 4 (r 0.3) at 590, node 1 (az π, r 0.5) at 350.
+    let map = map_with(&[
+        (-10.0, 0.0),
+        (-5.0, 0.0),
+        (-3.0, 0.0),
+        (0.0, 0.0),
+        (3.0, 0.0),
+        (5.0, 0.0),
+        (10.0, 0.0),
+    ]);
+    let flat = FlatMap::new(&map);
+    let view = View {
+        scale: 2.5,
+        ..view()
     };
     let expect = |index: usize, sx: f32, sy: f32, why: &str| {
-        let (x, y) = project(&scene, &camera, index)
-            .unwrap_or_else(|| panic!("{why}: culled, expected ({sx}, {sy})"));
+        let (x, y) = project(&flat, &view, index)
+            .unwrap_or_else(|| panic!("{why}: missing, expected ({sx}, {sy})"));
         assert!(
             close(x, sx, 0.01) && close(y, sy, 0.01),
             "{why}: ({x}, {y}) != ({sx}, {sy})"
         );
     };
-    expect(3, 200.000, 200.000, "the median is the pole");
-    expect(4, 286.394, 200.000, "r = 0.3, az = 0");
-    expect(5, 318.769, 200.000, "r = 0.5, az = 0");
-    expect(1, 81.231, 200.000, "r = 0.5, az = π");
-    expect(2, 113.606, 200.000, "r = 0.3, az = π");
-    assert!(
-        project(&scene, &camera, 0).is_none(),
-        "r = 1 maps to the antipode and the horizon culls it"
-    );
-    assert!(
-        project(&scene, &camera, 6).is_none(),
-        "r = 1 maps to the antipode and the horizon culls it"
-    );
+    expect(3, 500.000, 500.000, "the median is the centre");
+    expect(5, 650.000, 500.000, "r = 0.5, az = 0");
+    expect(4, 590.000, 500.000, "r = 0.3, az = 0");
+    expect(1, 350.000, 500.000, "r = 0.5, az = π");
+    expect(2, 410.000, 500.000, "r = 0.3, az = π");
+    // The scale-omitted mutant yields 260.000 / 200.000 for node 5.
 }
 
 #[wasm_bindgen_test]
-fn test_perspective_k_definition() {
-    assert!(close(perspective_k(1.0), 1.33333, 1e-4));
-    assert!(close(perspective_k(0.25), 1.06667, 1e-4));
-    assert!(close(perspective_k(0.0), 1.0, 1e-6));
-    assert!(close(perspective_k(-0.5), 0.88889, 1e-4));
-}
-
-#[wasm_bindgen_test]
-fn test_horizon_cull_at_one_over_d() {
-    let camera = camera();
-    let frame_at = |z: f32| {
-        let scene = scene_of(vec![at_depth(z)]);
-        let map = map_nodes(1, 0, Vec::new());
-        let mut frame = Frame::default();
-        frame.build(
-            &map,
-            &scene,
-            &camera,
-            None,
-            web_ui::graph::Layer::Knn,
-            |_| Mark::Normal,
-        );
-        frame
-    };
-
-    let at_horizon = scene_of(vec![at_depth(HORIZON_Z)]);
-    assert!(
-        project(&at_horizon, &camera, 0).is_none(),
-        "a point exactly at z = 1/D is culled"
-    );
-    assert_eq!(
-        frame_at(HORIZON_Z).nodes.len(),
-        0,
-        "nothing is emitted at the horizon"
-    );
-
-    let above = scene_of(vec![at_depth(0.26)]);
-    assert!(
-        project(&above, &camera, 0).is_some(),
-        "z = 0.26 is in front"
-    );
-    assert_eq!(frame_at(0.26).nodes.len(), 1, "z = 0.26 is emitted");
-}
-
-#[wasm_bindgen_test]
-fn test_fade_alpha_is_monotone_above_the_horizon() {
-    let camera = camera();
-    let alpha_at = |z: f32| {
-        let scene = scene_of(vec![at_depth(z)]);
-        let map = map_nodes(1, 0, Vec::new());
-        let mut frame = Frame::default();
-        frame.build(
-            &map,
-            &scene,
-            &camera,
-            None,
-            web_ui::graph::Layer::Knn,
-            |_| Mark::Normal,
-        );
-        frame.nodes[0].alpha
-    };
-    assert!(close(alpha_at(0.26), 0.1667, 1e-3), "z = 0.26 alpha");
-    assert!(close(alpha_at(0.28), 0.5, 1e-3), "z = 0.28 alpha");
-    assert!(close(alpha_at(0.31), 1.0, 1e-3), "z = 0.31 alpha");
-    assert!(alpha_at(0.26) < alpha_at(0.28), "alpha ramps with depth");
-}
-
-#[wasm_bindgen_test]
-fn test_frame_paints_far_to_near() {
-    // Insertion is near-first: index 0 has z 0.90, index 1 has z 0.55.
-    let scene = scene_of(vec![at_depth(0.90), at_depth(0.55)]);
-    let map = map_nodes(2, 0, Vec::new());
-    let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
-    assert_eq!(frame.nodes.len(), 2);
-    assert_eq!(frame.nodes[0].index, 1, "the far node is painted first");
-    assert_eq!(frame.nodes[1].index, 0, "the near node is painted last");
-}
-
-#[wasm_bindgen_test]
-fn test_depth_sort_is_stable_for_equal_z() {
-    const LEVELS: [f32; 3] = [0.26, 0.28, 0.30];
-    let points: Vec<ScenePoint> = (0..300).map(|index| at_depth(LEVELS[index % 3])).collect();
-    let scene = scene_of(points);
-    let map = map_nodes(300, 0, Vec::new());
-    let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
-    assert_eq!(frame.nodes.len(), 300);
-    // Equal z groups are contiguous and index-ascending (a stable sort).
-    for pair in frame.nodes.windows(2) {
-        if close(pair[0].alpha, pair[1].alpha, 1e-6) {
-            assert!(
-                pair[0].index < pair[1].index,
-                "equal-depth tie reordered: {} then {}",
-                pair[0].index,
-                pair[1].index
-            );
+fn test_flat_map_bands_are_evenly_spread() {
+    // 1,200 nodes = 8 bands × 150, every band at least BAND_MIN, so the pass runs
+    // in all eight. Each band then holds 150 uniform angles over 144 2.5° sectors,
+    // so no sector is empty; a skipped pass leaves band 7 with 82 empty sectors.
+    let map = grid_map(30, 40, 1.0);
+    let flat = FlatMap::new(&map);
+    let radius = radii(&map);
+    assert_eq!(flat.points.len(), 1200);
+    let bands = bands_of(&radius);
+    let mut counts = [0usize; BANDS];
+    for band in &bands {
+        counts[*band] += 1;
+    }
+    for (band, count) in counts.iter().enumerate() {
+        assert!(*count >= BAND_MIN, "band {band} holds only {count} nodes");
+    }
+    for band in 0..BANDS {
+        // The pass rewrites only rho > 0 nodes' angles meaningfully; a node at
+        // the exact centre (rho = 0) paints at the centre whatever angle it was
+        // assigned, so it cannot fill a wedge and is excluded. What remains must
+        // span the circle with no bald wedge: the largest gap between consecutive
+        // members (cyclically) stays under 3 sectors (7.5°). A skipped pass
+        // leaves band 7 with a gap near 82 sectors — 200° of bare rim.
+        let mut angles: Vec<f32> = (0..flat.points.len())
+            .filter(|&index| bands[index] == band && radius[index] >= 1e-6)
+            .map(|index| flat.points[index].v.atan2(flat.points[index].u))
+            .collect();
+        angles.sort_by(|a, b| a.total_cmp(b));
+        let m = angles.len();
+        assert!(m > 0, "band {band} has no renderable nodes");
+        let mut worst = 0.0f32;
+        for k in 0..m {
+            let next = if k + 1 < m {
+                angles[k + 1]
+            } else {
+                angles[0] + TAU
+            };
+            worst = worst.max(next - angles[k]);
         }
+        assert!(
+            worst <= 3.0 * TAU / 144.0,
+            "band {band} leaves a {:.1}° bald wedge; the skip-pass mutant leaves whole sectors",
+            worst.to_degrees()
+        );
     }
 }
 
 #[wasm_bindgen_test]
-fn test_frame_filter_gates_the_pick() {
-    // Two nearly overlapping nodes: index 0 far (project 0), index 1 near
-    // (project 1). Pick at their midpoint is a screen tie, so the nearer depth
-    // wins — unless the near node is filtered out first.
-    let scene = scene_of(vec![sphere_point(0.25, 0.0), sphere_point(0.20, 0.0)]);
-    let camera = camera();
-    let a = project(&scene, &camera, 0).expect("far node is in front");
-    let b = project(&scene, &camera, 1).expect("near node is in front");
-    let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+fn test_flat_map_small_bands_keep_true_angles() {
+    // 60 nodes: every band holds 7 or 8 nodes, below BAND_MIN, so no angle moves.
+    let map = grid_map(6, 10, 60.0);
+    let flat = FlatMap::new(&map);
+    let radius = radii(&map);
+    let bands = bands_of(&radius);
+    let mut counts = [0usize; BANDS];
+    for band in &bands {
+        counts[*band] += 1;
+    }
+    for (band, count) in counts.iter().enumerate() {
+        assert!(
+            *count < BAND_MIN,
+            "band {band} holds {count}, at or above BAND_MIN"
+        );
+    }
+    let (cx, cy) = median_of(&map);
+    for (index, point) in flat.points.iter().enumerate() {
+        if radius[index] < 1e-6 {
+            continue;
+        }
+        let expected = (map.nodes[index].2 - cy).atan2(map.nodes[index].1 - cx);
+        let angle = point.v.atan2(point.u);
+        // Compare modulo 2π: a node on the −x axis is −π or +π, one angle.
+        let drift = (angle - expected + PI).rem_euclid(TAU) - PI;
+        assert!(
+            drift.abs() <= 1e-4,
+            "node {index} angle {angle} != atan2 {expected}; the below-BAND_MIN pass mutant moves it"
+        );
+    }
+}
 
-    let mut map = map_nodes(1, 0, Vec::new());
-    map.nodes.push(map.nodes[0].clone());
+#[wasm_bindgen_test]
+fn test_flat_map_band_pass_preserves_radius() {
+    // The pass rewrites angles only. On the 40×30 grid 1,199 of 1,200 nodes have
+    // r < 1, so the (u, v) = (cos θ, sin θ) mutant (every node on the rim) reds
+    // across the disc, not just at the boundary.
+    let map = grid_map(30, 40, 1.0);
+    let flat = FlatMap::new(&map);
+    let radius = radii(&map);
+    let mut below = 0;
+    for (index, point) in flat.points.iter().enumerate() {
+        let norm = point.u.hypot(point.v);
+        assert!(
+            close(norm, radius[index], 1e-5),
+            "node {index} hypot {norm} != r {}; the rho-dropped mutant puts it at 1",
+            radius[index]
+        );
+        if radius[index] < 1.0 {
+            below += 1;
+        }
+    }
+    assert!(
+        below >= 1196,
+        "only {below} nodes have r < 1; the fixture must red the rim mutant widely"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_is_deterministic() {
+    let map = grid_map(6, 10, 60.0);
+    let first = FlatMap::new(&map);
+    let second = FlatMap::new(&map);
+    assert_eq!(
+        first.points, second.points,
+        "two builds of one map must be byte-identical"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_is_filter_invariant() {
+    // The pass-6 fixture: the 60-grid (project 0) plus 30 project-1 nodes at x
+    // 1100. The extras move the median (1500 → 1320) and rmax (349.9 → 456.9), so
+    // a per-filter rebuild would put node 35 back at (646, 448) — 148.24 px away.
+    let mut map = grid_map(6, 10, 60.0);
+    for index in 0..30 {
+        map.nodes.push((
+            format!("mem-far-{index}"),
+            1100.0,
+            1380.0,
+            1usize,
+            0usize,
+            0u8,
+            16u32,
+            String::new(),
+        ));
+    }
+    let flat = FlatMap::new(&map);
+    let view = stage_view();
+    let (x, y) = project(&flat, &view, 35).expect("node 35 is in the disc");
+    assert!(
+        close(x, 794.24, 0.05) && close(y, 448.0, 0.05),
+        "node 35 -> ({x}, {y}); the whole-map median gives 794.24"
+    );
+    assert!(
+        close(x - 646.0, 148.24, 0.05),
+        "the per-filter median would move node 35 by 148.24 px, got {}",
+        x - 646.0
+    );
+
+    let position = |filter: Option<usize>| {
+        let mut frame = Frame::default();
+        frame.build(&map, &flat, &view, filter, Layer::Knn, |_| Mark::Normal);
+        frame
+            .nodes
+            .iter()
+            .find(|node| node.index == 35)
+            .map(|node| (node.x, node.y))
+    };
+    assert_eq!(
+        position(Some(0)),
+        position(None),
+        "the project filter must not rebuild the map"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_frame_filter_gates_the_pick() {
+    // Two nodes 1.2 px apart: index 0 is project 0, index 1 is project 1. A pick
+    // at index 1's own pixel returns 1 unfiltered; with project 0 kept, the
+    // filtered frame must return 0.
+    let mut map = map_nodes(2, 0, Vec::new());
     map.nodes[1].3 = 1;
+    let flat = FlatMap {
+        points: vec![FlatPoint { u: 0.0, v: 0.0 }, FlatPoint { u: 0.01, v: 0.0 }],
+    };
+    let view = view();
+    let (bx, by) = project(&flat, &view, 1).expect("node 1 is in the disc");
 
     let mut filtered = Frame::default();
-    filtered.build(
-        &map,
-        &scene,
-        &camera,
-        Some(0),
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
+    filtered.build(&map, &flat, &view, Some(0), Layer::Knn, |_| Mark::Normal);
     assert_eq!(
-        pick_frame(&filtered, mid.0, mid.1, PICK_RADIUS),
+        pick_frame(&filtered, bx, by, PICK_RADIUS),
         Some(0),
-        "the filtered-out near node must not be pickable"
+        "the filtered-out node 1 must not be pickable; the pick-ignores-filter mutant returns 1"
     );
 
     let mut unfiltered = Frame::default();
-    unfiltered.build(
-        &map,
-        &scene,
-        &camera,
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
+    unfiltered.build(&map, &flat, &view, None, Layer::Knn, |_| Mark::Normal);
     assert_eq!(
-        pick_frame(&unfiltered, mid.0, mid.1, PICK_RADIUS),
+        pick_frame(&unfiltered, bx, by, PICK_RADIUS),
         Some(1),
-        "without the filter the screen tie goes to the nearer depth"
+        "without the filter the pick returns node 1"
     );
 }
 
@@ -455,39 +455,36 @@ fn test_pick_returns_the_nearest_screen_node_within_the_radius() {
     frame.w = 400;
     frame.h = 400;
     frame.nodes.push(NodeVertex {
-        x: 220.0,
+        x: 206.0,
         y: 200.0,
         r: 6.0,
-        alpha: 1.0,
         index: 0,
         mark: Mark::Normal,
     });
     frame.nodes.push(NodeVertex {
-        x: 205.0,
+        x: 202.0,
         y: 200.0,
         r: 6.0,
-        alpha: 1.0,
         index: 1,
         mark: Mark::Normal,
     });
     assert_eq!(
         pick_frame(&frame, 200.0, 200.0, PICK_RADIUS),
         Some(1),
-        "the 5 px node wins over the 20 px one"
+        "both are inside 8 px; the 2 px node wins over the 6 px one (the first-within mutant returns 0)"
     );
     assert_eq!(pick_frame(&frame, 0.0, 0.0, PICK_RADIUS), None);
 }
 
 #[wasm_bindgen_test]
-fn test_pick_ties_go_to_the_nearer_depth() {
-    // Two nodes on one pixel. Far is painted first, near last; the tie must
-    // resolve to the later (nearer) buffer entry.
+fn test_pick_ties_go_to_the_later_entry() {
+    // Two nodes on one pixel, indices 0 then 1. The draw is index-ascending, so
+    // the later entry is the mark painted on top and owns the 5.89 % overplot.
     let mut frame = Frame::default();
     frame.nodes.push(NodeVertex {
         x: 200.0,
         y: 200.0,
         r: 6.0,
-        alpha: 1.0,
         index: 0,
         mark: Mark::Normal,
     });
@@ -495,100 +492,64 @@ fn test_pick_ties_go_to_the_nearer_depth() {
         x: 200.0,
         y: 200.0,
         r: 6.0,
-        alpha: 1.0,
         index: 1,
         mark: Mark::Normal,
     });
-    assert_eq!(pick_frame(&frame, 200.0, 200.0, PICK_RADIUS), Some(1));
-}
-
-#[wasm_bindgen_test]
-fn test_unproject_inverts_the_projection_at_every_yaw() {
-    // 16×16 lattice, step 20: median (1360, 1360) (index 128 of 256), rmax =
-    // hypot(160, 160) = 226.274 (corner (1200, 1200)), so the horizon sits at
-    // r = 0.6124 → 138.6 world units. Measured visible counts: 145/109/36/94 at
-    // yaw 0/90/180/270 (256 nodes) — the 36 at yaw 180 still clears the `> 20`
-    // guard the 6×10 grid failed (8/60 there).
-    let scene = SphereMap::new(&grid_map(16, 16, 20.0));
-    for yaw in [0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2, TAU] {
-        let camera = Camera {
-            yaw,
-            ..stage_camera()
-        };
-        let mut projected = 0;
-        for (index, point) in scene.points.iter().enumerate() {
-            let Some((sx, sy)) = project(&scene, &camera, index) else {
-                continue;
-            };
-            projected += 1;
-            let back = unproject(&camera, sx, sy).expect("a projected point unprojects");
-            let drift = ((back.x - point.x).powi(2)
-                + (back.y - point.y).powi(2)
-                + (back.z - point.z).powi(2))
-            .sqrt();
-            assert!(drift <= 1e-3, "yaw {yaw} node {index} drifted {drift}");
-        }
-        assert!(projected > 20, "yaw {yaw} only projected {projected} nodes");
-    }
+    assert_eq!(
+        pick_frame(&frame, 200.0, 200.0, PICK_RADIUS),
+        Some(1),
+        "the earlier-entry mutant returns 0"
+    );
 }
 
 #[wasm_bindgen_test]
 fn test_zoom_about_keeps_the_node_under_the_cursor() {
-    let camera = camera();
+    let view = view();
     let cursor = (300.0, 200.0);
-    let before = unproject(&camera, cursor.0, cursor.1).expect("inside the silhouette");
-    let zoomed = zoom_about(camera, cursor, 1.197);
+    // A single node whose base pixel is exactly the cursor: u = (300 − 200)/120.
+    let flat = FlatMap {
+        points: vec![FlatPoint {
+            u: 5.0 / 6.0,
+            v: 0.0,
+        }],
+    };
+    let before = project(&flat, &view, 0).expect("the node is in the view");
+    assert!(close(before.0, cursor.0, 1e-3) && close(before.1, cursor.1, 1e-3));
+
+    let zoomed = zoom_about(view, cursor, 1.197);
     assert!(
-        close(zoomed.zoom, 1.197, 1e-5),
-        "zoom = 1.197, got {}",
-        zoomed.zoom
+        close(zoomed.scale, 1.197, 1e-5),
+        "scale = 1.197, got {}",
+        zoomed.scale
     );
-    let scene = scene_of(vec![before]);
-    let (sx, sy) = project(&scene, &zoomed, 0).expect("the anchor stays in front");
+    let (sx, sy) = project(&flat, &zoomed, 0).expect("the anchor stays in the view");
+    let drift = (sx - cursor.0).hypot(sy - cursor.1);
     assert!(
-        close(sx, cursor.0, 0.5) && close(sy, cursor.1, 0.5),
-        "the anchored point drifted to ({sx}, {sy}); the affine zoom drifts 19.7 px"
+        drift <= 0.5,
+        "the anchored node drifted {drift} px; the offset-not-updated mutant moves it tens of px"
     );
 }
 
 #[wasm_bindgen_test]
 fn test_zoom_about_clamps_and_keeps_the_anchor() {
-    let camera = camera();
+    let view = view();
     let cursor = (300.0, 200.0);
-    let before = unproject(&camera, cursor.0, cursor.1).expect("inside the silhouette");
-    let zoomed = zoom_about(camera, cursor, 1000.0);
+    let flat = FlatMap {
+        points: vec![FlatPoint {
+            u: 5.0 / 6.0,
+            v: 0.0,
+        }],
+    };
+    let zoomed = zoom_about(view, cursor, 1000.0);
     assert!(
-        close(zoomed.zoom, 40.0, 1e-5),
-        "zoom clamps at 40, got {}",
-        zoomed.zoom
+        close(zoomed.scale, 40.0, 1e-5),
+        "scale clamps at 40, got {}",
+        zoomed.scale
     );
-    let scene = scene_of(vec![before]);
-    let (sx, sy) = project(&scene, &zoomed, 0).expect("the anchor stays in front");
+    let (sx, sy) = project(&flat, &zoomed, 0).expect("the anchor stays in the view");
     assert!(
         close(sx, cursor.0, 0.5) && close(sy, cursor.1, 0.5),
-        "anchor drifted"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_zoom_about_outside_the_silhouette_zooms_about_the_centre() {
-    let camera = camera();
-    let corner = (399.0, 1.0);
-    assert!(
-        unproject(&camera, corner.0, corner.1).is_none(),
-        "the top-right corner is outside the sphere"
-    );
-    let zoomed = zoom_about(camera, corner, 1.2);
-    assert!(
-        close(zoomed.zoom, 1.2, 1e-5),
-        "zoom = 1.2, got {}",
-        zoomed.zoom
-    );
-    assert!(
-        close(zoomed.tx, 0.0, 0.5) && close(zoomed.ty, 0.0, 0.5),
-        "the centre anchor must not pan: tx {} ty {}",
-        zoomed.tx,
-        zoomed.ty
+        "the anchor drifted to ({sx}, {sy})"
     );
 }
 
@@ -602,17 +563,10 @@ fn test_empty_payload_draws_and_picks_nothing() {
         edges: Vec::new(),
         tag_edges: Vec::new(),
     };
-    let scene = SphereMap::new(&map);
-    assert!(scene.points.is_empty());
+    let flat = FlatMap::new(&map);
+    assert!(flat.points.is_empty());
     let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
+    frame.build(&map, &flat, &view(), None, Layer::Knn, |_| Mark::Normal);
     assert_eq!(frame.nodes.len(), 0);
     assert_eq!(frame.edges.len(), 0);
     assert_eq!(pick_frame(&frame, 200.0, 200.0, PICK_RADIUS), None);
@@ -620,59 +574,42 @@ fn test_empty_payload_draws_and_picks_nothing() {
 
 #[wasm_bindgen_test]
 fn test_degenerate_extent_does_not_divide_by_zero() {
-    let single = SphereMap::new(&map_with(&[(5.0, 5.0)]));
+    let single = FlatMap::new(&map_with(&[(5.0, 5.0)]));
     assert_eq!(single.points.len(), 1);
-    assert_finite_unit(&single.points);
+    assert_zero_radius(&single.points);
 
-    let stacked = SphereMap::new(&map_with(&vec![(5.0, 5.0); 40]));
+    let stacked = FlatMap::new(&map_with(&vec![(5.0, 5.0); 40]));
     assert_eq!(stacked.points.len(), 40);
-    assert_finite_unit(&stacked.points);
+    assert_zero_radius(&stacked.points);
 }
 
-fn assert_finite_unit(points: &[ScenePoint]) {
+fn assert_zero_radius(points: &[FlatPoint]) {
     for point in points {
         assert!(
-            point.x.is_finite() && point.y.is_finite() && point.z.is_finite(),
+            point.u.is_finite() && point.v.is_finite(),
             "non-finite point {point:?}"
         );
-        let norm = (point.x * point.x + point.y * point.y + point.z * point.z).sqrt();
-        assert!(close(norm, 1.0, 1e-4), "norm {norm}");
+        assert!(
+            close(point.u.hypot(point.v), 0.0, 1e-6),
+            "a zero extent must map every node to rho = 0, got {point:?}"
+        );
     }
 }
 
 #[wasm_bindgen_test]
 fn test_frame_reuses_its_buffers_across_rebuilds() {
-    let points: Vec<ScenePoint> = (0..60)
-        .map(|index| equatorial(index as f32 * 0.01))
-        .collect();
-    let scene = scene_of(points);
-    let map = map_nodes(60, 0, Vec::new());
+    let map = grid_map(6, 10, 60.0);
+    let flat = FlatMap::new(&map);
     let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
+    frame.build(&map, &flat, &view(), None, Layer::Knn, |_| Mark::Normal);
     assert_eq!(frame.nodes.len(), 60);
     let capacity = frame.nodes.capacity();
 
-    let small_scene = scene_of(
-        (0..10)
-            .map(|index| equatorial(index as f32 * 0.01))
-            .collect(),
-    );
-    let small_map = map_nodes(10, 0, Vec::new());
-    frame.build(
-        &small_map,
-        &small_scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
+    let small = grid_map(2, 5, 60.0);
+    let small_flat = FlatMap::new(&small);
+    frame.build(&small, &small_flat, &view(), None, Layer::Knn, |_| {
+        Mark::Normal
+    });
     assert_eq!(frame.nodes.len(), 10);
     assert_eq!(
         frame.nodes.capacity(),
@@ -682,50 +619,36 @@ fn test_frame_reuses_its_buffers_across_rebuilds() {
 }
 
 #[wasm_bindgen_test]
-fn test_frame_draws_only_front_front_edges() {
-    // 0,1 front; 2,3 culled. Edges: front-front, front-back, back-back.
-    let scene = scene_of(vec![
-        at_depth(0.8),
-        at_depth(0.7),
-        at_depth(-0.5),
-        at_depth(-0.6),
-    ]);
-    let map = map_nodes(4, 0, vec![0, 1, 0, 2, 2, 3]);
+fn test_frame_emits_edges_between_kept_nodes() {
+    // Four nodes, three edges: kept-kept, kept-filtered, filtered-kept.
+    let mut map = map_nodes(4, 0, vec![0, 1, 0, 2, 2, 3]);
+    map.nodes[2].3 = 1;
+    let flat = FlatMap::new(&map);
     let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
+    frame.build(&map, &flat, &view(), Some(0), Layer::Knn, |_| Mark::Normal);
+    assert_eq!(
+        frame.edges.len(),
+        1,
+        "only the kept-kept edge is emitted; the filter-ignored mutant emits all three"
     );
-    assert_eq!(frame.edges.len(), 1, "only the front-front edge is emitted");
 }
 
 #[wasm_bindgen_test]
 fn test_frame_carries_dpr_and_device_size() {
-    let scene = scene_of(vec![equatorial(0.0)]);
     let map = map_nodes(1, 0, Vec::new());
-    let camera = Camera {
+    let flat = FlatMap::new(&map);
+    let view = View {
         w: 800.0,
         h: 600.0,
         dpr: 2.0,
         mount: 240.0,
-        ..camera()
+        ..view()
     };
     let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera,
-        None,
-        web_ui::graph::Layer::Knn,
-        |_| Mark::Normal,
-    );
+    frame.build(&map, &flat, &view, None, Layer::Knn, |_| Mark::Normal);
     assert_eq!((frame.w, frame.h), (1600, 1200));
     assert!(close(frame.dpr, 2.0, 1e-6));
-    let (sx, _) = project(&scene, &camera, 0).expect("centre node");
+    let (sx, _) = project(&flat, &view, 0).expect("centre node");
     assert!(
         close(frame.nodes[0].x, sx, 1e-4),
         "vertex x stays CSS px: {} vs {sx}",
@@ -735,21 +658,15 @@ fn test_frame_carries_dpr_and_device_size() {
 
 #[wasm_bindgen_test]
 fn test_mount_for_is_two_fifths_of_the_short_side() {
-    assert!(close(Camera::mount_for(1292.0, 896.0), 376.32, 1e-3));
-    assert!(close(Camera::mount_for(800.0, 100.0), 42.0, 1e-3));
-    assert_eq!(Camera::mount_for(0.0, 0.0), 0.0);
+    assert!(close(View::mount_for(1292.0, 896.0), 376.32, 1e-3));
+    assert!(close(View::mount_for(800.0, 100.0), 42.0, 1e-3));
+    assert_eq!(View::mount_for(0.0, 0.0), 0.0);
 }
 
 #[wasm_bindgen_test]
 fn test_frame_marks_the_state_for_the_ring() {
-    let scene = scene_of(vec![
-        at_depth(0.9),
-        at_depth(0.8),
-        at_depth(0.7),
-        at_depth(0.6),
-        at_depth(0.5),
-    ]);
     let map = map_nodes(5, 0, Vec::new());
+    let flat = FlatMap::new(&map);
     let marks = [
         Mark::Normal,
         Mark::Hovered,
@@ -758,14 +675,9 @@ fn test_frame_marks_the_state_for_the_ring() {
         Mark::Pinned,
     ];
     let mut frame = Frame::default();
-    frame.build(
-        &map,
-        &scene,
-        &camera(),
-        None,
-        web_ui::graph::Layer::Knn,
-        |index| marks[index as usize],
-    );
+    frame.build(&map, &flat, &view(), None, Layer::Knn, |index| {
+        marks[index as usize]
+    });
     for (expected, node) in marks.iter().zip(0u32..) {
         let vertex = frame
             .nodes

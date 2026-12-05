@@ -1,15 +1,13 @@
-//! The pure sphere scene the graph renders through.
+//! The pure flat graph scene the graph renders through.
 //!
-//! Every memory is mapped once onto a unit sphere (Lambert azimuthal equal-area
-//! about the layout's coordinate median, pre-rotated by the camera pitch),
-//! projected each frame through a fixed pinhole camera, culled at
-//! the horizon, painter-sorted far→near, and drawn by a Canvas2D adapter (and,
-//! when the platform has one, a pass-through WebGL2 adapter) over this same
-//! `Frame`. None of this touches the DOM: the maths is pinned by hand constants.
+//! Every memory is mapped once onto a unit disc: the layout's coordinate median
+//! at the centre, each node's radius normalised by the farthest node, then each
+//! radial band's angles rank-normalised so no radius is bald. Pan and zoom are a
+//! screen-space affine, and this scene paints the same `Frame` the pick reads.
+//! None of this touches the DOM: the maths is pinned by hand constants.
 //!
-//! Conventions are frozen: pitch subtracts (`y2 = y·cosP − z1·sinP`) and screen
-//! y is `h/2 − …`. The camera sits at `z = CAMERA_DISTANCE` looking down −z, so
-//! `perspective_k(z) = D/(D − z)`.
+//! Conventions are frozen: screen y is `h/2 − …`, and a mark's radius is
+//! `2 + min(sqrt(degree), 6)`.
 
 use std::f32::consts::{PI, TAU};
 
@@ -17,41 +15,34 @@ use web_sys::CanvasRenderingContext2d;
 
 use crate::graph::{GraphMap, Layer, clamp_scale, keeps_node};
 
-/// The camera's fixed pitch, 15 degrees, radians.
-pub const PITCH: f32 = 0.261_799_4;
-/// Yaw gain per CSS px of a plain drag: 0.125 degrees.
-pub const YAW_PER_PX: f32 = 0.002_181_661_5;
-/// Sphere radius as a fraction of the stage's short side.
+/// The disc radius as a fraction of the stage's short side.
 pub const MOUNT_FRAC: f32 = 0.42;
-/// Camera distance in sphere radii; the sphere radius is 1.
-pub const CAMERA_DISTANCE: f32 = 4.0;
-/// The self-occlusion boundary: `1 / CAMERA_DISTANCE`.
-pub const HORIZON_Z: f32 = 0.25;
-/// The alpha ramp band above the horizon.
-pub const FADE_Z: f32 = 0.06;
 /// The pick radius, CSS px.
 pub const PICK_RADIUS: f32 = 8.0;
 /// The accent ring's gap above the drawn fill radius, CSS px.
 pub const RING_GAP: f32 = 1.5;
+/// Equal-count radial bands.
+pub const BANDS: usize = 8;
+/// A band smaller than this cannot fill every sector, so it keeps its angles.
+pub const BAND_MIN: usize = 144;
 
-/// One point on the unit sphere, before any camera rotation.
+/// One node on the unit disc, by index, before the view transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScenePoint {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
+pub struct FlatPoint {
+    pub u: f32,
+    pub v: f32,
 }
 
-/// The whole map on the unit sphere, one point per node, by node index.
+/// The whole map on the unit disc, one point per node, by node index.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SphereMap {
-    pub points: Vec<ScenePoint>,
+pub struct FlatMap {
+    pub points: Vec<FlatPoint>,
 }
 
-impl SphereMap {
-    /// Map every node once: Lambert azimuthal equal-area about the layout's
-    /// coordinate median, so the median node is the front pole; the pole is
-    /// pre-rotated by `−PITCH` to face the camera at rest.
+impl FlatMap {
+    /// Map every node once: the coordinate median at the centre, `r` normalised
+    /// by the farthest node, then the equal-count band pass replaces each
+    /// sufficiently populated band's angles with its rank's uniform angle.
     pub fn new(map: &GraphMap) -> Self {
         let n = map.nodes.len();
         if n == 0 {
@@ -64,37 +55,72 @@ impl SphereMap {
         let (cx, cy) = (xs[n / 2], ys[n / 2]);
         let mut rmax = 0.0f32;
         for node in &map.nodes {
-            rmax = rmax.max((node.1 - cx).hypot(node.2 - cy));
+            let d = (node.1 - cx).hypot(node.2 - cy);
+            if d.is_finite() {
+                rmax = rmax.max(d);
+            }
         }
-        let (sin_p, cos_p) = PITCH.sin_cos();
-        let mut points = Vec::with_capacity(n);
+
+        let mut radius = Vec::with_capacity(n);
+        let mut angle = Vec::with_capacity(n);
         for node in &map.nodes {
             let (dx, dy) = (node.1 - cx, node.2 - cy);
-            let r = if rmax < 1e-6 {
+            let d = dx.hypot(dy);
+            radius.push(if !d.is_finite() || d < 1e-6 || rmax < 1e-6 {
                 0.0
             } else {
-                (dx.hypot(dy) / rmax).min(1.0)
-            };
-            let (sin_t, cos_t) = (2.0 * r.asin()).sin_cos();
-            let (sin_a, cos_a) = dy.atan2(dx).sin_cos();
-            let (qx, qy, qz) = (sin_t * cos_a, sin_t * sin_a, cos_t);
-            points.push(ScenePoint {
-                x: qx,
-                y: qy * cos_p + qz * sin_p,
-                z: -qy * sin_p + qz * cos_p,
+                d / rmax
             });
+            angle.push(if d.is_finite() { dy.atan2(dx) } else { 0.0 });
         }
+
+        // Equal-count bands: rank by (r, index), then split. Bound by both, so
+        // there is no comparator hole.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| radius[a].total_cmp(&radius[b]).then(a.cmp(&b)));
+        let mut bands: Vec<Vec<usize>> = vec![Vec::new(); BANDS];
+        for (rank, &index) in order.iter().enumerate() {
+            let band = ((rank * BANDS) / n).min(BANDS - 1);
+            bands[band].push(index);
+        }
+
+        // Per band, sort by (raw angle, r, index) and hand out uniform angles.
+        for band in &bands {
+            let m = band.len();
+            if m < BAND_MIN {
+                continue;
+            }
+            let mut sorted = band.clone();
+            sorted.sort_by(|&a, &b| {
+                angle[a]
+                    .total_cmp(&angle[b])
+                    .then(radius[a].total_cmp(&radius[b]))
+                    .then(a.cmp(&b))
+            });
+            for (k, &index) in sorted.iter().enumerate() {
+                angle[index] = -PI + TAU * (k as f32 + 0.5) / m as f32;
+            }
+        }
+
+        let points = (0..n)
+            .map(|index| {
+                let rho = radius[index];
+                let (sin, cos) = angle[index].sin_cos();
+                FlatPoint {
+                    u: rho * cos,
+                    v: rho * sin,
+                }
+            })
+            .collect();
         Self { points }
     }
 }
 
-/// The fixed pinhole camera plus the stage box it draws into.
+/// The screen-space affine plus the stage box it draws into.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Camera {
-    pub yaw: f32,
-    pub pitch: f32,
+pub struct View {
     pub mount: f32,
-    pub zoom: f32,
+    pub scale: f32,
     pub tx: f32,
     pub ty: f32,
     pub w: f32,
@@ -102,8 +128,8 @@ pub struct Camera {
     pub dpr: f32,
 }
 
-impl Camera {
-    /// The sphere radius for a stage: `MOUNT_FRAC · min(w, h)`, or 0 for an
+impl View {
+    /// The disc radius for a stage: `MOUNT_FRAC · min(w, h)`, or 0 for an
     /// unusable box so nothing is drawn against a zero.
     pub fn mount_for(w: f32, h: f32) -> f32 {
         if w <= 1.0 || h <= 1.0 {
@@ -123,13 +149,12 @@ pub enum Mark {
     Pinned,
 }
 
-/// One node in the painted buffer, CSS px, far→near order.
+/// One node in the painted buffer, CSS px, index-ascending order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NodeVertex {
     pub x: f32,
     pub y: f32,
     pub r: f32,
-    pub alpha: f32,
     pub index: u32,
     pub mark: Mark,
 }
@@ -143,10 +168,10 @@ pub struct EdgeVertex {
     pub by: f32,
 }
 
-/// One painted frame. Canvas2D and WebGL2 are both thin adapters over this.
+/// One painted frame. The drawer and the pick are both thin reads over this.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
-    /// CSS px, far→near paint order.
+    /// CSS px, index-ascending paint order.
     pub nodes: Vec<NodeVertex>,
     /// CSS px endpoints.
     pub edges: Vec<EdgeVertex>,
@@ -155,7 +180,6 @@ pub struct Frame {
     pub h: u32,
     /// Device px per CSS px.
     pub dpr: f32,
-    scratch: Vec<(f32, NodeVertex)>,
     accepted: Vec<bool>,
 }
 
@@ -167,67 +191,50 @@ impl Default for Frame {
             w: 0,
             h: 0,
             dpr: 1.0,
-            scratch: Vec::new(),
             accepted: Vec::new(),
         }
     }
 }
 
 impl Frame {
-    /// Rebuild this frame from the map and camera. The node and scratch buffers
-    /// are reused; `nodes` is far→near with exact, stable depth order.
+    /// Rebuild this frame from the map and view. The node and edge buffers are
+    /// reused; `nodes` is index-ascending, so the later entry of a drawn tie is
+    /// the mark painted on top.
     pub fn build(
         &mut self,
         map: &GraphMap,
-        scene: &SphereMap,
-        camera: &Camera,
+        flat: &FlatMap,
+        view: &View,
         filter: Option<usize>,
         layer: Layer,
         mark_of: impl Fn(u32) -> Mark,
     ) {
         self.nodes.clear();
         self.edges.clear();
-        self.scratch.clear();
         self.accepted.clear();
         self.accepted.resize(map.nodes.len(), false);
 
-        for i in 0..map.nodes.len() {
-            if !keeps_node(map, filter, i) {
+        for index in 0..map.nodes.len() {
+            if !keeps_node(map, filter, index) {
                 continue;
             }
-            let Some(point) = scene.points.get(i) else {
+            let Some((x, y)) = project(flat, view, index) else {
                 continue;
             };
-            let Some((x, y, z2)) = project_raw(point, camera) else {
-                continue;
-            };
-            if z2 <= HORIZON_Z {
-                continue;
-            }
-            let degree = map.nodes[i].6 as f32;
-            let r = (2.0 + degree.sqrt().min(6.0)) * perspective_k(z2);
-            if !x.is_finite() || !y.is_finite() || !r.is_finite() {
+            let degree = map.nodes[index].6 as f32;
+            let r = 2.0 + degree.sqrt().min(6.0);
+            if !r.is_finite() {
                 continue;
             }
-            let alpha = ((z2 - HORIZON_Z) / FADE_Z).clamp(0.0, 1.0);
-            self.accepted[i] = true;
-            self.scratch.push((
-                z2,
-                NodeVertex {
-                    x,
-                    y,
-                    r,
-                    alpha,
-                    index: i as u32,
-                    mark: mark_of(i as u32),
-                },
-            ));
+            self.accepted[index] = true;
+            self.nodes.push(NodeVertex {
+                x,
+                y,
+                r,
+                index: index as u32,
+                mark: mark_of(index as u32),
+            });
         }
-
-        // Exact, stable far→near. Equal z keeps insertion (index-ascending) order.
-        self.scratch.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.nodes
-            .extend(self.scratch.drain(..).map(|(_, vertex)| vertex));
 
         let edges = match layer {
             Layer::Knn => map.edges.as_slice(),
@@ -241,8 +248,7 @@ impl Frame {
             if !self.accepted[a] || !self.accepted[b] {
                 continue;
             }
-            let (Some(pa), Some(pb)) = (project(scene, camera, a), project(scene, camera, b))
-            else {
+            let (Some(pa), Some(pb)) = (project(flat, view, a), project(flat, view, b)) else {
                 continue;
             };
             self.edges.push(EdgeVertex {
@@ -253,15 +259,10 @@ impl Frame {
             });
         }
 
-        self.w = (camera.w * camera.dpr).round() as u32;
-        self.h = (camera.h * camera.dpr).round() as u32;
-        self.dpr = camera.dpr;
+        self.w = (view.w * view.dpr).round() as u32;
+        self.h = (view.h * view.dpr).round() as u32;
+        self.dpr = view.dpr;
     }
-}
-
-/// The perspective factor at depth `z`: `D / (D − z)`.
-pub fn perspective_k(z: f32) -> f32 {
-    CAMERA_DISTANCE / (CAMERA_DISTANCE - z)
 }
 
 /// The accent ring's radius for a fill radius `r`.
@@ -269,78 +270,25 @@ pub fn ring_radius(r: f32) -> f32 {
     r * 0.9 + RING_GAP
 }
 
-/// Project node `index` to stage-local CSS px, or `None` if it is at or behind
-/// the horizon (or the point is missing / non-finite).
-pub fn project(scene: &SphereMap, camera: &Camera, index: usize) -> Option<(f32, f32)> {
-    let point = scene.points.get(index)?;
-    let (x, y, z2) = project_raw(point, camera)?;
-    if z2 <= HORIZON_Z {
+/// Project node `index` to stage-local CSS px, or `None` if it is missing or
+/// non-finite.
+pub fn project(flat: &FlatMap, view: &View, index: usize) -> Option<(f32, f32)> {
+    let point = flat.points.get(index)?;
+    if !(point.u.is_finite() && point.v.is_finite()) {
         return None;
     }
-    Some((x, y))
-}
-
-/// Project one scene point without the horizon cull. Returns the screen px and
-/// the rotated depth.
-fn project_raw(point: &ScenePoint, camera: &Camera) -> Option<(f32, f32, f32)> {
-    let (sin_y, cos_y) = camera.yaw.sin_cos();
-    let (sin_p, cos_p) = camera.pitch.sin_cos();
-    let x1 = point.x * cos_y + point.z * sin_y;
-    let z1 = -point.x * sin_y + point.z * cos_y;
-    let y2 = point.y * cos_p - z1 * sin_p;
-    let z2 = point.y * sin_p + z1 * cos_p;
-    if !(x1.is_finite() && y2.is_finite() && z2.is_finite()) {
-        return None;
-    }
-    let k = perspective_k(z2);
-    let sx = camera.w / 2.0 + camera.zoom * camera.mount * x1 * k + camera.tx;
-    let sy = camera.h / 2.0 - camera.zoom * camera.mount * y2 * k + camera.ty;
+    let bx = view.w / 2.0 + view.mount * point.u;
+    let by = view.h / 2.0 - view.mount * point.v;
+    let sx = view.scale * bx + view.tx;
+    let sy = view.scale * by + view.ty;
     if !sx.is_finite() || !sy.is_finite() {
         return None;
     }
-    Some((sx, sy, z2))
+    Some((sx, sy))
 }
 
-/// Invert the projection: the front sphere point under a stage-local pixel.
-pub fn unproject(camera: &Camera, x: f32, y: f32) -> Option<ScenePoint> {
-    let denom = camera.zoom * camera.mount;
-    if denom <= 0.0 {
-        return None;
-    }
-    let big_x = (x - camera.w / 2.0 - camera.tx) / denom;
-    let big_y = -(y - camera.h / 2.0 - camera.ty) / denom;
-    let d = CAMERA_DISTANCE;
-    let a = big_x * big_x + big_y * big_y;
-    let disc = d.powi(4) - (a + d * d) * (d * d - 1.0);
-    if disc < 0.0 {
-        return None;
-    }
-    let s = (d * d - disc.sqrt()) / (a + d * d);
-    if !s.is_finite() {
-        return None;
-    }
-    let px = s * big_x;
-    let py = s * big_y;
-    let pz = d * (1.0 - s);
-
-    let (sin_p, cos_p) = camera.pitch.sin_cos();
-    let (sin_y, cos_y) = camera.yaw.sin_cos();
-    let y1 = py * cos_p + pz * sin_p;
-    let z1 = -py * sin_p + pz * cos_p;
-    let x0 = px * cos_y - z1 * sin_y;
-    let z0 = px * sin_y + z1 * cos_y;
-    if !(x0.is_finite() && y1.is_finite() && z0.is_finite()) {
-        return None;
-    }
-    Some(ScenePoint {
-        x: x0,
-        y: y1,
-        z: z0,
-    })
-}
-
-/// The nearest emitted node within `radius` of `(x, y)`. Painted order is
-/// far→near, so a screen-distance tie goes to the later (nearer) entry.
+/// The nearest drawn node within `radius` of `(x, y)`. A screen-distance tie
+/// goes to the later buffer entry — the mark painted on top.
 pub fn pick_frame(frame: &Frame, x: f32, y: f32, radius: f32) -> Option<u32> {
     let radius = radius.max(0.0);
     let mut best: Option<(u32, f32)> = None;
@@ -356,41 +304,25 @@ pub fn pick_frame(frame: &Frame, x: f32, y: f32, radius: f32) -> Option<u32> {
     best.map(|(index, _)| index)
 }
 
-/// Zoom by `factor`, keeping the sphere point under `at` fixed. If `at` is
-/// outside the silhouette, zoom about the stage centre (today's behaviour).
-pub fn zoom_about(camera: Camera, at: (f32, f32), factor: f32) -> Camera {
-    let zoom = clamp_scale(camera.zoom * factor);
-    if let Some(point) = unproject(&camera, at.0, at.1) {
-        let anchored = Camera {
-            zoom,
-            tx: 0.0,
-            ty: 0.0,
-            ..camera
-        };
-        if let Some((sx, sy, _)) = project_raw(&point, &anchored) {
-            return Camera {
-                zoom,
-                tx: at.0 - sx,
-                ty: at.1 - sy,
-                ..camera
-            };
-        }
-    }
-    let ratio = if camera.zoom != 0.0 {
-        zoom / camera.zoom
+/// Zoom by `factor`, keeping the screen point under `at` fixed. `scale` is
+/// clamped, so the ratio stays finite and non-zero.
+pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
+    let scale = clamp_scale(view.scale * factor);
+    let ratio = if view.scale != 0.0 {
+        scale / view.scale
     } else {
         1.0
     };
-    Camera {
-        zoom,
-        tx: camera.tx * ratio,
-        ty: camera.ty * ratio,
-        ..camera
+    View {
+        scale,
+        tx: view.tx + (at.0 - view.tx) * (1.0 - ratio),
+        ty: view.ty + (at.1 - view.ty) * (1.0 - ratio),
+        ..view
     }
 }
 
 /// Paint a frame on a Canvas2D context. Edges first at 8% alpha; then the
-/// far→near nodes; a marked node also gets the accent ring.
+/// index-ascending nodes; a marked node also gets the accent ring.
 pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, accent: &str) {
     let dpr = if frame.dpr > 0.0 { frame.dpr } else { 1.0 } as f64;
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
@@ -406,8 +338,8 @@ pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, 
     }
     ctx.stroke();
 
+    ctx.set_global_alpha(1.0);
     for node in &frame.nodes {
-        ctx.set_global_alpha(node.alpha as f64);
         ctx.set_fill_style_str(fill);
         ctx.begin_path();
         let _ = ctx.arc(
@@ -421,7 +353,6 @@ pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, 
         if node.mark != Mark::Normal {
             ctx.set_stroke_style_str(accent);
             ctx.set_line_width(1.5);
-            ctx.set_global_alpha(1.0);
             ctx.begin_path();
             let _ = ctx.arc(
                 node.x as f64,
@@ -434,17 +365,5 @@ pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, 
         }
     }
 
-    ctx.set_global_alpha(1.0);
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-}
-
-/// Wrap an angle into `[-π, π)`; `+π` maps to `−π`.
-pub(crate) fn wrap_pi(angle: f32) -> f32 {
-    let mut wrapped = angle % TAU;
-    if wrapped >= PI {
-        wrapped -= TAU;
-    } else if wrapped < -PI {
-        wrapped += TAU;
-    }
-    wrapped
 }
