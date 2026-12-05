@@ -10,7 +10,7 @@ use web_ui::graph_scene::{
     BANDS, CAP, DRAG_THRESHOLD, EdgeVertex, FlatMap, FlatPoint, Frame, Hit, HoverState, MIN_WEDGE,
     Mark, NodeVertex, PICK_RADIUS, PROFILE_R, PROJECT_R, PaintGate, R_IN, R_OUT, R_P, RootVertex,
     View, drag_exceeded, hit_test, hover_for, label_for, pick_frame, pick_root, project,
-    project_root, ring_radius, suppress_for_interaction, zoom_about,
+    project_root, ring_radius, root_hover_text, suppress_for_interaction, zoom_about,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -1139,5 +1139,36 @@ fn test_interaction_suppression_keeps_the_hierarchy_and_marks() {
         frame.roots.len(),
         1,
         "roots are kept (a clear-everything mutant gives 0)"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_root_hover_text_names_the_project_and_the_profile() {
+    let labels = vec!["Alpha".to_string(), "Bravo".to_string()];
+    // Root 1 is project 0 (`labels[root - 1]`); the `labels.get(root)` off-by-one
+    // mutant returns "Bravo".
+    assert_eq!(
+        root_hover_text(1, "Ada", &labels),
+        Some("Alpha".to_string()),
+        "root 1 names project 0 (the off-by-one mutant gives Bravo)"
+    );
+    // Root 2 is project 1; a constant mutant returns "Alpha".
+    assert_eq!(
+        root_hover_text(2, "Ada", &labels),
+        Some("Bravo".to_string()),
+        "root 2 names project 1 (the constant mutant gives Alpha)"
+    );
+    // Root 0 is the profile label, not a project.
+    assert_eq!(
+        root_hover_text(0, "Ada", &labels),
+        Some("Ada".to_string()),
+        "root 0 keeps the profile label"
+    );
+    // Out of range names nothing; an indexing/unwrap mutant panics (a panic is a
+    // test failure).
+    assert_eq!(
+        root_hover_text(3, "Ada", &labels),
+        None,
+        "an out-of-range root names nothing (no panic)"
     );
 }

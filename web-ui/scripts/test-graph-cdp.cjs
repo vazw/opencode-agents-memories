@@ -1961,10 +1961,12 @@ async function caseR(base) {
     await waitClosed(page, 'R1 drawer closed');
     await settle(120);
 
-    // R2: hover coalescing. Eight pointer moves, one per macrotask (NOT a
-    // synchronous burst: the debug measured 30 synchronous moves coalescing to
-    // one paint even before this change), alternating marks 6,7,8,9. The gate
-    // paints at most three frames; the ungated baseline paints one per move.
+    // R2: hover coalescing. Eight pointer moves, alternating marks 6,7,8,9, one
+    // per MACROTASK. The tasks are sibling setTimeout(0) timers (not nested, so no
+    // 4 ms clamp): they fire in one timer batch before the next render, so the
+    // ungated build paints one frame per task (8) while the gate coalesces them
+    // into a single frame. A synchronous in-page burst would be vacuous (the
+    // ungated build coalesces it too).
     const node7 = await flatScreen(page, g13H.points, 7);
     const node8 = await flatScreen(page, g13H.points, 8);
     const node9 = await flatScreen(page, g13H.points, 9);
@@ -1976,18 +1978,18 @@ async function caseR(base) {
     await page.evaluate(`new Promise(resolve => {
       const stage = document.querySelector('[data-testid="graph-stage"]');
       const seq = ${JSON.stringify(seq.map(p => ({ x: p.x, y: p.y })))};
-      let i = 0;
-      const step = () => {
-        if (i >= seq.length) { resolve(true); return; }
-        const p = seq[i];
-        i += 1;
-        stage.dispatchEvent(new PointerEvent('pointermove', {
-          bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, pointerId: 1, buttons: 0,
-        }));
-        setTimeout(step, 0);
-      };
-      step();
+      let done = 0;
+      seq.forEach(p => {
+        setTimeout(() => {
+          stage.dispatchEvent(new PointerEvent('pointermove', {
+            bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, pointerId: 1, buttons: 0,
+          }));
+          done += 1;
+          if (done === seq.length) resolve(true);
+        }, 0);
+      });
     })`);
+    await settle(250);
     await settle(200);
     const afterHover = await readStatus(page);
     const hoverDelta = afterHover.draws - drawsBefore;
@@ -2029,10 +2031,35 @@ async function caseR(base) {
     assert.equal(upHier, '16', `R5: release keeps the hierarchy, got ${upHier}`);
     assert.equal(upDpr, '2', `R5: release restores the device dpr, got ${upDpr}`);
 
+    // R3: a root hover names the project (or the profile at the centre). Reload
+    // for a clean camera and hover state after R5's drag. A root hover is DOM
+    // only: it must not move the graph, drop the cross layer, or paint per move.
+    await load(page, base);
+    await pinStage(page, 1292, 896);
+    const project1Root = await rootScreen(page, g13H.roots, 2);
+    const profileRoot = await rootScreen(page, g13H.roots, 0);
+    assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R3: cross is 1 at rest');
+
+    const drawsRoot0 = (await readStatus(page)).draws;
+    await mouse(page, 'mouseMoved', project1Root.x, project1Root.y);
+    await waitFor(page, `document.querySelector('[data-testid="graph-tooltip"]')`, 'R3 project tooltip');
+    const projectTip = await page.evaluate(`document.querySelector('[data-testid="graph-tooltip"]').textContent`);
+    assert.equal(projectTip, 'Bravo', `R3: a project root hover names the project, got ${JSON.stringify(projectTip)}`);
+    const rootDelta = (await readStatus(page)).draws - drawsRoot0;
+    assert.ok(rootDelta <= 1, `R3: a root hover paints at most one frame, painted ${rootDelta}`);
+    assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R3: a root hover keeps the cross layer (not folded into node hover)');
+
+    await mouse(page, 'mouseMoved', profileRoot.x, profileRoot.y);
+    await waitFor(page, `(() => { const el = document.querySelector('[data-testid="graph-tooltip"]'); return el && el.textContent === 'Ada Lovelace'; })()`, 'R3 profile tooltip');
+    const profileTip = await page.evaluate(`document.querySelector('[data-testid="graph-tooltip"]').textContent`);
+    assert.equal(profileTip, 'Ada Lovelace', `R3: the profile root hover names the profile, got ${JSON.stringify(profileTip)}`);
+    assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R3: the profile hover keeps the cross layer');
+
     assert.deepEqual(page.failures, [], 'R: no failed fulfilments');
     console.log('PASS R', JSON.stringify({
       R1: { node6: [Number(node6.x.toFixed(2)), Number(node6.y.toFixed(2))], tx0, txMid, dprDown, dprMid, drawer: true },
       R2: { hoverDelta, dpr: '2', mark6Alpha: mark6[3] },
+      R3: { projectTip, profileTip, rootDelta, cross: '1' },
       R5: { hover: [hoverCross, hoverHier, hoverDpr], drag: [dragCross, dragHier, dragDpr], up: [upCross, upHier, upDpr] },
     }));
   } finally {

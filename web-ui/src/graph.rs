@@ -28,7 +28,7 @@ use crate::core_screens::{ProfileView, get_user_profile_spec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
     FlatMap, Frame, Hit, Mark, PaintGate, View, drag_exceeded, draw_canvas2d, hit_test, hover_for,
-    label_for, project, project_root, suppress_for_interaction, zoom_about,
+    label_for, project, project_root, root_hover_text, suppress_for_interaction, zoom_about,
 };
 use crate::paths::{self, EndpointId};
 
@@ -741,10 +741,14 @@ pub fn GraphPanel() -> impl IntoView {
             Some(Hit::Root(0)) => {
                 filter.set(None);
                 clear_selection();
+                // The selected mark may leave the map; `hovered_root` stays (the
+                // pointer is still on the root).
+                hover.set(None);
             }
             Some(Hit::Root(root)) => {
                 filter.set(Some(root as usize - 1));
                 clear_selection();
+                hover.set(None);
             }
             None => {}
         }
@@ -943,6 +947,40 @@ pub fn GraphPanel() -> impl IntoView {
     };
 
     let tooltip = move || {
+        // A root hover names the project (or the profile at root 0) first; it is
+        // DOM only, so a root hover paints no canvas frame.
+        if let Some(root) = hovered_root.get() {
+            let labels: Vec<String> = map.with(|payload| {
+                payload.as_ref().map_or_else(Vec::new, |payload| {
+                    payload
+                        .projects
+                        .iter()
+                        .map(|project| project.label.clone())
+                        .collect()
+                })
+            });
+            let Some(text) = root_hover_text(root, &root_label.get_untracked(), &labels) else {
+                return ().into_any();
+            };
+            let view = view();
+            let anchor = scene.with(|scene| {
+                scene
+                    .as_ref()
+                    .and_then(|scene| project_root(scene, &view, root))
+            });
+            let Some((x, y)) = anchor else {
+                return ().into_any();
+            };
+            return view! {
+                <p
+                    data-testid="graph-tooltip"
+                    style=format!("left:{}px; top:{}px", x + 12.0, y + 12.0)
+                >
+                    {text}
+                </p>
+            }
+            .into_any();
+        }
         let Some(index) = hover.get() else {
             return ().into_any();
         };

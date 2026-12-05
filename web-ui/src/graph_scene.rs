@@ -597,6 +597,16 @@ pub fn suppress_for_interaction(frame: &mut Frame) {
     frame.cross_edges.clear();
 }
 
+/// The tooltip text for a root under the cursor: the profile label at root 0,
+/// `labels[root - 1]` for a project root, `None` for an out-of-range root.
+pub fn root_hover_text(root: usize, profile: &str, labels: &[String]) -> Option<String> {
+    if root == 0 {
+        Some(profile.to_string())
+    } else {
+        labels.get(root - 1).cloned()
+    }
+}
+
 /// Zoom by `factor`, keeping the screen point under `at` fixed. `scale` is
 /// clamped, so the ratio stays finite and non-zero.
 pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
