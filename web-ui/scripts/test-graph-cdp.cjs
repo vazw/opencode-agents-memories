@@ -2055,11 +2055,28 @@ async function caseR(base) {
     assert.equal(profileTip, 'Ada Lovelace', `R3: the profile root hover names the profile, got ${JSON.stringify(profileTip)}`);
     assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R3: the profile hover keeps the cross layer');
 
+    // R4 (guard): a project root click maps to its project index, so the visible
+    // count is that project's count. Root 1 -> project 0 (Alpha, 6), root 2 ->
+    // project 1 (Bravo, 4), root 3 -> project 2 (Charlie, 3). The off-by-one
+    // mutant `filter.set(Some(root))` reads 4 / 3 / 0.
+    const rootCounts = [];
+    for (const [root, expected] of [[1, 6], [2, 4], [3, 3]]) {
+      const pt = await rootScreen(page, g13H.roots, root);
+      await mouse(page, 'mousePressed', pt.x, pt.y);
+      await settle(60);
+      await mouse(page, 'mouseReleased', pt.x, pt.y);
+      await settle(150);
+      const count = Number(await attrRequired(page, 'data-visible-count'));
+      assert.equal(count, expected, `R4: root ${root} filters to project ${root - 1} (${expected}), got ${count}`);
+      rootCounts.push(count);
+    }
+
     assert.deepEqual(page.failures, [], 'R: no failed fulfilments');
     console.log('PASS R', JSON.stringify({
       R1: { node6: [Number(node6.x.toFixed(2)), Number(node6.y.toFixed(2))], tx0, txMid, dprDown, dprMid, drawer: true },
       R2: { hoverDelta, dpr: '2', mark6Alpha: mark6[3] },
       R3: { projectTip, profileTip, rootDelta, cross: '1' },
+      R4: { rootCounts },
       R5: { hover: [hoverCross, hoverHier, hoverDpr], drag: [dragCross, dragHier, dragDpr], up: [upCross, upHier, upDpr] },
     }));
   } finally {
