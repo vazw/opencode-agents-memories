@@ -31,7 +31,7 @@ layout's **coordinate median** (not the mean, not a density peak), `r = hypot(dx
 `az = atan2(dy, dx)`, point `(sin θ·cos az, sin θ·sin az, cos θ)`, then **pre-rotate by `−PITCH`**
 (`0.261_799_4` rad) so the pole — the median node — lands at the stage centre at rest.
 
-Verdict: **B wins** over A (azimuthal equidistant about the centroid).
+Verdict: **B wins** over A (azimuthal equidistant about the same coordinate median).
 
 | measurement (6,572 nodes, same camera/stage/centre) | shipped cylinder | A: equidistant | B: LAEA |
 |---|---|---|---|
@@ -42,8 +42,8 @@ Verdict: **B wins** over A (azimuthal equidistant about the centroid).
 | pick round-trip worst drift (9,968 point-yaw pairs) | — | 1.17e-11 | 1.17e-11 |
 
 **Median, not the density peak.** The density peak (25.4 units from the dense core) buys ≈5 px of
-centroid accuracy and adds a hidden histogram-resolution parameter; the mean is dragged 179.9 units off the
-core by the sparse halo. The median lands inside the dense core's bbox (19.4 px residual), is
+dense-core offset accuracy and adds a hidden histogram-resolution parameter; the mean is dragged 179.9 units
+off the core by the sparse halo. The median lands inside the dense core's bbox (19.4 px residual), is
 deterministic, and has no tuning parameter. Do not "improve" it with a density estimator.
 
 The scene is built **once** from the whole payload (`graph.rs:430`), never per filter, so the globe cannot

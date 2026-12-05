@@ -87,17 +87,23 @@ const graphPayload = () => ({
 });
 
 // Case P / H fixture: the 60-node grid (project 0, degree 16 so r = 6k like the
-// hand constants) plus five extras on row 3's world Y, all at `az = 0`
-// (`x = MEDIAN.x + r·RMAX`, `y = MEDIAN.y`): the depth pair, the limb, the
-// culled back face, the filter probe. Every extra lies inside the grid's rmax
-// disc at `x ≥ MEDIAN.x`, so the whole-payload median stays (1500, 1380) and
-// rmax stays 349.857 — node 35 keeps being the pole. Case H adds a sixth extra,
-// 5 px from node 35, so one screen point holds a hidden and a kept node.
-// The back probe is at 0.750, not the blueprint's 0.700: the r = 0.700 raw
-// pixel (1024.14, 448) lands inside the r = 0.5145 grid node's 6.12 px disc
-// (node 38, centre 1022.31), so the cull could not be observed there. At 0.750
-// the raw pixel (1008.05, 448) clears every painted fill by 8.15 px.
-const PROBE_RADII = [0.050, 0.055, 0.5878, 0.750, 0.250];
+// hand constants) plus five extras: the depth pair, the limb and the filter
+// probe on row 3's world Y at `az = 0` (`x = MEDIAN.x + r·RMAX`, `y = MEDIAN.y`),
+// and the back probe off that row. Every extra lies inside the grid's rmax disc,
+// so the whole-payload median stays (1500, 1380) and rmax stays 349.857 — node 35
+// keeps being the pole. Case H adds a sixth extra, 5 px from node 35, so one
+// screen point holds a hidden and a kept node.
+//
+// The back probe keeps the blueprint's `r = 0.700` (z2 = 0.0200, in the culling
+// band so the wrong code `HORIZON_Z = 0` paints it) but moves to `az = 78°`: on
+// row 3 the whole in-band screen window is covered by painted discs — node 38's
+// 6.80 px disc spans 1015.55..1029.15 and the limb probe's 6.50 px disc spans
+// 1027.37..1040.37, whose union contains the window 1022.32 (r=0.7071) ..
+// 1034.58 (r→0.6124+). Off the row at `az = 78°` its raw pixel is page
+// (724.62, 78.13) stage-local, 96.79 px clear of the nearest painted disc
+// (node 56), so it is dark on the correct cull and lit under `HORIZON_Z = 0`.
+const PROBE_RADII = [0.050, 0.055, 0.5878, 0.700, 0.250];
+const PROBE_AZ = [0, 0, 0, (78 * Math.PI) / 180, 0];
 const OVERLAP_RADIUS = 0.004982;
 const MEDIAN = { x: WORLD.x0 + 5 * WORLD.step, y: WORLD.y0 + 3 * WORLD.step };
 const RMAX = Math.hypot(5 * WORLD.step, 3 * WORLD.step);
@@ -109,8 +115,10 @@ const probeNodes = overlap => {
     nodes.push([`mem-node-${String(i).padStart(2, '0')}`, WORLD.x0 + WORLD.step * col, WORLD.y0 + WORLD.step * row, 0, i % 2, 0, 16, excerpt(i)]);
   }
   const radii = overlap ? [...PROBE_RADII, OVERLAP_RADIUS] : PROBE_RADII;
+  const azimuths = overlap ? [...PROBE_AZ, 0] : PROBE_AZ;
   radii.forEach((r, k) => {
-    nodes.push([`mem-probe-${k}`, MEDIAN.x + r * RMAX, MEDIAN.y, 1, 0, 0, 16, `Probe ${k}`]);
+    const az = azimuths[k];
+    nodes.push([`mem-probe-${k}`, MEDIAN.x + r * RMAX * Math.cos(az), MEDIAN.y + r * RMAX * Math.sin(az), 1, 0, 0, 16, `Probe ${k}`]);
   });
   return nodes;
 };
@@ -1302,10 +1310,12 @@ async function caseP(base) {
     const mirrorPx = await pixelAt(page, { x: mirrorX, y: limb.y });
     assert.ok(mirrorPx[3] < 10, `P3: its mirror pixel is dark, alpha ${mirrorPx[3]}`);
 
-    // P4: the back face is culled, node 35 still lit in the same frame. The dark
-    // pixel is the culled probe's own raw projection (no hand constant survives).
+    // P4: the back face is culled before the 1/D band, node 35 still lit in the
+    // same frame. The probe sits at z2 = 0.0200: culled by HORIZON_Z = 0.25 but
+    // painted by the wrong code HORIZON_Z = 0. The dark pixel is the probe's own
+    // raw projection, 96.79 px clear of every painted disc.
     const back = await spherePixel(page, N + 3, probePoint);
-    assert.equal(back, null, 'P4: the r = 0.750 probe is behind the horizon');
+    assert.equal(back, null, 'P4: the z2 = 0.0200 probe is behind the horizon');
     const backPx = await pixelAt(page, projectRaw(await readCamera(page), probePoint(N + 3)));
     assert.ok(backPx[3] < 10, `P4: the back-face pixel is dark, alpha ${backPx[3]}`);
     assert.ok(nearColour(await pixelAt(page, front), fill), 'P4: node 35 is lit in the same frame');
