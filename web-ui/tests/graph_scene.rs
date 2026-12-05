@@ -97,6 +97,32 @@ fn at_depth(z: f32) -> ScenePoint {
     }
 }
 
+/// A `rows`×`cols` lattice at the CDP fixture's world origin, `step` apart.
+fn grid_map(rows: usize, cols: usize, step: f32) -> GraphMap {
+    let mut points = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        for col in 0..cols {
+            points.push((1200.0 + step * col as f32, 1200.0 + step * row as f32));
+        }
+    }
+    map_with(&points)
+}
+
+/// The CDP stage's box at mount, 1292×896, mount = 376.32.
+fn stage_camera() -> Camera {
+    Camera {
+        yaw: 0.0,
+        pitch: PITCH,
+        mount: 376.32,
+        zoom: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+        w: 1292.0,
+        h: 896.0,
+        dpr: 1.0,
+    }
+}
+
 fn camera() -> Camera {
     Camera {
         yaw: 0.0,
@@ -133,36 +159,6 @@ fn test_sphere_map_points_lie_on_the_unit_sphere() {
             "node {index} is off the unit sphere: norm {norm}"
         );
     }
-}
-
-#[wasm_bindgen_test]
-fn test_sphere_map_puts_the_seam_in_the_largest_gap() {
-    // Two dense bands with a 0.5-wide empty X band between them, so the seam
-    // must land mid-band and no node sits near the ±π meridian.
-    let mut points = Vec::new();
-    for i in 0..=25 {
-        points.push((i as f32 / 100.0, (i % 7) as f32 + 0.5));
-    }
-    for i in 75..=100 {
-        points.push((i as f32 / 100.0, (i % 7) as f32 + 0.5));
-    }
-    let map = map_with(&points);
-    let scene = SphereMap::new(&map);
-    let mut checked = 0;
-    for (index, point) in scene.points.iter().enumerate() {
-        // A pole makes `atan2(x, z)` undefined (cos φ → 0); the seam claim is
-        // about the non-pole latitudes.
-        if point.y.abs() > 0.96 {
-            continue;
-        }
-        checked += 1;
-        let lambda = point.x.atan2(point.z);
-        assert!(
-            lambda.abs() < PI - 0.2,
-            "node {index} sits at the seam, lambda {lambda}"
-        );
-    }
-    assert!(checked > 20, "only {checked} non-pole nodes were checked");
 }
 
 #[wasm_bindgen_test]
@@ -206,31 +202,89 @@ fn test_projection_matches_the_hand_computed_pixels() {
 
 #[wasm_bindgen_test]
 fn test_projection_with_pitch_matches_the_hand_computed_pixel() {
-    // The CDP grid: 60 nodes, WORLD 1200..1500 step 60. Node 35 is row 3
-    // (phi = +0.2014) column 5 (lambda = 0).
-    let mut points = Vec::new();
-    for row in 0..6 {
-        for col in 0..10 {
-            points.push((1200.0 + 60.0 * col as f32, 1200.0 + 60.0 * row as f32));
-        }
-    }
-    let map = map_with(&points);
-    let scene = SphereMap::new(&map);
-    let camera = Camera {
-        yaw: 0.0,
-        pitch: PITCH,
-        mount: 376.32,
-        zoom: 1.0,
-        tx: 0.0,
-        ty: 0.0,
-        w: 1292.0,
-        h: 896.0,
-        dpr: 1.0,
-    };
-    let (sx, sy) = project(&scene, &camera, 35).expect("node 35 is in front");
+    // A direct scene point at latitude 0.2014: the camera's pitch term is the
+    // subject, so the map cannot supply it. p = (0, 0.2000412, 0.9797875),
+    // y2 = py·cosP − pz·sinP = −0.060363, z2 = 0.998177, k = 4/(4 − z2).
+    let scene = scene_of(vec![sphere_point(0.0, 0.2014)]);
+    let camera = stage_camera();
+    let (sx, sy) = project(&scene, &camera, 0).expect("the point is in front");
     assert!(
-        close(sx, 646.00, 0.5) && close(sy, 478.29, 0.5),
-        "node 35 -> ({sx}, {sy}); the pitch-term-add mutant or the plus-screen-y mutant fails here"
+        close(sx, 646.00, 0.5) && close(sy, 478.27, 0.5),
+        "the point -> ({sx}, {sy}); the pitch-term-add mutant or the plus-screen-y mutant fails here"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_azimuthal_map_puts_the_median_node_at_the_stage_centre() {
+    // The 60-grid's coordinate median is (1500, 1380) — sorted x index 30 is
+    // column 5, sorted y index 30 is row 3 — so node 35 is the pole.
+    let scene = SphereMap::new(&grid_map(6, 10, 60.0));
+    let camera = stage_camera();
+    let (sx, sy) = project(&scene, &camera, 35).expect("the pole is in front");
+    assert!(
+        close(sx, 646.00, 0.5) && close(sy, 448.00, 0.5),
+        "node 35 -> ({sx}, {sy}); dropping the pitch pre-rotation puts it 128.41 px low"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_azimuthal_map_is_monotone_in_radius() {
+    // Nodes 35/45/55 share az = π/2 with map radii 0 / 60/349.857 / 120/349.857.
+    // Distance is measured from the stage centre (w/2, h/2), which is where the
+    // pole must land — measuring from `project(35)` would make d(35) ≡ 0 and let
+    // any map pass.
+    let scene = SphereMap::new(&grid_map(6, 10, 60.0));
+    let camera = stage_camera();
+    let (cx, cy) = (camera.w / 2.0, camera.h / 2.0);
+    let distance = |index: usize| {
+        let (sx, sy) = project(&scene, &camera, index).expect("a front node");
+        ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt()
+    };
+    let (d35, d45, d55) = (distance(35), distance(45), distance(55));
+    assert!(d35 < 0.5, "the pole sits at the centre, got {d35}");
+    assert!(
+        d35 < d45 && d45 < d55,
+        "screen radius must grow with map radius: {d35} / {d45} / {d55}"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_azimuthal_map_hand_constants() {
+    // A 7-node ray through the median: rmax = 10, so r = |x| / 10 and az is 0
+    // or π. At r = 0.5, θ = π/3: offset = 120·sin θ·(4/(4 − cos θ)) = 118.769.
+    let scene = SphereMap::new(&map_with(&[
+        (-10.0, 0.0),
+        (-5.0, 0.0),
+        (-3.0, 0.0),
+        (0.0, 0.0),
+        (3.0, 0.0),
+        (5.0, 0.0),
+        (10.0, 0.0),
+    ]));
+    let camera = Camera {
+        pitch: PITCH,
+        ..camera()
+    };
+    let expect = |index: usize, sx: f32, sy: f32, why: &str| {
+        let (x, y) = project(&scene, &camera, index)
+            .unwrap_or_else(|| panic!("{why}: culled, expected ({sx}, {sy})"));
+        assert!(
+            close(x, sx, 0.01) && close(y, sy, 0.01),
+            "{why}: ({x}, {y}) != ({sx}, {sy})"
+        );
+    };
+    expect(3, 200.000, 200.000, "the median is the pole");
+    expect(4, 286.394, 200.000, "r = 0.3, az = 0");
+    expect(5, 318.769, 200.000, "r = 0.5, az = 0");
+    expect(1, 81.231, 200.000, "r = 0.5, az = π");
+    expect(2, 113.606, 200.000, "r = 0.3, az = π");
+    assert!(
+        project(&scene, &camera, 0).is_none(),
+        "r = 1 maps to the antipode and the horizon culls it"
+    );
+    assert!(
+        project(&scene, &camera, 6).is_none(),
+        "r = 1 maps to the antipode and the horizon culls it"
     );
 }
 
@@ -450,26 +504,17 @@ fn test_pick_ties_go_to_the_nearer_depth() {
 }
 
 #[wasm_bindgen_test]
-fn test_unproject_inverts_the_projection_at_every_yaw_and_the_seam() {
-    let mut points = Vec::new();
-    for row in 0..6 {
-        for col in 0..10 {
-            points.push((1200.0 + 60.0 * col as f32, 1200.0 + 60.0 * row as f32));
-        }
-    }
-    let map = map_with(&points);
-    let scene = SphereMap::new(&map);
+fn test_unproject_inverts_the_projection_at_every_yaw() {
+    // 16×16 lattice, step 20: median (1360, 1360) (index 128 of 256), rmax =
+    // hypot(160, 160) = 226.274 (corner (1200, 1200)), so the horizon sits at
+    // r = 0.6124 → 138.6 world units. Measured visible counts: 145/109/36/94 at
+    // yaw 0/90/180/270 (256 nodes) — the 36 at yaw 180 still clears the `> 20`
+    // guard the 6×10 grid failed (8/60 there).
+    let scene = SphereMap::new(&grid_map(16, 16, 20.0));
     for yaw in [0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2, TAU] {
         let camera = Camera {
             yaw,
-            pitch: PITCH,
-            mount: 376.32,
-            zoom: 1.0,
-            tx: 0.0,
-            ty: 0.0,
-            w: 1292.0,
-            h: 896.0,
-            dpr: 1.0,
+            ..stage_camera()
         };
         let mut projected = 0;
         for (index, point) in scene.points.iter().enumerate() {

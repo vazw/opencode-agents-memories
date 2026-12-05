@@ -1,7 +1,8 @@
 //! The pure sphere scene the graph renders through.
 //!
-//! Every memory is mapped once onto a unit sphere (Lambert cylindrical
-//! equal-area), projected each frame through a fixed pinhole camera, culled at
+//! Every memory is mapped once onto a unit sphere (Lambert azimuthal equal-area
+//! about the layout's coordinate median, pre-rotated by the camera pitch),
+//! projected each frame through a fixed pinhole camera, culled at
 //! the horizon, painter-sorted far→near, and drawn by a Canvas2D adapter (and,
 //! when the platform has one, a pass-through WebGL2 adapter) over this same
 //! `Frame`. None of this touches the DOM: the maths is pinned by hand constants.
@@ -48,61 +49,39 @@ pub struct SphereMap {
 }
 
 impl SphereMap {
-    /// Map every node once: longitude from a Lambert normalisation with the
-    /// seam in the widest empty column band, latitude from the Y extent.
+    /// Map every node once: Lambert azimuthal equal-area about the layout's
+    /// coordinate median, so the median node is the front pole; the pole is
+    /// pre-rotated by `−PITCH` to face the camera at rest.
     pub fn new(map: &GraphMap) -> Self {
         let n = map.nodes.len();
         if n == 0 {
             return Self { points: Vec::new() };
         }
-        let (mut x0, mut x1) = (map.nodes[0].1, map.nodes[0].1);
-        let (mut y0, mut y1) = (map.nodes[0].2, map.nodes[0].2);
+        let mut xs: Vec<f32> = map.nodes.iter().map(|node| node.1).collect();
+        let mut ys: Vec<f32> = map.nodes.iter().map(|node| node.2).collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let (cx, cy) = (xs[n / 2], ys[n / 2]);
+        let mut rmax = 0.0f32;
         for node in &map.nodes {
-            x0 = x0.min(node.1);
-            x1 = x1.max(node.1);
-            y0 = y0.min(node.2);
-            y1 = y1.max(node.2);
+            rmax = rmax.max((node.1 - cx).hypot(node.2 - cy));
         }
-        let xspan = (x1 - x0).max(1e-6);
-        let yspan = (y1 - y0).max(1e-6);
-
-        let mut us: Vec<f32> = map
-            .nodes
-            .iter()
-            .map(|node| ((node.1 - x0) / xspan).clamp(0.0, 1.0))
-            .collect();
-        us.sort_by(|a, b| a.total_cmp(b));
-        // Collapse equal columns: the niche is between distinct positions, so a
-        // duplicated X must not shorten the gap before its neighbour.
-        us.dedup();
-        let m = us.len();
-        // f32 spacing perturbs equal gaps by ~1e-8; treat near-equal gaps as a
-        // tie so the earliest one wins, as the hand constants require.
-        const GAP_EPS: f32 = 1e-6;
-        let mut best_gap = -1.0f32;
-        let mut seam = 0.5f32;
-        for i in 0..m {
-            let a = us[i];
-            let next = if i + 1 < m { us[i + 1] } else { us[0] + 1.0 };
-            let gap = next - a;
-            // Strict `>` keeps the earliest gap on ties.
-            if gap > best_gap + GAP_EPS {
-                best_gap = gap;
-                seam = a + gap * 0.5;
-            }
-        }
-        let c = seam - 0.5;
-
+        let (sin_p, cos_p) = PITCH.sin_cos();
         let mut points = Vec::with_capacity(n);
         for node in &map.nodes {
-            let u = (node.1 - x0) / xspan;
-            let lam = wrap_pi(TAU * (u - c));
-            let v = (2.0 * (node.2 - y0) / yspan - 1.0).clamp(-1.0, 1.0);
-            let phi = v.asin();
+            let (dx, dy) = (node.1 - cx, node.2 - cy);
+            let r = if rmax < 1e-6 {
+                0.0
+            } else {
+                (dx.hypot(dy) / rmax).min(1.0)
+            };
+            let (sin_t, cos_t) = (2.0 * r.asin()).sin_cos();
+            let (sin_a, cos_a) = dy.atan2(dx).sin_cos();
+            let (qx, qy, qz) = (sin_t * cos_a, sin_t * sin_a, cos_t);
             points.push(ScenePoint {
-                x: phi.cos() * lam.sin(),
-                y: phi.sin(),
-                z: phi.cos() * lam.cos(),
+                x: qx,
+                y: qy * cos_p + qz * sin_p,
+                z: -qy * sin_p + qz * cos_p,
             });
         }
         Self { points }

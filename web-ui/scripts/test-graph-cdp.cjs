@@ -16,7 +16,8 @@
 // `stageRect.left + x`.
 //
 // The sphere geometry is mirrored from `web-ui/src/graph_scene.rs` in one place
-// (`gridPoint`, `projectPoint`). Pixel assertions read the live canvas and the
+// (`sphereMap`, `projectPoint`), re-deriving the median and rmax from whatever
+// payload the lane serves. Pixel assertions read the live canvas and the
 // surviving `data-*` hooks, never a hardcoded ratio.
 //
 // Usage: node web-ui/scripts/test-graph-cdp.cjs
@@ -86,11 +87,20 @@ const graphPayload = () => ({
 });
 
 // Case P / H fixture: the 60-node grid (project 0, degree 16 so r = 6k like the
-// hand constants) plus five extras inside the occupied lon band (the seam does
-// not move): the depth pair, the limb, the culled back face, the filter probe.
-// `u = 5/9 + lambda/TAU` on row 3, project 1. Case H adds a sixth extra 5 px
-// from node 35 (lambda 0.01) so one screen point holds a hidden and a kept node.
-const PROBE_LAMBDAS = [0.03, 0.05, 1.25, 2.36, 0.2 * Math.PI];
+// hand constants) plus five extras on row 3's world Y, all at `az = 0`
+// (`x = MEDIAN.x + r·RMAX`, `y = MEDIAN.y`): the depth pair, the limb, the
+// culled back face, the filter probe. Every extra lies inside the grid's rmax
+// disc at `x ≥ MEDIAN.x`, so the whole-payload median stays (1500, 1380) and
+// rmax stays 349.857 — node 35 keeps being the pole. Case H adds a sixth extra,
+// 5 px from node 35, so one screen point holds a hidden and a kept node.
+// The back probe is at 0.750, not the blueprint's 0.700: the r = 0.700 raw
+// pixel (1024.14, 448) lands inside the r = 0.5145 grid node's 6.12 px disc
+// (node 38, centre 1022.31), so the cull could not be observed there. At 0.750
+// the raw pixel (1008.05, 448) clears every painted fill by 8.15 px.
+const PROBE_RADII = [0.050, 0.055, 0.5878, 0.750, 0.250];
+const OVERLAP_RADIUS = 0.004982;
+const MEDIAN = { x: WORLD.x0 + 5 * WORLD.step, y: WORLD.y0 + 3 * WORLD.step };
+const RMAX = Math.hypot(5 * WORLD.step, 3 * WORLD.step);
 const probeNodes = overlap => {
   const nodes = [];
   for (let i = 0; i < N; i += 1) {
@@ -98,11 +108,9 @@ const probeNodes = overlap => {
     const row = Math.floor(i / COLS);
     nodes.push([`mem-node-${String(i).padStart(2, '0')}`, WORLD.x0 + WORLD.step * col, WORLD.y0 + WORLD.step * row, 0, i % 2, 0, 16, excerpt(i)]);
   }
-  const row3Y = WORLD.y0 + WORLD.step * 3;
-  const lambdas = overlap ? [...PROBE_LAMBDAS, 0.01] : PROBE_LAMBDAS;
-  lambdas.forEach((lam, k) => {
-    const u = 5 / 9 + lam / (Math.PI * 2);
-    nodes.push([`mem-probe-${k}`, WORLD.x0 + u * 9 * WORLD.step, row3Y, 1, 0, 0, 16, `Probe ${k}`]);
+  const radii = overlap ? [...PROBE_RADII, OVERLAP_RADIUS] : PROBE_RADII;
+  radii.forEach((r, k) => {
+    nodes.push([`mem-probe-${k}`, MEDIAN.x + r * RMAX, MEDIAN.y, 1, 0, 0, 16, `Probe ${k}`]);
   });
   return nodes;
 };
@@ -111,13 +119,36 @@ const probePayload = () => ({
   nodes: probeNodes(false),
   projects: [
     { tag: 'mem_project_c1c2c3d4e5f67890', label: 'Alpha', count: N },
-    { tag: 'mem_project_d1d2d3d4e5f67890', label: 'Bravo', count: PROBE_LAMBDAS.length },
+    { tag: 'mem_project_d1d2d3d4e5f67890', label: 'Bravo', count: PROBE_RADII.length },
   ],
   types: ['fact', 'decision'],
   edges: knnEdges(),
   tagEdges: tagEdges(),
 });
 const overlapPayload = () => ({ ...probePayload(), nodes: probeNodes(true) });
+
+// P6's own fixture: the 60-grid (project 0) plus 30 project-1 nodes at x 1100, so
+// the extras move the median (1500 -> 1320) and rmax (349.9 -> 456.9). A rebuild
+// per filter would therefore shift node 35 by 329.3 px; the correct map keeps it.
+const FILTER_EXTRAS = 30;
+const filterNodes = () => {
+  const nodes = fixtureNodes().map(([id, x, y, , type, pinned, degree, text]) => [id, x, y, 0, type, pinned, degree, text]);
+  for (let i = 0; i < FILTER_EXTRAS; i += 1) {
+    nodes.push([`mem-far-${i}`, 1100, MEDIAN.y, 1, 0, 0, 16, `Far ${i}`]);
+  }
+  return nodes;
+};
+const filterPayload = () => ({
+  version: '0123456789ab',
+  nodes: filterNodes(),
+  projects: [
+    { tag: 'mem_project_c1c2c3d4e5f67890', label: 'Alpha', count: N },
+    { tag: 'mem_project_d1d2d3d4e5f67890', label: 'Bravo', count: FILTER_EXTRAS },
+  ],
+  types: ['fact', 'decision'],
+  edges: knnEdges(),
+  tagEdges: tagEdges(),
+});
 
 // AC6(d): the real store is 6,151 nodes, so the filter-rebuild measurement is
 // taken on a scaled fixture of the same shape, not the 60-node case-A set.
@@ -205,7 +236,7 @@ async function openPage(url) {
   const pending = new Map();
   const failures = [];
   // Fixture switches the cases flip.
-  const state = { empty: false, big: false, probe: false, overlap: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
+  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const n = ++id; pending.set(n, [resolve, reject]); ws.send(JSON.stringify({ id: n, method, params }));
   });
@@ -228,9 +259,10 @@ async function openPage(url) {
       state.graphCount += 1;
       const payload = state.empty ? emptyPayload()
         : state.big ? bigPayload()
-          : state.overlap ? overlapPayload()
-            : state.probe ? probePayload()
-              : graphPayload();
+          : state.filter ? filterPayload()
+            : state.overlap ? overlapPayload()
+              : state.probe ? probePayload()
+                : graphPayload();
       respond(requestId, ok(payload));
       return;
     }
@@ -360,21 +392,35 @@ const stageSnapshot = async page => {
 const geomOnly = snapshot => ({ ...snapshot, draws: null });
 const sameStage = (after, before, message) => assert.deepEqual(geomOnly(after), geomOnly(before), message);
 
-// The sphere, mirrored from graph_scene.rs. Fixture geometry only (cases A-H
-// use the 60-node grid; P/H use the probe payload).
-const TAU = Math.PI * 2;
+// The sphere, mirrored from `SphereMap::new` in graph_scene.rs: Lambert
+// azimuthal equal-area about the payload's coordinate median, pre-rotated by
+// the camera pitch. The median and rmax come from whatever payload the lane
+// serves (grid / probe / overlap / filter), never from a hard-coded centre.
 const PITCH = 0.261_799_4;
-const wrapPi = angle => {
-  const wrapped = ((angle + Math.PI) % TAU + TAU) % TAU - Math.PI;
-  return wrapped;
+const sphereMap = nodes => {
+  const xs = nodes.map(n => n[1]).sort((a, b) => a - b);
+  const ys = nodes.map(n => n[2]).sort((a, b) => a - b);
+  const cx = xs[Math.floor(xs.length / 2)];
+  const cy = ys[Math.floor(ys.length / 2)];
+  let rmax = 0;
+  for (const n of nodes) rmax = Math.max(rmax, Math.hypot(n[1] - cx, n[2] - cy));
+  const cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+  return nodes.map(n => {
+    const dx = n[1] - cx, dy = n[2] - cy;
+    const r = rmax < 1e-6 ? 0 : Math.min(Math.hypot(dx, dy) / rmax, 1);
+    const t = 2 * Math.asin(r), a = Math.atan2(dy, dx);
+    const qx = Math.sin(t) * Math.cos(a), qy = Math.sin(t) * Math.sin(a), qz = Math.cos(t);
+    return { x: qx, y: qy * cp + qz * sp, z: -qy * sp + qz * cp };
+  });
 };
-const gridPoint = index => ({
-  lam: wrapPi((TAU * ((index % COLS) + 4)) / 9),
-  phi: Math.asin(2 * (Math.floor(index / COLS) / 5) - 1),
-});
-const probePoint = index => (index < N
-  ? gridPoint(index)
-  : { lam: index === N + 5 ? 0.01 : PROBE_LAMBDAS[index - N], phi: gridPoint(3 * COLS).phi });
+const gridScene = sphereMap(fixtureNodes());
+const probeScene = sphereMap(probeNodes(false));
+const overlapScene = sphereMap(probeNodes(true));
+const filterScene = sphereMap(filterNodes());
+const gridPoint = i => gridScene[i];
+const probePoint = i => probeScene[i];
+const overlapPoint = i => overlapScene[i];
+const filterPoint = i => filterScene[i];
 
 const readCamera = async page => {
   const rect = await stageRect(page);
@@ -389,21 +435,24 @@ const readCamera = async page => {
   };
 };
 
-// project(): CSS px stage-local -> page px. None above the horizon.
+// project(): CSS px stage-local -> page px. `null` above the horizon.
 const projectPoint = (cam, point) => {
+  const projected = projectRaw(cam, point);
+  return projected && projected.z2 > 0.25 ? projected : null;
+};
+
+// project_raw(): the same pixel without the horizon cull, so a culled point's
+// pixel can still be probed for darkness (P4).
+const projectRaw = (cam, point) => {
   const mount = 0.42 * Math.min(cam.w, cam.h);
-  const x = Math.cos(point.phi) * Math.sin(point.lam);
-  const y = Math.sin(point.phi);
-  const z = Math.cos(point.phi) * Math.cos(point.lam);
   const cy = Math.cos(cam.yaw);
   const sy = Math.sin(cam.yaw);
-  const x1 = x * cy + z * sy;
-  const z1 = -x * sy + z * cy;
+  const x1 = point.x * cy + point.z * sy;
+  const z1 = -point.x * sy + point.z * cy;
   const cp = Math.cos(PITCH);
   const sp = Math.sin(PITCH);
-  const y2 = y * cp - z1 * sp;
-  const z2 = y * sp + z1 * cp;
-  if (z2 <= 0.25) return null;
+  const y2 = point.y * cp - z1 * sp;
+  const z2 = point.y * sp + z1 * cp;
   const k = 4 / (4 - z2);
   return {
     x: cam.rect.left + cam.w / 2 + cam.scale * mount * x1 * k + cam.tx,
@@ -1013,7 +1062,10 @@ async function caseF(base) {
       dpr2: { p95: Number(p95.toFixed(2)), max: Number(max.toFixed(2)) },
       dpr1: { p95: Number(smallP95.toFixed(2)), max: Number(smallFrames[smallFrames.length - 1].toFixed(2)) },
     }));
-    assert.ok(max <= 120, `F: max frame ${max.toFixed(1)} ms is a gross regression, not the software-raster floor`);
+    // The azimuthal map carries 1.56× more of the BIG fixture onto the front
+    // face (2,267 -> 3,533), so the tripwire keeps its 2.4× margin over the
+    // measured max rather than tracking the drawn count.
+    assert.ok(max <= 190, `F: max frame ${max.toFixed(1)} ms is a gross regression, not the software-raster floor`);
     assert.deepEqual(page.failures, [], 'F: no failed fulfilments');
     console.log('PASS F', JSON.stringify({
       nodes: BIG, draws: [measured.draws[0], measured.draws[measured.draws.length - 1]],
@@ -1094,8 +1146,8 @@ async function caseH(base) {
     page.state.overlap = true;
     await load(page, base);
     await pinStage(page, 1292, 896);
-    const kept = await spherePixel(page, 35, probePoint);
-    const hidden = await spherePixel(page, N + 5, probePoint);
+    const kept = await spherePixel(page, 35, overlapPoint);
+    const hidden = await spherePixel(page, N + 5, overlapPoint);
     const separation = Math.hypot(hidden.x - kept.x, hidden.y - kept.y);
     assert.ok(separation > 3 && separation < 8, `H: the pair must overlap inside the 8 px pick radius, got ${separation.toFixed(2)} px`);
 
@@ -1238,26 +1290,27 @@ async function caseP(base) {
     // P2: the front node paints at its projection; a far control pixel is dark.
     await fresh();
     const rect = await stageRect(page);
-    const front = await spherePixel(page, 35, probePoint);
+    let front = await spherePixel(page, 35, probePoint);
     assert.ok(nearColour(await pixelAt(page, front), fill), 'P2: the front node paints at its projection');
     const controlPx = await canvasPixel(page, rect.width - 20, 20);
     assert.ok(controlPx[3] < 10, `P2: the control pixel is dark, alpha ${controlPx[3]}`);
 
     // P3: the limb node paints where the projection puts it; its mirror is dark.
-    const limb = await spherePixel(page, N + 2, probePoint);
+    let limb = await spherePixel(page, N + 2, probePoint);
     assert.ok(nearColour(await pixelAt(page, limb), fill), 'P3: the limb node paints at its projection');
     const mirrorX = 2 * (rect.left + rect.width / 2) - limb.x;
     const mirrorPx = await pixelAt(page, { x: mirrorX, y: limb.y });
     assert.ok(mirrorPx[3] < 10, `P3: its mirror pixel is dark, alpha ${mirrorPx[3]}`);
 
-    // P4: the back face is culled, node 35 still lit in the same frame.
+    // P4: the back face is culled, node 35 still lit in the same frame. The dark
+    // pixel is the culled probe's own raw projection (no hand constant survives).
     const back = await spherePixel(page, N + 3, probePoint);
-    assert.equal(back, null, 'P4: lambda 2.36 is behind the horizon');
-    const backPx = await canvasPixel(page, 870.9, 326.3);
+    assert.equal(back, null, 'P4: the r = 0.750 probe is behind the horizon');
+    const backPx = await pixelAt(page, projectRaw(await readCamera(page), probePoint(N + 3)));
     assert.ok(backPx[3] < 10, `P4: the back-face pixel is dark, alpha ${backPx[3]}`);
     assert.ok(nearColour(await pixelAt(page, front), fill), 'P4: node 35 is lit in the same frame');
 
-    // P5: near paints over far. Select the far node; the sample 1.13 px from the
+    // P5: near paints over far. Select the far node; the sample 3.72 px from the
     // near centre (on the far ring, inside the near fill) stays the fill colour.
     const near = await spherePixel(page, N, probePoint);
     const far = await spherePixel(page, N + 1, probePoint);
@@ -1274,19 +1327,34 @@ async function caseP(base) {
     assert.ok(nearColour(selectedPx, fill), `P5: the near fill covers the far ring, got ${JSON.stringify(selectedPx)}`);
     assert.ok(!nearColour(selectedPx, accent, 30), 'P5: the sample is not the accent ring');
 
-    // P6: the filter gates the paint (the project-1 probes go dark).
-    const filtered = await spherePixel(page, N + 4, probePoint);
-    const visibleBefore = (await readStatus(page)).visible;
+    // P6: the filter gates the paint, and the scene is built once from the whole
+    // payload so the globe does not move. Its own 90-node fixture: the 60-grid
+    // (project 0) plus 30 project-1 extras at (1100, 1380). The extras move the
+    // median (1500 -> 1320) and rmax (349.9 -> 456.9), so a per-filter rebuild
+    // would shift node 35 by 329.3 px and this pixel would go dark.
+    page.state.probe = false;
+    page.state.filter = true;
+    await fresh();
+    const kept = await spherePixel(page, 35, filterPoint);
+    const extra = await spherePixel(page, 60, filterPoint);
+    const visibleAll = (await readStatus(page)).visible;
+    assert.equal(visibleAll, 90, 'P6: the filter fixture is 90 nodes');
     await selectFilter(page, '0');
-    const hiddenPx = await pixelAt(page, filtered);
-    assert.ok(hiddenPx[3] < 10, `P6: the project-1 probe goes dark, alpha ${hiddenPx[3]}`);
-    assert.ok((await readStatus(page)).visible < visibleBefore, 'P6: the visible count falls');
-    await selectFilter(page, '');
-    assert.ok(nearColour(await pixelAt(page, filtered), fill), 'P6: clearing the filter repaints it');
+    const keptPx = await pixelAt(page, kept);
+    assert.ok(nearColour(keptPx, fill), `P6: node 35 keeps its correct-map pixel, got ${JSON.stringify(keptPx)}`);
+    const extraPx = await pixelAt(page, extra);
+    assert.ok(extraPx[3] < 10, `P6: the filtered-out extra is not painted, alpha ${extraPx[3]}`);
+    const visibleKept = (await readStatus(page)).visible;
+    assert.equal(visibleKept, 60, `P6: the visible count falls to the grid, got ${visibleKept}`);
+    page.state.filter = false;
+    page.state.probe = true;
+    await fresh();
+    front = await spherePixel(page, 35, probePoint);
+    limb = await spherePixel(page, N + 2, probePoint);
 
     // P7: perspective grows the disc toward the camera. At 7 px from the centre
-    // node 35 is inside its 7.19 px fill and the limb node is outside its
-    // 5.92 px fill; the near sample is antialiased, so grade coverage, not the
+    // node 35 is inside its 7.20 px fill and the limb node is outside its
+    // 5.85 px fill; the near sample is antialiased, so grade coverage, not the
     // solid-fill threshold the centres use.
     const near7 = await canvasPixel(page, front.x - rect.left + 7, front.y - rect.top);
     assert.ok(near7[3] > 20, `P7: 7 px from node 35 is inside its fill, alpha ${near7[3]}`);
@@ -1317,7 +1385,7 @@ async function caseP(base) {
       P3: { limb: [limb.x, limb.y] },
       P4: { back: null },
       P5: { gap: Number(gapPx.toFixed(2)), sample: [Number(sample.x.toFixed(1)), Number(sample.y.toFixed(1))] },
-      P6: { visible: [visibleBefore, (await readStatus(page)).visible] },
+      P6: { visible: [visibleAll, visibleKept] },
       P7: { fill: [Number((front.r * 0.9).toFixed(2)), Number((limb.r * 0.9).toFixed(2))] },
       P8: { backing },
     }));
