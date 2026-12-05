@@ -50,24 +50,30 @@ and its 5.89 % overplot is named and mitigated by the pick rule, not hidden.
 ## The stratified pass
 
 Sort nodes by `(r, index)`, cut into 8 equal-count bands, and inside each band of at least 144 nodes
-sort by `(atan2, r, index)` and set the angle to the band's `k`-th sector centre. `BAND_MIN = 144` is
-arithmetic: a band smaller than 144 cannot fill 144 sectors, so it is skipped and its angles stay the
-true `atan2`. The pass is a pure function of the sorted payload — no hash iteration, no seed — so the
+sort by `(atan2, r, index)` and assign `angle = -PI + TAU*(k + 0.5)/m` to the node at rank `k`.
+`BAND_MIN = 144` is arithmetic: a band smaller than 144 cannot fill 144 sectors, so it is skipped and
+its angles stay the true `atan2`. The pass is a pure function of the sorted payload — no hash iteration, no seed — so the
 map is deterministic and identical between the Rust side and the CDP mirror.
 
-Measured on the adopted arm: each band assigns its nodes uniform 2.5 deg sector centres, and the widest
-*rendered* angular gap is 4.80 deg in band 0 and 2.40 deg in bands 1-7. Band 0's extra 2.40 deg is the
-exact-centre node: it is assigned a slot, paints at the stage centre, so its slot reads empty (1 empty
-2.5 deg sector in band 0; none in the other seven) and one neighbour slot holds two nodes.
+Measured on the live payload (`.tmp/graph.json`, 6,572 nodes), re-derived with
+`node .tmp/scratch/bands-verify.cjs` (a term-for-term mirror of `FlatMap::new`): the eight equal-count
+bands hold 822/821/822/821/822/821/822/821 nodes, every one at or above `BAND_MIN = 144`, and the pass
+runs in all eight. Its assignment is `angle = -PI + TAU*(k + 0.5)/m` per band, a `360/m` step: 0.4380 deg
+in a 822-node band and 0.4385 deg in an 821-node one. On the 144-sector (2.5 deg) measurement grid every
+band ends with 0 empty sectors (band 7 has 22 empty before the pass), and the widest assigned step is
+0.4385 deg.
 
-The thin-slice floor is arithmetic, not a defect: a band of `m` nodes can occupy at most `m` of the 144
-sectors, so `144 - m` sectors are the hard floor for an injective angular assignment. The gate measured
-the thin slices directly: 130 empty for 15 nodes in `[0.605, 0.6129338]` (floor 129 — the one extra is
-the centre node's slot), 134 for 10 nodes in `[0.598, 0.605]` (floor 134), 61 for 109 nodes in
-`[0.55, 0.60]` (floor 35 — the pass is skipped there, so their angles stay the uneven `atan2`). Those
-slices are node-starved: the pass runs only for `m >= BAND_MIN = 144`, so no band size it accepts can
-be evened below `144 - m`, and the slices at `m = 10..109` are never evened at all. The pass has no CDP
-coverage of its own (the fixtures are below `BAND_MIN`); the 1200-node wasm test is its only gate.
+On the 1,200-node `grid_map(30,40,1.0)` fixture — 150 nodes per band, `360/m = 2.4000 deg` — the widest
+gap between neighbouring assigned angles over the painted nodes is 4.80 deg in band 0 and 2.40 deg in
+bands 1-7, and the 144-sector grid leaves 1 empty sector in band 0 and 0 in the other seven. Band 0's 150
+nodes include the fixture's single `rho = 0` node, which paints at the centre; bands 1-7 paint all 150.
+
+The thin-slice arithmetic is `144 - min(m, 144)`: the fewest empty sectors an injective assignment of `m`
+nodes into 144 sectors can leave. The gate's three slices, empty 2.5 deg sectors pre-pass -> post-pass:
+129 -> 130 for 15 nodes (`r 0.605313-0.611877`), 134 -> 134 for 10 (`0.598369-0.604182`), 82 -> 61 for
+109 (`0.550024-0.598432`); all three lie inside band 7, and the residual empties are collisions — one
+sector can hold several nodes. The pass has no CDP coverage of its own (the fixtures are below
+`BAND_MIN`); the 1200-node wasm test is its only gate.
 
 ## Consequences
 
