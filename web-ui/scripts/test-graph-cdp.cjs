@@ -920,16 +920,13 @@ async function caseC(base) {
   }
 }
 
-// D: the renderer contract. Exactly one canvas in the stage, Canvas2D here (the
-// probe finds no WebGL2 in this container), its backing store sized from the
-// stage at the device ratio, and all ten retired hooks absent.
+// D: the canvas contract. Exactly one canvas in the stage, its backing store
+// sized from the stage at the device ratio, and every retired hook absent.
 async function caseD(base) {
   const page = await openPage(`${base}/graph`);
   try {
     await override(page, 1600, 1000, 1);
     await load(page, base);
-    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-renderer') !== null`, 'data-renderer');
-    assert.equal(await attrRequired(page, 'data-renderer'), 'canvas2d', 'D: the probe falls back to Canvas2D here');
     const canvases = await page.evaluate(`document.querySelectorAll('.graph-stage canvas').length`);
     assert.equal(canvases, 1, 'D: exactly one canvas in the stage');
     const status = await readStatus(page);
@@ -939,21 +936,16 @@ async function caseD(base) {
     })()`);
     assert.equal(backing.w, Math.round(status.stageW * status.dpr), `D: backing width ${backing.w} != stage x dpr`);
     assert.equal(backing.h, Math.round(status.stageH * status.dpr), `D: backing height ${backing.h} != stage x dpr`);
-    assert.equal(status.renderer, 'canvas2d', 'D: data-renderer names the Canvas2D arm');
     const retired = [
-      'data-theta', 'data-rebuilds', 'data-raster-px', 'data-strip-px', 'data-mem-mb',
-      'data-rebuild-ms', 'data-base-dpr', 'data-overlay-dpr', 'data-margin-x', 'data-margin-y',
+      'data-renderer', 'data-theta', 'data-rebuilds',
+      'data-raster-px', 'data-strip-px', 'data-mem-mb', 'data-rebuild-ms',
+      'data-base-dpr', 'data-overlay-dpr', 'data-margin-x', 'data-margin-y',
     ];
     for (const name of retired) {
       assert.equal(await attr(page, name), null, `D: the retired hook ${name} is gone`);
     }
     assert.deepEqual(page.failures, [], 'D: no failed fulfilments');
-    const probe = await page.evaluate(`(() => {
-      const make = () => document.createElement('canvas');
-      const has = (name) => Boolean(make().getContext(name));
-      return { webgl2: has('webgl2'), webgl: has('webgl') };
-    })()`);
-    console.log('PASS D', JSON.stringify({ renderer: status.renderer, canvases, backing, dpr: status.dpr, probe }));
+    console.log('PASS D', JSON.stringify({ renderer: await attr(page, 'data-renderer'), canvases, backing, dpr: status.dpr }));
   } finally {
     await page.close();
   }

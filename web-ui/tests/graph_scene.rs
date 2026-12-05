@@ -7,9 +7,8 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::GraphMap;
 use web_ui::graph_scene::{
-    Camera, Frame, HORIZON_Z, Mark, NodeVertex, PICK_RADIUS, PITCH, Renderer, ScenePoint,
-    SphereMap, choose_renderer, perspective_k, pick_frame, project, ring_radius, unproject,
-    zoom_about,
+    Camera, Frame, HORIZON_Z, Mark, NodeVertex, PICK_RADIUS, PITCH, ScenePoint, SphereMap,
+    perspective_k, pick_frame, project, ring_radius, unproject, zoom_about,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -781,10 +780,4 @@ fn test_frame_marks_the_state_for_the_ring() {
 fn test_ring_radius_is_fill_plus_gap() {
     assert!(close(ring_radius(8.0), 8.7, 1e-5));
     assert!(close(ring_radius(6.0), 6.9, 1e-5));
-}
-
-#[wasm_bindgen_test]
-fn test_choose_renderer_prefers_webgl2_and_falls_back() {
-    assert_eq!(choose_renderer(true), Renderer::WebGl2);
-    assert_eq!(choose_renderer(false), Renderer::Canvas2d);
 }

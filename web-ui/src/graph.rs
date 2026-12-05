@@ -27,8 +27,8 @@ use crate::api::envelope::ApiError;
 use crate::api_request::{self, RequestSpec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
-    Camera, Frame, GlScene, Mark, PICK_RADIUS, PITCH, Renderer, SphereMap, YAW_PER_PX,
-    choose_renderer, draw_canvas2d, gl_draw, gl_init, pick_frame, project, wrap_pi, zoom_about,
+    Camera, Frame, Mark, PICK_RADIUS, PITCH, SphereMap, YAW_PER_PX, draw_canvas2d, pick_frame,
+    project, wrap_pi, zoom_about,
 };
 use crate::paths::{self, EndpointId};
 
@@ -230,32 +230,6 @@ fn canvas_2d(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
         .and_then(|context| context.dyn_into::<CanvasRenderingContext2d>().ok())
 }
 
-/// `?gl=0` forces the Canvas2D arm, so a headless CDP run can always read a 2D
-/// canvas.
-fn gl_forbidden() -> bool {
-    web_sys::window()
-        .and_then(|window| window.location().search().ok())
-        .is_some_and(|search| search.contains("gl=0"))
-}
-
-/// A throwaway canvas answers the renderer question: no state is kept from it.
-fn probe_webgl2() -> bool {
-    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
-        return false;
-    };
-    let Ok(element) = document.create_element("canvas") else {
-        return false;
-    };
-    let Ok(canvas) = element.dyn_into::<HtmlCanvasElement>() else {
-        return false;
-    };
-    canvas
-        .get_context("webgl2")
-        .ok()
-        .flatten()
-        .is_some_and(|context| context.is_instance_of::<web_sys::WebGl2RenderingContext>())
-}
-
 /// The fill and ring colours, read from the document once per draw. The panel
 /// background is CSS; the canvas only paints the marks.
 fn theme_colours() -> (String, String) {
@@ -333,12 +307,6 @@ pub fn GraphPanel() -> impl IntoView {
     // The single writer: the draw effect builds the frame and paints it, so the
     // pick and the paint can never disagree.
     let frame = StoredValue::new(Frame::default());
-
-    // The renderer is probed once; `?gl=0` pins Canvas2D. The GL program is
-    // initialised lazily on the first WebGL frame.
-    let renderer = RwSignal::new(choose_renderer(probe_webgl2() && !gl_forbidden()));
-    let gl_scene = StoredValue::new_local(None::<GlScene>);
-    let gl_lost = StoredValue::new_local(None::<Closure<dyn FnMut(web_sys::Event)>>);
 
     let canvas_ref = NodeRef::<html::Canvas>::new();
     let stage_ref = NodeRef::<html::Div>::new();
@@ -466,46 +434,9 @@ pub fn GraphPanel() -> impl IntoView {
         let Some(canvas) = canvas_ref.get() else {
             return;
         };
-        let arm = renderer.get();
-        let ctx2d = if arm == Renderer::Canvas2d {
-            match canvas_2d(&canvas) {
-                Some(ctx) => Some(ctx),
-                None => return,
-            }
-        } else {
-            None
+        let Some(ctx2d) = canvas_2d(&canvas) else {
+            return;
         };
-        if arm == Renderer::WebGl2 && gl_scene.with_value(|scene| scene.is_none()) {
-            let Some(gl) = canvas
-                .get_context("webgl2")
-                .ok()
-                .flatten()
-                .and_then(|context| context.dyn_into::<web_sys::WebGl2RenderingContext>().ok())
-            else {
-                renderer.set(Renderer::Canvas2d);
-                return;
-            };
-            match gl_init(&gl) {
-                Ok(scene) => {
-                    gl_scene.set_value(Some(scene));
-                    let lost: Closure<dyn FnMut(web_sys::Event)> =
-                        Closure::new(move |event: web_sys::Event| {
-                            event.prevent_default();
-                            renderer.set(Renderer::Canvas2d);
-                        });
-                    let _ = canvas.add_event_listener_with_callback(
-                        "webglcontextlost",
-                        lost.as_ref().unchecked_ref(),
-                    );
-                    gl_lost.set_value(Some(lost));
-                }
-                Err(log) => {
-                    web_sys::console::error_1(&log.into());
-                    renderer.set(Renderer::Canvas2d);
-                    return;
-                }
-            }
-        }
 
         let empty = empty_map();
         let map_ref = payload.as_ref().unwrap_or(&empty);
@@ -550,34 +481,11 @@ pub fn GraphPanel() -> impl IntoView {
             dpr: device_dpr(),
         };
         let (fill, accent) = theme_colours();
-        let arm = renderer.get_untracked();
         frame.update_value(|frame| {
             frame.build(map_ref, scene_ref, &camera, filter_now, layer_now, mark_of);
             canvas.set_width(frame.w);
             canvas.set_height(frame.h);
-            if arm == Renderer::Canvas2d {
-                if let Some(ctx) = &ctx2d {
-                    draw_canvas2d(ctx, frame, &fill, &accent);
-                }
-                return;
-            }
-            let gl = canvas
-                .get_context("webgl2")
-                .ok()
-                .flatten()
-                .and_then(|context| context.dyn_into::<web_sys::WebGl2RenderingContext>().ok());
-            let mut painted = false;
-            if let Some(gl) = gl {
-                gl_scene.update_value(|scene| {
-                    painted = scene
-                        .as_mut()
-                        .is_some_and(|scene| gl_draw(scene, &gl, frame, &fill, &accent));
-                });
-            }
-            if !painted {
-                gl_scene.set_value(None);
-                renderer.set(Renderer::Canvas2d);
-            }
+            draw_canvas2d(&ctx2d, frame, &fill, &accent);
         });
         draws.update(|count| *count += 1);
     });
@@ -934,10 +842,6 @@ pub fn GraphPanel() -> impl IntoView {
             {filter_row}
             <p
                 data-testid="graph-status"
-                data-renderer=move || match renderer.get() {
-                    Renderer::WebGl2 => "webgl",
-                    Renderer::Canvas2d => "canvas2d",
-                }
                 data-node-count=move || node_count().to_string()
                 data-edge-count=move || edge_count().to_string()
                 data-visible-count=move || visible_count().to_string()
@@ -986,12 +890,7 @@ pub fn GraphPanel() -> impl IntoView {
                 on:pointerleave=on_leave
                 on:wheel=on_wheel
             >
-                {move || {
-                    // Reading the arm recreates the element on a flip: a canvas
-                    // that held a WebGL context can never hand out a 2D one.
-                    let _ = renderer.get();
-                    view! { <canvas data-testid="graph-canvas" node_ref=canvas_ref></canvas> }
-                }}
+                <canvas data-testid="graph-canvas" node_ref=canvas_ref></canvas>
                 {tooltip}
             </div>
             <OverlayDrawer
