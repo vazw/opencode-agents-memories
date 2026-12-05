@@ -128,7 +128,8 @@ const overlapPayload = () => ({ ...probePayload(), nodes: probeNodes(true) });
 
 // P6's own fixture: the 60-grid (project 0) plus 30 project-1 nodes at x 1100, so
 // the extras move the median (1500 -> 1320) and rmax (349.9 -> 456.9). A rebuild
-// per filter would therefore shift node 35 by 329.3 px; the correct map keeps it.
+// per filter would therefore paint node 35 at (646,448) instead of its whole-map
+// (794.24,448) — a 148.24 px shift; the correct map keeps it.
 const FILTER_EXTRAS = 30;
 const filterNodes = () => {
   const nodes = fixtureNodes().map(([id, x, y, , type, pinned, degree, text]) => [id, x, y, 0, type, pinned, degree, text]);

@@ -55,9 +55,19 @@ arithmetic: a band smaller than 144 cannot fill 144 sectors, so it is skipped an
 true `atan2`. The pass is a pure function of the sorted payload — no hash iteration, no seed — so the
 map is deterministic and identical between the Rust side and the CDP mirror.
 
-Measured on the adopted arm: 0 of 8 bands empty; the thin-slice `144 - m` floor leaves the outermost
-band with a 9.5 deg span, the largest gap in any sector grid. The pass has no CDP coverage of its own
-(the fixtures are below `BAND_MIN`); the 1200-node wasm test is its only gate.
+Measured on the adopted arm: each band assigns its nodes uniform 2.5 deg sector centres, and the widest
+*rendered* angular gap is 4.80 deg in band 0 and 2.40 deg in bands 1-7. Band 0's extra 2.40 deg is the
+exact-centre node: it is assigned a slot, paints at the stage centre, so its slot reads empty (1 empty
+2.5 deg sector in band 0; none in the other seven) and one neighbour slot holds two nodes.
+
+The thin-slice floor is arithmetic, not a defect: a band of `m` nodes can occupy at most `m` of the 144
+sectors, so `144 - m` sectors are the hard floor for an injective angular assignment. The gate measured
+the thin slices directly: 130 empty for 15 nodes in `[0.605, 0.6129338]` (floor 129 — the one extra is
+the centre node's slot), 134 for 10 nodes in `[0.598, 0.605]` (floor 134), 61 for 109 nodes in
+`[0.55, 0.60]` (floor 35 — the pass is skipped there, so their angles stay the uneven `atan2`). Those
+slices are node-starved: the pass runs only for `m >= BAND_MIN = 144`, so no band size it accepts can
+be evened below `144 - m`, and the slices at `m = 10..109` are never evened at all. The pass has no CDP
+coverage of its own (the fixtures are below `BAND_MIN`); the 1200-node wasm test is its only gate.
 
 ## Consequences
 
