@@ -27,8 +27,8 @@ use crate::api_request::{self, RequestSpec};
 use crate::core_screens::{ProfileView, get_user_profile_spec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
-    FlatMap, Frame, Hit, Mark, PaintGate, View, draw_canvas2d, hit_test, label_for, project,
-    project_root, zoom_about,
+    FlatMap, Frame, Hit, Mark, PaintGate, View, drag_exceeded, draw_canvas2d, hit_test, label_for,
+    project, project_root, zoom_about,
 };
 use crate::paths::{self, EndpointId};
 
@@ -301,6 +301,13 @@ pub fn GraphPanel() -> impl IntoView {
     let stage_w = RwSignal::new(0.0f32);
     let stage_h = RwSignal::new(0.0f32);
     let draws = RwSignal::new(0u32);
+    // Every drag paint's effective dpr, for the CDP F proof that the one-time
+    // 12 MP -> 3 MP resize never repaints the 12 MP store: the proof asserts
+    // this list is all 1s. Accumulated non-reactively (a `StoredValue`, no
+    // per-frame notify) and published to `paint_dprs` once when the drag ends,
+    // so the instrumentation adds no steady-state reactive work.
+    let paint_log = StoredValue::new(Vec::<u8>::new());
+    let paint_dprs = RwSignal::new(Vec::<u8>::new());
     // True from pointerdown to the terminal pointer path; drives the drag dpr.
     let panning = RwSignal::new(false);
     // The profile root's label; the initial "You" survives a failed read.
@@ -511,6 +518,7 @@ pub fn GraphPanel() -> impl IntoView {
             }
         };
 
+        let dragging = panning.get();
         let view = View {
             mount: View::mount_for(w, h),
             scale: t.scale,
@@ -518,7 +526,7 @@ pub fn GraphPanel() -> impl IntoView {
             ty: t.ty,
             w,
             h,
-            dpr: paint_dpr(device_dpr(), panning.get()),
+            dpr: paint_dpr(device_dpr(), dragging),
         };
         let (fill, accent) = theme_colours();
         frame.update_value(|frame| {
@@ -532,6 +540,17 @@ pub fn GraphPanel() -> impl IntoView {
             draw_canvas2d(&ctx2d, frame, &fill, &accent);
         });
         draws.update(|count| *count += 1);
+        // The F proof: log every drag paint's effective dpr. A dpr-2 entry here
+        // would mean the 12 MP store was repainted mid-drag (a real stutter).
+        // Non-reactive: a bare `Vec` push, no notify, no per-frame DOM write.
+        if dragging {
+            paint_log.update_value(|log| {
+                log.push(view.dpr.round() as u8);
+                if log.len() > 256 {
+                    log.drain(..log.len() - 256);
+                }
+            });
+        }
     });
 
     // The stage's client rect drives the view — never the window's.
@@ -612,30 +631,36 @@ pub fn GraphPanel() -> impl IntoView {
         event.prevent_default();
         let at = (event.client_x() as f32, event.client_y() as f32);
         drag_state.update_value(|state| state.begin(at));
-        // Paint at dpr 1 from here to the terminal pointer path; a click pays
-        // one resize.
-        panning.set(true);
+        // No pan and no dpr drop until the pointer actually travels: a click
+        // must not resize the backing store or pan by its drift.
         let t = transform.get_untracked();
         tx0.set_value(t.tx);
         ty0.set_value(t.ty);
+        // A fresh drag starts a fresh paint log.
+        paint_log.set_value(Vec::new());
     };
 
     let on_move = move |event: leptos::ev::PointerEvent| {
         let current = (event.client_x() as f32, event.client_y() as f32);
         if drag_state.with_value(|state| state.active) {
             let (dx, dy) = drag_state.with_value(|state| state.delta(current));
-            if dx.abs() > 3.0 || dy.abs() > 3.0 {
+            let moved = drag_state.with_value(|state| state.moved) || drag_exceeded(dx, dy);
+            if moved {
                 drag_state.update_value(|state| state.moved = true);
+                // Arm the pan and the dpr drop only once the press is a drag.
+                if !panning.get_untracked() {
+                    panning.set(true);
+                }
+                let (x0, y0) = (tx0.get_value(), ty0.get_value());
+                // Absolute targets and one rAF: the last move of the burst wins.
+                if gate
+                    .try_update_value(|gate| gate.offer(x0 + dx, y0 + dy))
+                    .unwrap_or(false)
+                {
+                    request_paint();
+                }
             }
-            let (x0, y0) = (tx0.get_value(), ty0.get_value());
-            // Absolute targets and one rAF: the last move of the burst wins.
-            if gate
-                .try_update_value(|gate| gate.offer(x0 + dx, y0 + dy))
-                .unwrap_or(false)
-            {
-                request_paint();
-            }
-            // A drag never sets `hover`: the tooltip would chase the pan and a
+            // A press never sets `hover`: the tooltip would chase the pan and a
             // pan would read as a pick.
             return;
         }
@@ -652,17 +677,25 @@ pub fn GraphPanel() -> impl IntoView {
         if !drag_state.with_value(|state| state.active) {
             return;
         }
-        // Flush before restoring dpr: the final move is painted at its final
-        // position, then the terminal draw runs at the device ratio.
-        if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
-            transform.update(|t| {
-                t.tx = tx;
-                t.ty = ty;
-            });
-        }
-        panning.set(false);
         let current = (event.client_x() as f32, event.client_y() as f32);
         let moved = drag_state.with_value(|state| state.moved);
+        // Only a drag has a pan to flush and a dpr to restore; a click never
+        // armed either, so it leaves the backing store and transform untouched.
+        if moved {
+            // Flush before restoring dpr: the final move is painted at its final
+            // position, then the terminal draw runs at the device ratio.
+            if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
+                transform.update(|t| {
+                    t.tx = tx;
+                    t.ty = ty;
+                });
+            }
+            if panning.get_untracked() {
+                panning.set(false);
+            }
+            // Publish the drag's paint-dpr log for the CDP F proof.
+            paint_dprs.set(paint_log.get_value());
+        }
         // Disarmed on both paths: `on_move` gates only on `active`, so a settle
         // that left it set would make the next plain hover pan.
         drag_state.update_value(|state| state.end());
@@ -690,7 +723,10 @@ pub fn GraphPanel() -> impl IntoView {
                 t.ty = ty;
             });
         }
-        panning.set(false);
+        if panning.get_untracked() {
+            panning.set(false);
+            paint_dprs.set(paint_log.get_value());
+        }
         drag_state.update_value(|state| state.end());
     };
 
@@ -701,7 +737,10 @@ pub fn GraphPanel() -> impl IntoView {
                 t.ty = ty;
             });
         }
-        panning.set(false);
+        if panning.get_untracked() {
+            panning.set(false);
+            paint_dprs.set(paint_log.get_value());
+        }
         // A pointer that leaves mid-drag ends the drag, or it strands dpr 1.
         drag_state.update_value(|state| state.end());
         if hover.get_untracked().is_some() {
@@ -752,6 +791,16 @@ pub fn GraphPanel() -> impl IntoView {
     // ratio otherwise. The CDP F/F2/F3 probes assert this returns to 2.
     let dpr = move || format!("{}", paint_dpr(device_dpr(), panning.get()));
     let draw_count = move || draws.get().to_string();
+    // The CDP F proof reads the drag paints' effective dprs. Empty until a drag
+    // paints; all `1` on correct code (a `2` here would be a 12 MP repaint).
+    let paint_dpr_log = move || {
+        paint_dprs.with(|log| {
+            log.iter()
+                .map(|dpr| dpr.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+    };
     // Frame-derived counters. `draws.get()` is tracked so the read refreshes on
     // every paint; `frame` itself is a plain StoredValue and would not notify.
     let cross_edges = move || {
@@ -971,6 +1020,7 @@ pub fn GraphPanel() -> impl IntoView {
                 data-stage-w=move || stage_width().to_string()
                 data-stage-h=move || stage_height().to_string()
                 data-draws=draw_count
+                data-paint-dprs=paint_dpr_log
                 data-drawer-open=move || drawer_open.get().to_string()
             >
                 {move || match (load_error.get(), map.get()) {

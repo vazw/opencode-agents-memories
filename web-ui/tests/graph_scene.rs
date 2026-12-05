@@ -7,9 +7,9 @@ use std::f32::consts::{PI, TAU};
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{GraphMap, Layer};
 use web_ui::graph_scene::{
-    BANDS, CAP, FlatMap, FlatPoint, Frame, Hit, MIN_WEDGE, Mark, NodeVertex, PICK_RADIUS,
-    PROFILE_R, PROJECT_R, R_IN, R_OUT, R_P, RootVertex, View, hit_test, label_for, pick_frame,
-    pick_root, project, project_root, ring_radius, zoom_about,
+    BANDS, CAP, DRAG_THRESHOLD, FlatMap, FlatPoint, Frame, Hit, MIN_WEDGE, Mark, NodeVertex,
+    PICK_RADIUS, PROFILE_R, PROJECT_R, R_IN, R_OUT, R_P, RootVertex, View, drag_exceeded, hit_test,
+    label_for, pick_frame, pick_root, project, project_root, ring_radius, zoom_about,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -969,4 +969,32 @@ fn test_frame_marks_the_state_for_the_ring() {
 fn test_ring_radius_is_fill_plus_gap() {
     assert!(close(ring_radius(8.0), 8.7, 1e-5));
     assert!(close(ring_radius(6.0), 6.9, 1e-5));
+}
+
+#[wasm_bindgen_test]
+fn test_drag_threshold_separates_a_click_from_a_pan() {
+    // A 4 px drift is a click: the 3.0 mutant (today's literal) calls it a pan.
+    assert!(!drag_exceeded(4.0, 0.0), "4.0 px must not be a drag");
+    // Exactly the threshold is still a click: the `>=` mutant makes it a drag.
+    assert!(
+        !drag_exceeded(0.0, -DRAG_THRESHOLD),
+        "exactly DRAG_THRESHOLD on y must be a click"
+    );
+    assert!(
+        !drag_exceeded(DRAG_THRESHOLD, 0.0),
+        "exactly DRAG_THRESHOLD on x must be a click"
+    );
+    // Just past the threshold is a drag: a never-true mutant (huge threshold, or `&&`) fails.
+    assert!(
+        drag_exceeded(DRAG_THRESHOLD + 0.01, 0.0),
+        "just past the threshold is a drag"
+    );
+    // A click must still release inside the pick disc of the point it started on.
+    assert!(
+        DRAG_THRESHOLD < PICK_RADIUS,
+        "the threshold must stay inside the pick radius"
+    );
+    // Non-finite deltas never start a pan (NaN comparisons are false).
+    assert!(!drag_exceeded(f32::NAN, 0.0), "a NaN x delta is not a drag");
+    assert!(!drag_exceeded(0.0, f32::NAN), "a NaN y delta is not a drag");
 }

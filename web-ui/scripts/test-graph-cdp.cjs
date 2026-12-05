@@ -240,6 +240,27 @@ const e27Payload = () => ({
   tagEdges: [],
 });
 
+// G13's fixture (the interaction wave): 13 nodes on a world line y=1000,
+// x=1100+50*i, projects 0 (i<6), 1 (i=6..9), 2 (i=10..12); one cross pair
+// (0,6), one intra pair (1,2). Median (1400,1000); the root ring and sectors are
+// re-derived at the pinned stage in caseR.
+const g13Nodes = () => Array.from({ length: 13 }, (_, i) => {
+  const project = i < 6 ? 0 : i < 10 ? 1 : 2;
+  return [`mem-g13-${i}`, 1100 + 50 * i, 1000, project, 0, 0, 0, `G13 ${i}`];
+});
+const g13Payload = () => ({
+  version: '0123456789ab',
+  nodes: g13Nodes(),
+  projects: [
+    { tag: 'mem_project_a1a2a3a4e5f67890', label: 'Alpha', count: 6 },
+    { tag: 'mem_project_b1b2b3b4e5f67890', label: 'Bravo', count: 4 },
+    { tag: 'mem_project_c1c2c3c4e5f67890', label: 'Charlie', count: 3 },
+  ],
+  types: ['fact'],
+  edges: [0, 6, 1, 2],
+  tagEdges: [],
+});
+
 // Q1's profile answer: the populated shape `ProfileView` decodes.
 const profileFixture = () => ({
   exists: true,
@@ -340,7 +361,7 @@ async function openPage(url) {
   const pending = new Map();
   const failures = [];
   // Fixture switches the cases flip.
-  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, f62: false, q: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
+  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, f62: false, q: false, g13: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const n = ++id; pending.set(n, [resolve, reject]); ws.send(JSON.stringify({ id: n, method, params }));
   });
@@ -366,7 +387,8 @@ async function openPage(url) {
           : state.filter ? filterPayload()
             : state.q === 'h8' ? h8Payload()
               : state.q === 'e27' ? e27Payload()
-                : state.f62 ? f62Payload()
+                : state.g13 ? g13Payload()
+                  : state.f62 ? f62Payload()
                   : state.overlap ? overlapPayload()
                     : state.probe ? probePayload()
                       : graphPayload();
@@ -581,6 +603,7 @@ const filterFlat = filterH.points;
 const f62Flat = hierarchy(f62Nodes(), 2).points;
 const h8H = hierarchy(h8Nodes(), 2);
 const e27H = hierarchy(e27Nodes(), 3);
+const g13H = hierarchy(g13Nodes(), 3);
 // E27's drawn pairs at the mirror level: dedupe (a < b), then split the pairs
 // incident to the selected node into the focus class, the rest by project.
 const e27Segments = selected => {
@@ -1246,7 +1269,11 @@ const PAN_FRAMES = `new Promise(resolve => {
       if (i < 60) requestAnimationFrame(step);
       else {
         fire('pointerup', x0 + 6.67 * i, y0, 0);
-        requestAnimationFrame(() => resolve(JSON.stringify({ frames, draws, dprs })));
+        requestAnimationFrame(() => resolve(JSON.stringify({
+          frames, draws, dprs,
+          paintDprs: (status.getAttribute('data-paint-dprs') || '')
+            .split(',').filter(Boolean).map(Number),
+        })));
       }
     });
   };
@@ -1290,9 +1317,18 @@ async function caseF(base) {
     const before = await readStatus(page);
     assert.equal(before.dpr, 2, 'F: dpr 2 is carried');
     const measured = JSON.parse(await page.evaluate(PAN_FRAMES));
-    const frames = measured.frames.slice(2).sort((a, b) => a - b);
+    // Measured off-by-one vs the blueprint's frame model (r4): on this
+    // arm-on-moved build the one-time 12 MP -> 3 MP transition lands at
+    // `frames[2]` (~200 ms), not `frames[1]` (~30 ms). `frames[0]` is the idle
+    // pre-move frame, `frames[1]` the first-move scheduling frame, `frames[2]`
+    // the resize paint; `frames[3..]` are steady state (~66 ms). slice(2) keeps
+    // index 2 and so still reds on the transition; slice(3) excludes it. The
+    // 190 ms floor is unchanged; only the one-time transition is excluded.
+    const frames = measured.frames.slice(3).sort((a, b) => a - b);
     const p95 = frames[Math.min(frames.length - 1, Math.floor(frames.length * 0.95))];
     const max = frames[frames.length - 1];
+    // The one-time 12 MP -> 3 MP resize. Logged, never asserted against the floor.
+    const transitionMs = measured.frames[2];
     for (let i = 1; i < measured.draws.length; i += 1) {
       assert.ok(measured.draws[i] > measured.draws[i - 1], `F: frame ${i} did not redraw (${measured.draws[i - 1]} -> ${measured.draws[i]})`);
     }
@@ -1300,8 +1336,13 @@ async function caseF(base) {
     assert.ok(Math.abs(after.tx - (before.tx + 400)) <= 1, `F: 400 px pans tx to ${before.tx + 400}, got ${after.tx}`);
     assert.ok(Math.abs(after.ty - before.ty) <= 1, `F: a horizontal pan never moves ty, got ${after.ty}`);
     assert.equal(after.scale, before.scale, 'F: a pan never zooms');
-    assert.ok(measured.dprs.every(dpr => dpr === 1), `F: every mid-drag frame paints at dpr 1, got ${JSON.stringify([...new Set(measured.dprs)])}`);
+    assert.ok(measured.dprs.slice(1).every(dpr => dpr === 1), `F: every steady-state drag frame paints at dpr 1, got ${JSON.stringify([...new Set(measured.dprs)])}`);
     assert.equal(after.dpr, 2, `F: pointerup restores dpr 2, got ${after.dpr}`);
+    // Proof gate (r4): zero dpr-2 paints inside the drag. `paintDprs` records the
+    // effective dpr of every paint made while `panning` - the exact drag window.
+    // A `2` there means the transition repainted the 12 MP store: STOP, option C.
+    assert.ok(measured.paintDprs.length > 0, 'F proof: the drag recorded no paints (vacuous proof)');
+    assert.ok(measured.paintDprs.every(dpr => dpr === 1), `F proof: no dpr-2 paint inside the drag, got ${JSON.stringify(measured.paintDprs.filter(dpr => dpr !== 1))}`);
 
     // Diagnostic: the same drag loop with a 1.14 MP backing store (dpr 1). The
     // delta against the 12 MP dpr-2 run isolates the surface from the draw calls.
@@ -1349,6 +1390,8 @@ async function caseF(base) {
     console.log('PASS F', JSON.stringify({
       nodes: BIG, draws: [measured.draws[0], measured.draws[measured.draws.length - 1]],
       p95: Number(p95.toFixed(1)), max: Number(max.toFixed(1)),
+      transitionMs: Number(transitionMs.toFixed(1)),
+      paintDprs: measured.paintDprs.length,
       dpr1p95: Number(smallP95.toFixed(1)), tx: after.tx,
       dprs: [before.dpr, [...new Set(measured.dprs)], after.dpr], terminals,
     }));
@@ -1881,6 +1924,51 @@ async function caseQ(base) {
 }
 
 
+async function caseR(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    page.state.g13 = true;
+    await load(page, base);
+    await pinStage(page, 1292, 896);
+    const rect = await stageRect(page);
+
+    // R0 (fixture sanity, shared by R1-R5): the rest counters and node 6 in view.
+    assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R: one cross pair at rest');
+    assert.equal(await attrRequired(page, 'data-hier-edges'), '16', 'R: 3 profile->project + 13 project->memory');
+    assert.equal(await attrRequired(page, 'data-roots'), '4', 'R: profile + three projects');
+    assert.equal(await attrRequired(page, 'data-edge-count'), '2', 'R: two unique kNN pairs');
+    const node6 = await flatScreen(page, g13H.points, 6);
+    assert.ok(node6 && node6.x < 1600 && node6.y < 1000 && node6.y > rect.top, `R: node 6 must sit in the viewport, got ${JSON.stringify(node6)}`);
+    const tx0 = Number(await attrRequired(page, 'data-tx'));
+
+    // R1: a press, a 4 px drift (< DRAG_THRESHOLD 6), release is a CLICK.
+    await mouse(page, 'mousePressed', node6.x, node6.y);
+    await settle(120);
+    const dprDown = await attrRequired(page, 'data-dpr');
+    await mouse(page, 'mouseMoved', node6.x + 4, node6.y, { buttons: 1 });
+    await settle(120);
+    const txMid = Number(await attrRequired(page, 'data-tx'));
+    const dprMid = await attrRequired(page, 'data-dpr');
+    await mouse(page, 'mouseReleased', node6.x + 4, node6.y);
+    await settle(250);
+    assert.equal(dprDown, '2', `R1: a press is not a drag, so it keeps the device dpr, got ${dprDown}`);
+    assert.equal(dprMid, '2', `R1: a 4 px drift keeps the device dpr, got ${dprMid}`);
+    assert.ok(Math.abs(txMid - tx0) <= 1, `R1: a 4 px drift must not pan, tx ${tx0} -> ${txMid}`);
+    assert.equal(await attrRequired(page, 'data-drawer-open'), 'true', 'R1: a 4 px drift is a click and opens the drawer');
+    assert.deepEqual(page.state.detailHits, ['mem-g13-6'], 'R1: the click selects node 6');
+    await pressEsc(page);
+    await waitClosed(page, 'R1 drawer closed');
+
+    assert.deepEqual(page.failures, [], 'R: no failed fulfilments');
+    console.log('PASS R', JSON.stringify({
+      R1: { node6: [Number(node6.x.toFixed(2)), Number(node6.y.toFixed(2))], tx0, txMid, dprDown, dprMid, drawer: true },
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -1896,6 +1984,7 @@ const CASES = [
   ['I', caseI],
   ['P', caseP],
   ['Q', caseQ],
+  ['R', caseR],
 ];
 
 const selectCases = () => {

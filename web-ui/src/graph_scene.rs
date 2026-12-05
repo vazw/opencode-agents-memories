@@ -20,6 +20,15 @@ use crate::graph::{GraphMap, Layer, clamp_scale, keeps_node};
 pub const MOUNT_FRAC: f32 = 0.42;
 /// The pick radius, CSS px.
 pub const PICK_RADIUS: f32 = 8.0;
+/// The travel past which a press becomes a drag, CSS px. Strictly greater; kept
+/// below `PICK_RADIUS` so a click still releases inside the disc it started on.
+pub const DRAG_THRESHOLD: f32 = 6.0;
+
+/// Whether a pointer delta has crossed the drag threshold on either axis. Strict
+/// `>`: exactly `DRAG_THRESHOLD` is still a click; a non-finite delta is not a drag.
+pub fn drag_exceeded(dx: f32, dy: f32) -> bool {
+    dx.abs() > DRAG_THRESHOLD || dy.abs() > DRAG_THRESHOLD
+}
 /// The accent ring's gap above the drawn fill radius, CSS px.
 pub const RING_GAP: f32 = 1.5;
 /// Equal-count bands per project sector.
