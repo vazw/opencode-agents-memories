@@ -44,7 +44,11 @@ cd web-ui && node scripts/check-class-coverage.mjs --self-test --min-emitted=191
   deleted rule is caught as `missing>0`, a wholesale stylesheet revert as `emitted<191`. Re-derived at
   the graph flat wave (2026-12-05, same pair `sites=254 literal=227 const=22 brace=5 residue=0`,
   `emitted=205 hooks=205`): the gate counts `class=` tokens, not `data-*` hooks, so the wave's hook
-  deletions do not move it.
+  deletions do not move it. Re-derived again at the graph hierarchy wave (2026-12-05, base `6b253b3`,
+  run as the hook runs it with `--min-emitted=191 --self-test`) the pair is still
+  `sites=254 literal=227 const=22 brace=5 residue=0`, `emitted=205 hooks=205` — the inline profile-root
+  label is styled inline and adds no `class=` — and the wasm suite moves 318 -> 325 with
+  `tests/graph_scene.rs` 22 -> 29.
 - `.githooks/pre-commit` runs the same command whenever a `web-ui/` path is staged (missing `node`
   fails the commit — never a silent skip), and `scripts/test-pre-commit.sh` case 17 proves the gate
   names the unwired hook: a fixture carrying the real `web-ui/src` and the post-wave stylesheet with

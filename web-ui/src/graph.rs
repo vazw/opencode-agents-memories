@@ -24,9 +24,11 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ResizeObserver};
 use crate::api::auth::{AuthContext, read_marker_token};
 use crate::api::envelope::ApiError;
 use crate::api_request::{self, RequestSpec};
+use crate::core_screens::{ProfileView, get_user_profile_spec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
-    FlatMap, Frame, Mark, PICK_RADIUS, View, draw_canvas2d, pick_frame, project, zoom_about,
+    FlatMap, Frame, Hit, Mark, PaintGate, View, draw_canvas2d, hit_test, label_for, project,
+    project_root, zoom_about,
 };
 use crate::paths::{self, EndpointId};
 
@@ -220,6 +222,16 @@ fn device_dpr() -> f32 {
         .unwrap_or(1.0)
 }
 
+/// The dpr the draw uses: 1 while a drag is in flight, the device ratio
+/// otherwise. A non-positive device ratio falls back to 1.
+fn paint_dpr(device: f32, dragging: bool) -> f32 {
+    if dragging || device <= 0.0 {
+        1.0
+    } else {
+        device
+    }
+}
+
 fn canvas_2d(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
     canvas
         .get_context("2d")
@@ -289,6 +301,10 @@ pub fn GraphPanel() -> impl IntoView {
     let stage_w = RwSignal::new(0.0f32);
     let stage_h = RwSignal::new(0.0f32);
     let draws = RwSignal::new(0u32);
+    // True from pointerdown to the terminal pointer path; drives the drag dpr.
+    let panning = RwSignal::new(false);
+    // The profile root's label; the initial "You" survives a failed read.
+    let root_label = RwSignal::new("You".to_string());
     let detail = RwSignal::new(DetailState::Idle);
     let detail_id = RwSignal::new(None::<String>);
 
@@ -297,6 +313,24 @@ pub fn GraphPanel() -> impl IntoView {
     let tx0 = StoredValue::new(0.0f32);
     let ty0 = StoredValue::new(0.0f32);
     let drag_state = StoredValue::new(DragState::default());
+    // One rebuild+paint per animation frame while dragging.
+    let gate = StoredValue::new(PaintGate::default());
+    let request_paint = move || {
+        let gate = gate;
+        let transform = transform;
+        let callback = Closure::once_into_js(move || {
+            let next = gate.try_update_value(|pending| pending.take()).flatten();
+            if let Some((tx, ty)) = next {
+                transform.update(|t| {
+                    t.tx = tx;
+                    t.ty = ty;
+                });
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.request_animation_frame(callback.unchecked_ref());
+        }
+    };
 
     // The single writer: the draw effect builds the frame and paints it, so the
     // pick and the paint can never disagree.
@@ -397,6 +431,23 @@ pub fn GraphPanel() -> impl IntoView {
         }
     });
 
+    // One profile read beside the graph load: it only labels the root. A failed
+    // read or `exists:false` keeps the initial "You" and never blocks the graph.
+    leptos::task::spawn_local({
+        let auth = auth.clone();
+        async move {
+            if let Ok(profile) =
+                api_request::request::<ProfileView>(&get_user_profile_spec(), &auth).await
+            {
+                root_label.set(label_for(
+                    profile.exists,
+                    profile.display_name.as_deref(),
+                    profile.user_name.as_deref(),
+                ));
+            }
+        }
+    });
+
     // The draw. Every input that changes the painted frame is read tracked;
     // `draws` is written and never read here.
     let view = move || {
@@ -431,7 +482,7 @@ pub fn GraphPanel() -> impl IntoView {
 
         let empty = empty_map();
         let map_ref = payload.as_ref().unwrap_or(&empty);
-        let empty_flat = FlatMap { points: Vec::new() };
+        let empty_flat = FlatMap::default();
         let scene_ref = flat.as_ref().unwrap_or(&empty_flat);
 
         // The selected node's neighbours, resolved once per frame: per-node
@@ -467,13 +518,17 @@ pub fn GraphPanel() -> impl IntoView {
             ty: t.ty,
             w,
             h,
-            dpr: device_dpr(),
+            dpr: paint_dpr(device_dpr(), panning.get()),
         };
         let (fill, accent) = theme_colours();
         frame.update_value(|frame| {
             frame.build(map_ref, scene_ref, &view, filter_now, layer_now, mark_of);
-            canvas.set_width(frame.w);
-            canvas.set_height(frame.h);
+            // Only resize the backing store when the effective dpr or the stage
+            // changed: assigning width resets the context.
+            if canvas.width() != frame.w || canvas.height() != frame.h {
+                canvas.set_width(frame.w);
+                canvas.set_height(frame.h);
+            }
             draw_canvas2d(&ctx2d, frame, &fill, &accent);
         });
         draws.update(|count| *count += 1);
@@ -513,19 +568,9 @@ pub fn GraphPanel() -> impl IntoView {
         })
     };
 
-    let hit_at = move |offset: (f32, f32)| {
-        let filter_now = filter.get_untracked();
-        frame
-            .with_value(|frame| pick_frame(frame, offset.0, offset.1, PICK_RADIUS))
-            .filter(|index| {
-                map.with_untracked(|payload| {
-                    payload
-                        .as_ref()
-                        .is_some_and(|payload| keeps_node(payload, filter_now, *index as usize))
-                })
-            })
-            .map(|index| index as usize)
-    };
+    // The one pick both hover and click read, then dispatch on its discriminant.
+    let hit_target =
+        move |offset: (f32, f32)| frame.with_value(|frame| hit_test(frame, offset.0, offset.1));
 
     let select_node = move |index: usize| {
         let Some(id) = map.with_untracked(|payload| {
@@ -567,6 +612,9 @@ pub fn GraphPanel() -> impl IntoView {
         event.prevent_default();
         let at = (event.client_x() as f32, event.client_y() as f32);
         drag_state.update_value(|state| state.begin(at));
+        // Paint at dpr 1 from here to the terminal pointer path; a click pays
+        // one resize.
+        panning.set(true);
         let t = transform.get_untracked();
         tx0.set_value(t.tx);
         ty0.set_value(t.ty);
@@ -580,15 +628,21 @@ pub fn GraphPanel() -> impl IntoView {
                 drag_state.update_value(|state| state.moved = true);
             }
             let (x0, y0) = (tx0.get_value(), ty0.get_value());
-            transform.update(|t| {
-                t.tx = x0 + dx;
-                t.ty = y0 + dy;
-            });
+            // Absolute targets and one rAF: the last move of the burst wins.
+            if gate
+                .try_update_value(|gate| gate.offer(x0 + dx, y0 + dy))
+                .unwrap_or(false)
+            {
+                request_paint();
+            }
             // A drag never sets `hover`: the tooltip would chase the pan and a
             // pan would read as a pick.
             return;
         }
-        let next = hit_at(stage_cursor(current));
+        let next = match hit_target(stage_cursor(current)) {
+            Some(Hit::Node(index)) => Some(index as usize),
+            _ => None,
+        };
         if hover.get_untracked() != next {
             hover.set(next);
         }
@@ -598,17 +652,58 @@ pub fn GraphPanel() -> impl IntoView {
         if !drag_state.with_value(|state| state.active) {
             return;
         }
+        // Flush before restoring dpr: the final move is painted at its final
+        // position, then the terminal draw runs at the device ratio.
+        if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
+            transform.update(|t| {
+                t.tx = tx;
+                t.ty = ty;
+            });
+        }
+        panning.set(false);
         let current = (event.client_x() as f32, event.client_y() as f32);
         let moved = drag_state.with_value(|state| state.moved);
-        if !moved && let Some(index) = hit_at(stage_cursor(current)) {
-            select_node(index);
-        }
         // Disarmed on both paths: `on_move` gates only on `active`, so a settle
         // that left it set would make the next plain hover pan.
+        drag_state.update_value(|state| state.end());
+        if moved {
+            return;
+        }
+        match hit_target(stage_cursor(current)) {
+            Some(Hit::Node(index)) => select_node(index as usize),
+            Some(Hit::Root(0)) => {
+                filter.set(None);
+                clear_selection();
+            }
+            Some(Hit::Root(root)) => {
+                filter.set(Some(root as usize - 1));
+                clear_selection();
+            }
+            None => {}
+        }
+    };
+
+    let on_cancel = move |_event: leptos::ev::PointerEvent| {
+        if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
+            transform.update(|t| {
+                t.tx = tx;
+                t.ty = ty;
+            });
+        }
+        panning.set(false);
         drag_state.update_value(|state| state.end());
     };
 
     let on_leave = move |_event: leptos::ev::PointerEvent| {
+        if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
+            transform.update(|t| {
+                t.tx = tx;
+                t.ty = ty;
+            });
+        }
+        panning.set(false);
+        // A pointer that leaves mid-drag ends the drag, or it strands dpr 1.
+        drag_state.update_value(|state| state.end());
         if hover.get_untracked().is_some() {
             hover.set(None);
         }
@@ -653,8 +748,26 @@ pub fn GraphPanel() -> impl IntoView {
     let scale = move || format!("{}", transform.get().scale);
     let offset_x = move || format!("{}", transform.get().tx.round() as i64);
     let offset_y = move || format!("{}", transform.get().ty.round() as i64);
-    let dpr = move || format!("{}", device_dpr());
+    // The effective paint dpr, not the raw device ratio: 1 mid-drag, the device
+    // ratio otherwise. The CDP F/F2/F3 probes assert this returns to 2.
+    let dpr = move || format!("{}", paint_dpr(device_dpr(), panning.get()));
     let draw_count = move || draws.get().to_string();
+    // Frame-derived counters. `draws.get()` is tracked so the read refreshes on
+    // every paint; `frame` itself is a plain StoredValue and would not notify.
+    let cross_edges = move || {
+        draws.get();
+        frame
+            .with_value(|frame| frame.cross_edges.len())
+            .to_string()
+    };
+    let hier_edges = move || {
+        draws.get();
+        frame.with_value(|frame| frame.hier_edges.len()).to_string()
+    };
+    let root_count = move || {
+        draws.get();
+        frame.with_value(|frame| frame.roots.len()).to_string()
+    };
 
     let filter_row = move || {
         let options: Vec<(usize, String)> = map.with(|payload| {
@@ -712,6 +825,27 @@ pub fn GraphPanel() -> impl IntoView {
                 }}
             </button>
         }
+    };
+
+    // The profile root's label: inline-styled so no `.class` is emitted (the
+    // class-coverage census stays 205). Positioned by `project_root` + (12, -12);
+    // hidden until the map loads, so the pre-load stage carries no span.
+    let root_label_view = move || {
+        let text = root_label.get();
+        let flat = scene.get()?;
+        let (x, y) = project_root(&flat, &view(), 0)?;
+        Some(view! {
+            <span
+                data-testid="graph-root-label"
+                style=format!(
+                    "position:absolute; pointer-events:none; transform:translate({}px, {}px)",
+                    x + 12.0,
+                    y - 12.0,
+                )
+            >
+                {text}
+            </span>
+        })
     };
 
     let tooltip = move || {
@@ -827,6 +961,9 @@ pub fn GraphPanel() -> impl IntoView {
                 data-node-count=move || node_count().to_string()
                 data-edge-count=move || edge_count().to_string()
                 data-visible-count=move || visible_count().to_string()
+                data-cross-edges=cross_edges
+                data-hier-edges=hier_edges
+                data-roots=root_count
                 data-scale=scale
                 data-tx=offset_x
                 data-ty=offset_y
@@ -867,10 +1004,12 @@ pub fn GraphPanel() -> impl IntoView {
                 on:pointerdown=on_down
                 on:pointermove=on_move
                 on:pointerup=on_up
+                on:pointercancel=on_cancel
                 on:pointerleave=on_leave
                 on:wheel=on_wheel
             >
                 <canvas data-testid="graph-canvas" node_ref=canvas_ref></canvas>
+                {move || root_label_view()}
                 {tooltip}
             </div>
             <OverlayDrawer

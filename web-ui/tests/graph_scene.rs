@@ -7,58 +7,30 @@ use std::f32::consts::{PI, TAU};
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{GraphMap, Layer};
 use web_ui::graph_scene::{
-    BAND_MIN, BANDS, FlatMap, FlatPoint, Frame, Mark, NodeVertex, PICK_RADIUS, View, pick_frame,
-    project, ring_radius, zoom_about,
+    BANDS, CAP, FlatMap, FlatPoint, Frame, Hit, MIN_WEDGE, Mark, NodeVertex, PICK_RADIUS,
+    PROFILE_R, PROJECT_R, R_IN, R_OUT, R_P, RootVertex, View, hit_test, label_for, pick_frame,
+    pick_root, project, project_root, ring_radius, zoom_about,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
     (a - b).abs() <= tol
 }
 
-/// A one-project, `n`-node map with the given wire coordinates, degree 16.
-fn map_with(points: &[(f32, f32)]) -> GraphMap {
-    let nodes = points
-        .iter()
-        .enumerate()
-        .map(|(index, &(x, y))| {
-            (
-                format!("mem-{index}"),
-                x,
-                y,
-                0usize,
-                0usize,
-                0u8,
-                16u32,
-                String::new(),
-            )
-        })
-        .collect();
-    GraphMap {
-        version: "0123456789ab".to_string(),
-        nodes,
-        projects: Vec::new(),
-        types: Vec::new(),
-        edges: Vec::new(),
-        tag_edges: Vec::new(),
-    }
+/// A node tuple with the given wire coordinate and project index, degree 16.
+fn node(index: usize, x: f32, y: f32, project: usize) -> web_ui::graph::GraphNode {
+    (
+        format!("mem-{index}"),
+        x,
+        y,
+        project,
+        0usize,
+        0u8,
+        16u32,
+        String::new(),
+    )
 }
 
-/// A single-project map with a per-node project index and flat edge list.
-fn map_nodes(n: usize, project: usize, edges: Vec<u32>) -> GraphMap {
-    let nodes = (0..n)
-        .map(|index| {
-            (
-                format!("mem-{index}"),
-                index as f32,
-                0.0f32,
-                project,
-                0usize,
-                0u8,
-                16u32,
-                String::new(),
-            )
-        })
-        .collect();
+fn map_from(nodes: Vec<web_ui::graph::GraphNode>, edges: Vec<u32>) -> GraphMap {
     GraphMap {
         version: "0123456789ab".to_string(),
         nodes,
@@ -69,15 +41,38 @@ fn map_nodes(n: usize, project: usize, edges: Vec<u32>) -> GraphMap {
     }
 }
 
+/// A one-project, `n`-node map with the given wire coordinates, degree 16.
+fn map_with(points: &[(f32, f32)]) -> GraphMap {
+    let nodes = points
+        .iter()
+        .enumerate()
+        .map(|(index, &(x, y))| node(index, x, y, 0))
+        .collect();
+    map_from(nodes, Vec::new())
+}
+
+/// A single-project map with a per-node project index and flat edge list.
+fn map_nodes(n: usize, project: usize, edges: Vec<u32>) -> GraphMap {
+    let nodes = (0..n)
+        .map(|index| node(index, index as f32, 0.0f32, project))
+        .collect();
+    map_from(nodes, edges)
+}
+
 /// A `rows`×`cols` lattice at the CDP fixture's world origin, `step` apart.
 fn grid_map(rows: usize, cols: usize, step: f32) -> GraphMap {
-    let mut points = Vec::with_capacity(rows * cols);
+    let mut nodes = Vec::with_capacity(rows * cols);
     for row in 0..rows {
         for col in 0..cols {
-            points.push((1200.0 + step * col as f32, 1200.0 + step * row as f32));
+            nodes.push(node(
+                row * cols + col,
+                1200.0 + step * col as f32,
+                1200.0 + step * row as f32,
+                0,
+            ));
         }
     }
-    map_with(&points)
+    map_from(nodes, Vec::new())
 }
 
 /// The CDP stage's box at mount, 1292×896, mount = 376.32.
@@ -116,56 +111,408 @@ fn median_of(map: &GraphMap) -> (f32, f32) {
     (xs[n / 2], ys[n / 2])
 }
 
-/// Every node's normalised radius, recomputed from the wire coordinates.
-fn radii(map: &GraphMap) -> Vec<f32> {
+/// The rank of `index` inside its own project, ordered by (distance, index).
+fn rank_of(map: &GraphMap, index: usize, project: usize) -> usize {
     let (cx, cy) = median_of(map);
-    let mut rmax = 0.0f32;
-    for node in &map.nodes {
-        rmax = rmax.max((node.1 - cx).hypot(node.2 - cy));
-    }
-    map.nodes
-        .iter()
-        .map(|node| {
-            let d = (node.1 - cx).hypot(node.2 - cy);
-            if d < 1e-6 || rmax < 1e-6 {
-                0.0
-            } else {
-                d / rmax
-            }
-        })
-        .collect()
+    let mut members: Vec<usize> = (0..map.nodes.len())
+        .filter(|&i| map.nodes[i].3 == project)
+        .collect();
+    members.sort_by(|&a, &b| {
+        let da = (map.nodes[a].1 - cx).hypot(map.nodes[a].2 - cy);
+        let db = (map.nodes[b].1 - cx).hypot(map.nodes[b].2 - cy);
+        da.total_cmp(&db).then(a.cmp(&b))
+    });
+    members.iter().position(|&i| i == index).unwrap()
 }
 
-/// Each node's equal-count band, recomputed from the normalised radii.
-fn bands_of(radius: &[f32]) -> Vec<usize> {
-    let n = radius.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| radius[a].total_cmp(&radius[b]).then(a.cmp(&b)));
-    let mut bands = vec![0usize; n];
-    for (rank, &index) in order.iter().enumerate() {
-        bands[index] = ((rank * BANDS) / n).min(BANDS - 1);
-    }
-    bands
+/// The area-uniform radius law for a rank inside a project of `m` members.
+fn radius_law(rank: usize, m: usize) -> f32 {
+    let t = (rank as f32 + 0.5) / m as f32;
+    (R_IN * R_IN + t * (R_OUT * R_OUT - R_IN * R_IN)).sqrt()
+}
+
+fn angle_in(point: FlatPoint, (a0, a1): (f32, f32)) -> bool {
+    let width = a1 - a0;
+    let at = point.v.atan2(point.u);
+    (at - a0).rem_euclid(TAU) <= width + 1e-4
 }
 
 #[wasm_bindgen_test]
-fn test_flat_map_points_lie_within_the_unit_disc() {
-    let mut points = Vec::new();
-    for row in 0..64 {
-        for col in 0..64 {
-            points.push((col as f32, row as f32));
-        }
-    }
-    let map = map_with(&points);
+fn test_flat_map_points_lie_in_their_sector_and_the_annulus() {
+    // Interleaved 6-node fixture: p0 = indices 1,3,5; p1 = 0,2,4. Median x = 10.
+    // p0 distances 20,30,40 -> ranks 0,1,2; p1 distances 0,10,20 -> ranks 0,1,2.
+    let projects = [1usize, 0, 1, 0, 1, 0];
+    let xs = [10.0f32, -10.0, 20.0, -20.0, 30.0, -30.0];
+    let nodes = (0..6).map(|i| node(i, xs[i], 0.0, projects[i])).collect();
+    let map = map_from(nodes, Vec::new());
     let flat = FlatMap::new(&map);
-    assert_eq!(flat.points.len(), 64 * 64);
-    for (index, point) in flat.points.iter().enumerate() {
+
+    assert_eq!(flat.sectors.len(), 2, "two projects -> two sectors");
+    for (index, project) in projects.iter().enumerate() {
+        let point = flat.points[index];
         let norm = point.u.hypot(point.v);
         assert!(
-            norm <= 1.0 + 1e-4,
-            "node {index} is off the unit disc: hypot {norm}; the rmax-omitted mutant puts the rim at rmax"
+            (R_IN - 1e-4..=R_OUT + 1e-4).contains(&norm),
+            "node {index} r {norm} is outside the annulus"
+        );
+        assert!(
+            angle_in(point, flat.sectors[*project]),
+            "node {index} angle {} is outside project {project}'s sector; the index % P mutant swaps it",
+            point.v.atan2(point.u)
+        );
+        let rank = rank_of(&map, index, *project);
+        assert!(
+            close(norm, radius_law(rank, 3), 1e-3),
+            "node {index} r {norm} != area law {}; the constant-r mutant reads 0.5",
+            radius_law(rank, 3)
         );
     }
+    // The three expected radii, in rank order.
+    for (rank, expected) in [(0usize, 0.4633f32), (1, 0.7272), (2, 0.9181)] {
+        assert!(
+            close(radius_law(rank, 3), expected, 1e-3),
+            "rank {rank} law {} != {expected}",
+            radius_law(rank, 3)
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_radius_is_the_area_uniform_rank() {
+    // 40 nodes on a line x = 0..39; the median is x = 20.
+    let points: Vec<(f32, f32)> = (0..40).map(|i| (i as f32, 0.0)).collect();
+    let map = map_with(&points);
+    let flat = FlatMap::new(&map);
+    for index in 0..40 {
+        let norm = flat.points[index].u.hypot(flat.points[index].v);
+        assert!(
+            (R_IN - 1e-4..=R_OUT + 1e-4).contains(&norm),
+            "node {index} r {norm} is outside [R_IN, R_OUT]"
+        );
+        let rank = rank_of(&map, index, 0);
+        assert!(
+            close(norm, radius_law(rank, 40), 1e-5),
+            "node {index} r {norm} != area law {} for rank {rank}; the raw-rho mutant puts inner nodes below R_IN",
+            radius_law(rank, 40)
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_profile_root_is_the_stage_centre_and_labelled() {
+    // Two projects -> roots[0] is the profile at the stage centre, roots[1..] the projects.
+    let nodes = vec![node(0, 0.0, 0.0, 0), node(1, 10.0, 0.0, 1)];
+    let map = map_from(nodes, Vec::new());
+    let flat = FlatMap::new(&map);
+    assert_eq!(flat.roots.len(), 3, "profile + two project roots");
+
+    let view = View {
+        scale: 2.5,
+        ..view()
+    };
+    let (cx, cy) = project_root(&flat, &view, 0).expect("the profile projects");
+    assert!(
+        close(cx, 500.0, 0.05) && close(cy, 500.0, 0.05),
+        "profile root -> ({cx}, {cy}); the placed-at-R_P mutant reads (548, 500)"
+    );
+
+    let mut frame = Frame::default();
+    frame.build(&map, &flat, &view, None, Layer::Knn, |_| Mark::Normal);
+    assert_eq!(
+        pick_root(&frame, 500.0, 500.0, PICK_RADIUS),
+        Some(0),
+        "the centre picks the profile root; the roots-omitted mutant gives None"
+    );
+
+    // The label branch.
+    assert_eq!(label_for(true, Some("Ada"), Some("ada")), "Ada");
+    assert_eq!(label_for(true, Some(""), Some("ada")), "ada");
+    assert_eq!(label_for(true, None, None), "You");
+    assert_eq!(
+        label_for(false, Some("Ada"), Some("ada")),
+        "You",
+        "the exists check must gate the names"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_project_roots_sit_on_the_ring() {
+    let nodes = vec![
+        node(0, 0.0, 0.0, 0),
+        node(1, 10.0, 0.0, 1),
+        node(2, 20.0, 0.0, 2),
+        node(3, 30.0, 0.0, 3),
+    ];
+    let map = map_from(nodes, Vec::new());
+    let flat = FlatMap::new(&map);
+    let p_count = flat.sectors.len();
+    assert_eq!(p_count, 4, "four projects");
+    let view = View {
+        scale: 2.5,
+        ..view()
+    };
+    for p in 0..p_count {
+        let (x, y) = project_root(&flat, &view, 1 + p).expect("a project root projects");
+        let distance = (x - 500.0).hypot(y - 500.0);
+        assert!(
+            close(distance, 48.0, 0.05),
+            "project {p} is {distance} px from the centre; the R_IN mutant reads 72"
+        );
+        let theta = -PI + TAU * (p as f32 + 0.5) / p_count as f32;
+        // Screen y is flipped: stage y = h/2 − mount·v.
+        let expected = (500.0 + 48.0 * theta.cos(), 500.0 - 48.0 * theta.sin());
+        assert!(
+            close(x, expected.0, 0.05) && close(y, expected.1, 0.05),
+            "project {p} at ({x}, {y}) != ({}, {}); the p/P phase mutant rotates it",
+            expected.0,
+            expected.1
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_memories_stay_inside_their_project_sector() {
+    // The blueprint's discriminating fixture: [0,1,0,1,0,1,1,1]. Index 6
+    // declares project 1 while 6 % 2 == 0, so the index%P mutant moves it.
+    let projects = [0usize, 1, 0, 1, 0, 1, 1, 1];
+    let nodes = (0..8)
+        .map(|i| node(i, i as f32, 0.0, projects[i]))
+        .collect();
+    let map = map_from(nodes, Vec::new());
+    let flat = FlatMap::new(&map);
+    assert_eq!(flat.sectors.len(), 2);
+    for (index, project) in projects.iter().enumerate() {
+        assert!(
+            angle_in(flat.points[index], flat.sectors[*project]),
+            "node {index} is outside project {project}'s sector"
+        );
+    }
+    assert!(
+        angle_in(flat.points[6], flat.sectors[1]),
+        "node 6 (declared project 1, index 6 % 2 == 0) must sit in project 1's sector; the index % P mutant puts it in sector 0"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_sector_widths_are_count_fair() {
+    // Two large projects and two singletons: the singletons take the floor,
+    // then the whole set is rescaled to exactly TAU.
+    let counts = [100usize, 100, 1, 1];
+    let mut nodes = Vec::new();
+    let mut index = 0;
+    for (project, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            nodes.push(node(index, index as f32, 0.0, project));
+            index += 1;
+        }
+    }
+    let map = map_from(nodes, Vec::new());
+    let flat = FlatMap::new(&map);
+    let n = 202.0f32;
+    let raw: Vec<f32> = counts
+        .iter()
+        .map(|&count| (TAU * count as f32 / n).max(MIN_WEDGE))
+        .collect();
+    let sum: f32 = raw.iter().sum();
+    let mut total = 0.0;
+    for (p, &count) in counts.iter().enumerate() {
+        let (a0, a1) = flat.sectors[p];
+        let width = a1 - a0;
+        let expected = raw[p] * TAU / sum;
+        total += width;
+        assert!(
+            close(width, expected, 1e-4),
+            "sector {p} width {width} != {expected}"
+        );
+        if count == 1 {
+            // The floor lifts a singleton above its flat TAU/n share.
+            assert!(
+                width > TAU / n + 1e-3,
+                "the singleton sector {p} was not floored: {width}"
+            );
+            assert!(
+                close(width, MIN_WEDGE * TAU / sum, 1e-4),
+                "the post-rescale floor law is MIN_WEDGE * TAU / sum"
+            );
+        }
+    }
+    assert!(close(total, TAU, 1e-4), "sector widths sum {total} != TAU");
+    let (first, _) = flat.sectors[0];
+    assert!(close(first, -PI, 1e-5), "sectors start at -PI");
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_hand_constants() {
+    // An 8-node ray (-10,-5,-3,0,3,5,10,1000): median cx = 3, so the rank order
+    // is 4,5,3,2,6,1,0,7. Every band holds one node, so every angle is 0. At
+    // scale 2.5, mount 120, the eight x positions are the area-law radii.
+    let map = map_with(&[
+        (-10.0, 0.0),
+        (-5.0, 0.0),
+        (-3.0, 0.0),
+        (0.0, 0.0),
+        (3.0, 0.0),
+        (5.0, 0.0),
+        (10.0, 0.0),
+        (1000.0, 0.0),
+    ]);
+    let flat = FlatMap::new(&map);
+    let view = View {
+        scale: 2.5,
+        ..view()
+    };
+    // index -> expected x, in rank order 4,5,3,2,6,1,0,7.
+    let expected = [
+        (0usize, 772.21f32),
+        (1, 751.98),
+        (2, 705.65),
+        (3, 678.01),
+        (4, 602.40),
+        (5, 645.20),
+        (6, 729.98),
+        (7, 791.03),
+    ];
+    for (index, x) in expected {
+        let (sx, sy) = project(&flat, &view, index).expect("node projects");
+        assert!(
+            close(sx, x, 0.05) && close(sy, 500.0, 0.05),
+            "node {index} -> ({sx}, {sy}) != ({x}, 500); scale-omitted reads 240.96, raw-angle puts 0/1 left of 500, rho-dropped puts 7 at 800"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_bands_are_evenly_spread() {
+    // 2 projects × 600 nodes, alternating projects. Each project owns one sector
+    // of half the circle and eight bands of 75, every angle inside its own
+    // sector; a single global band pass would mix projects across sectors.
+    let mut nodes = Vec::with_capacity(1200);
+    for i in 0..1200 {
+        let col = i % 40;
+        let row = i / 40;
+        nodes.push(node(i, col as f32, row as f32, i % 2));
+    }
+    let map = map_from(nodes, Vec::new());
+    let flat = FlatMap::new(&map);
+    assert_eq!(flat.sectors.len(), 2);
+    let (cx, cy) = median_of(&map);
+    for project in 0..2 {
+        let mut members: Vec<usize> = (0..map.nodes.len())
+            .filter(|&i| map.nodes[i].3 == project)
+            .collect();
+        members.sort_by(|&a, &b| {
+            let da = (map.nodes[a].1 - cx).hypot(map.nodes[a].2 - cy);
+            let db = (map.nodes[b].1 - cx).hypot(map.nodes[b].2 - cy);
+            da.total_cmp(&db).then(a.cmp(&b))
+        });
+        let m = members.len();
+        assert_eq!(m, 600);
+        let mut band_counts = [0usize; BANDS];
+        for (rank, &index) in members.iter().enumerate() {
+            band_counts[((rank * BANDS) / m).min(BANDS - 1)] += 1;
+            assert!(
+                angle_in(flat.points[index], flat.sectors[project]),
+                "node {index} left project {project}'s sector; the global-pass mutant crosses sectors"
+            );
+        }
+        for (band, &count) in band_counts.iter().enumerate() {
+            assert_eq!(
+                count, 75,
+                "project {project} band {band} holds {count}, not 75"
+            );
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_degenerate_extent_does_not_divide_by_zero() {
+    let single = FlatMap::new(&map_with(&[(5.0, 5.0)]));
+    assert_eq!(single.points.len(), 1);
+    let norm = single.points[0].u.hypot(single.points[0].v);
+    assert!(
+        close(norm, 0.7272, 1e-3),
+        "one node at r {norm}; a zero extent still runs the area law (0.7272), the raw-rho mutant gives NaN"
+    );
+
+    let stacked = FlatMap::new(&map_with(&vec![(5.0, 5.0); 40]));
+    assert_eq!(stacked.points.len(), 40);
+    let mut low = f32::MAX;
+    let mut high = 0.0f32;
+    for (rank, point) in stacked.points.iter().enumerate() {
+        let norm = point.u.hypot(point.v);
+        assert!(norm.is_finite(), "non-finite point {point:?}");
+        assert!(
+            close(norm, radius_law(rank, 40), 1e-5),
+            "stacked node {rank} r {norm} != area law {}; the r = t mutant reads 0.5",
+            radius_law(rank, 40)
+        );
+        low = low.min(norm);
+        high = high.max(norm);
+    }
+    assert!(
+        close(low, 0.2634, 1e-3) && close(high, 0.9941, 1e-3),
+        "stacked radii span {low}..{high}, expected 0.2634..0.9941"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_is_deterministic() {
+    let map = map_with(&vec![(5.0, 5.0); 40]);
+    let first = FlatMap::new(&map);
+    let second = FlatMap::new(&map);
+    assert_eq!(
+        first.points, second.points,
+        "two builds of one map must be byte-identical; a HashMap sort scrambles equal distances"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_flat_map_is_filter_invariant() {
+    // 60 project-0 nodes on a grid plus 30 project-1 extras; the extras move the
+    // median and the ranks, so a map rebuilt from the kept set would move node 35.
+    let mut nodes = Vec::new();
+    for row in 0..6 {
+        for col in 0..10 {
+            let index = row * 10 + col;
+            nodes.push(node(
+                index,
+                (1200.0 + 60.0 * col as f32) as f32,
+                (1200.0 + 60.0 * row as f32) as f32,
+                0,
+            ));
+        }
+    }
+    for index in 0..30 {
+        nodes.push(node(60 + index, 1100.0, 1380.0, 1));
+    }
+    let map = map_from(nodes.clone(), Vec::new());
+    let flat = FlatMap::new(&map);
+    let kept_only = map_from(nodes[..60].to_vec(), Vec::new());
+    let kept_flat = FlatMap::new(&kept_only);
+
+    let view = stage_view();
+    let full = project(&flat, &view, 35).expect("node 35 projects");
+    let per_filter = project(&kept_flat, &view, 35).expect("node 35 in the kept map");
+    let drift = (full.0 - per_filter.0).hypot(full.1 - per_filter.1);
+    assert!(
+        drift > 1.0,
+        "a per-filter rebuild must move node 35 (> 1 px), moved {drift} px"
+    );
+
+    let position = |filter: Option<usize>| {
+        let mut frame = Frame::default();
+        frame.build(&map, &flat, &view, filter, Layer::Knn, |_| Mark::Normal);
+        frame
+            .nodes
+            .iter()
+            .find(|node| node.index == 35)
+            .map(|node| (node.x, node.y))
+    };
+    assert_eq!(
+        position(Some(0)),
+        position(None),
+        "the project filter must not rebuild the map"
+    );
 }
 
 #[wasm_bindgen_test]
@@ -176,6 +523,7 @@ fn test_flat_projection_matches_the_hand_computed_pixels() {
             FlatPoint { u: 0.5, v: 0.0 },
             FlatPoint { u: 0.0, v: -0.5 },
         ],
+        ..Default::default()
     };
     let view = view();
     let expect = |index: usize, x: f32, y: f32, why: &str| {
@@ -197,229 +545,6 @@ fn test_flat_projection_matches_the_hand_computed_pixels() {
 }
 
 #[wasm_bindgen_test]
-fn test_flat_map_puts_the_median_node_at_the_stage_centre() {
-    // Eight nodes on a ray plus a far outlier. Sorted x is −10,−5,−3,0,3,5,10,1000,
-    // so xs[4] = 3 and ys[4] = 0: node 4 is the coordinate median and has r = 0.
-    // The mean would be x = 125 and would put node 4 off the centre.
-    let map = map_with(&[
-        (-10.0, 0.0),
-        (-5.0, 0.0),
-        (-3.0, 0.0),
-        (0.0, 0.0),
-        (3.0, 0.0),
-        (5.0, 0.0),
-        (10.0, 0.0),
-        (1000.0, 0.0),
-    ]);
-    let flat = FlatMap::new(&map);
-    let (sx, sy) = project(&flat, &view(), 4).expect("the median is in the disc");
-    assert!(
-        close(sx, 200.0, 0.5) && close(sy, 200.0, 0.5),
-        "node 4 -> ({sx}, {sy}); the mean-instead-of-median mutant moves it"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_flat_map_hand_constants() {
-    // A 7-node ray through the median at y = 0: rmax = 10, so r = |x| / 10 and the
-    // band pass never runs (7 nodes). At scale 2.5, mount 120: node 5 (r 0.5) sits
-    // at 2.5·(200 + 60) = 650, node 4 (r 0.3) at 590, node 1 (az π, r 0.5) at 350.
-    let map = map_with(&[
-        (-10.0, 0.0),
-        (-5.0, 0.0),
-        (-3.0, 0.0),
-        (0.0, 0.0),
-        (3.0, 0.0),
-        (5.0, 0.0),
-        (10.0, 0.0),
-    ]);
-    let flat = FlatMap::new(&map);
-    let view = View {
-        scale: 2.5,
-        ..view()
-    };
-    let expect = |index: usize, sx: f32, sy: f32, why: &str| {
-        let (x, y) = project(&flat, &view, index)
-            .unwrap_or_else(|| panic!("{why}: missing, expected ({sx}, {sy})"));
-        assert!(
-            close(x, sx, 0.01) && close(y, sy, 0.01),
-            "{why}: ({x}, {y}) != ({sx}, {sy})"
-        );
-    };
-    expect(3, 500.000, 500.000, "the median is the centre");
-    expect(5, 650.000, 500.000, "r = 0.5, az = 0");
-    expect(4, 590.000, 500.000, "r = 0.3, az = 0");
-    expect(1, 350.000, 500.000, "r = 0.5, az = π");
-    expect(2, 410.000, 500.000, "r = 0.3, az = π");
-    // The scale-omitted mutant yields 260.000 / 200.000 for node 5.
-}
-
-#[wasm_bindgen_test]
-fn test_flat_map_bands_are_evenly_spread() {
-    // 1,200 nodes = 8 bands × 150, every band at least BAND_MIN, so the pass runs
-    // in all eight. Each band then holds 150 uniform angles over 144 2.5° sectors,
-    // so no sector is empty; a skipped pass leaves band 7 with 82 empty sectors.
-    let map = grid_map(30, 40, 1.0);
-    let flat = FlatMap::new(&map);
-    let radius = radii(&map);
-    assert_eq!(flat.points.len(), 1200);
-    let bands = bands_of(&radius);
-    let mut counts = [0usize; BANDS];
-    for band in &bands {
-        counts[*band] += 1;
-    }
-    for (band, count) in counts.iter().enumerate() {
-        assert!(*count >= BAND_MIN, "band {band} holds only {count} nodes");
-    }
-    for band in 0..BANDS {
-        // The pass rewrites only rho > 0 nodes' angles meaningfully; a node at
-        // the exact centre (rho = 0) paints at the centre whatever angle it was
-        // assigned, so it cannot fill a wedge and is excluded. What remains must
-        // span the circle with no bald wedge: the largest gap between consecutive
-        // members (cyclically) stays under 3 sectors (7.5°). A skipped pass
-        // leaves band 7 with a gap near 82 sectors — 200° of bare rim.
-        let mut angles: Vec<f32> = (0..flat.points.len())
-            .filter(|&index| bands[index] == band && radius[index] >= 1e-6)
-            .map(|index| flat.points[index].v.atan2(flat.points[index].u))
-            .collect();
-        angles.sort_by(|a, b| a.total_cmp(b));
-        let m = angles.len();
-        assert!(m > 0, "band {band} has no renderable nodes");
-        let mut worst = 0.0f32;
-        for k in 0..m {
-            let next = if k + 1 < m {
-                angles[k + 1]
-            } else {
-                angles[0] + TAU
-            };
-            worst = worst.max(next - angles[k]);
-        }
-        assert!(
-            worst <= 3.0 * TAU / 144.0,
-            "band {band} leaves a {:.1}° bald wedge; the skip-pass mutant leaves whole sectors",
-            worst.to_degrees()
-        );
-    }
-}
-
-#[wasm_bindgen_test]
-fn test_flat_map_small_bands_keep_true_angles() {
-    // 60 nodes: every band holds 7 or 8 nodes, below BAND_MIN, so no angle moves.
-    let map = grid_map(6, 10, 60.0);
-    let flat = FlatMap::new(&map);
-    let radius = radii(&map);
-    let bands = bands_of(&radius);
-    let mut counts = [0usize; BANDS];
-    for band in &bands {
-        counts[*band] += 1;
-    }
-    for (band, count) in counts.iter().enumerate() {
-        assert!(
-            *count < BAND_MIN,
-            "band {band} holds {count}, at or above BAND_MIN"
-        );
-    }
-    let (cx, cy) = median_of(&map);
-    for (index, point) in flat.points.iter().enumerate() {
-        if radius[index] < 1e-6 {
-            continue;
-        }
-        let expected = (map.nodes[index].2 - cy).atan2(map.nodes[index].1 - cx);
-        let angle = point.v.atan2(point.u);
-        // Compare modulo 2π: a node on the −x axis is −π or +π, one angle.
-        let drift = (angle - expected + PI).rem_euclid(TAU) - PI;
-        assert!(
-            drift.abs() <= 1e-4,
-            "node {index} angle {angle} != atan2 {expected}; the below-BAND_MIN pass mutant moves it"
-        );
-    }
-}
-
-#[wasm_bindgen_test]
-fn test_flat_map_band_pass_preserves_radius() {
-    // The pass rewrites angles only. On the 40×30 grid 1,199 of 1,200 nodes have
-    // r < 1, so the (u, v) = (cos θ, sin θ) mutant (every node on the rim) reds
-    // across the disc, not just at the boundary.
-    let map = grid_map(30, 40, 1.0);
-    let flat = FlatMap::new(&map);
-    let radius = radii(&map);
-    let mut below = 0;
-    for (index, point) in flat.points.iter().enumerate() {
-        let norm = point.u.hypot(point.v);
-        assert!(
-            close(norm, radius[index], 1e-5),
-            "node {index} hypot {norm} != r {}; the rho-dropped mutant puts it at 1",
-            radius[index]
-        );
-        if radius[index] < 1.0 {
-            below += 1;
-        }
-    }
-    assert!(
-        below >= 1196,
-        "only {below} nodes have r < 1; the fixture must red the rim mutant widely"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_flat_map_is_deterministic() {
-    let map = grid_map(6, 10, 60.0);
-    let first = FlatMap::new(&map);
-    let second = FlatMap::new(&map);
-    assert_eq!(
-        first.points, second.points,
-        "two builds of one map must be byte-identical"
-    );
-}
-
-#[wasm_bindgen_test]
-fn test_flat_map_is_filter_invariant() {
-    // The pass-6 fixture: the 60-grid (project 0) plus 30 project-1 nodes at x
-    // 1100. The extras move the median (1500 → 1320) and rmax (349.9 → 456.9), so
-    // a per-filter rebuild would put node 35 back at (646, 448) — 148.24 px away.
-    let mut map = grid_map(6, 10, 60.0);
-    for index in 0..30 {
-        map.nodes.push((
-            format!("mem-far-{index}"),
-            1100.0,
-            1380.0,
-            1usize,
-            0usize,
-            0u8,
-            16u32,
-            String::new(),
-        ));
-    }
-    let flat = FlatMap::new(&map);
-    let view = stage_view();
-    let (x, y) = project(&flat, &view, 35).expect("node 35 is in the disc");
-    assert!(
-        close(x, 794.24, 0.05) && close(y, 448.0, 0.05),
-        "node 35 -> ({x}, {y}); the whole-map median gives 794.24"
-    );
-    assert!(
-        close(x - 646.0, 148.24, 0.05),
-        "the per-filter median would move node 35 by 148.24 px, got {}",
-        x - 646.0
-    );
-
-    let position = |filter: Option<usize>| {
-        let mut frame = Frame::default();
-        frame.build(&map, &flat, &view, filter, Layer::Knn, |_| Mark::Normal);
-        frame
-            .nodes
-            .iter()
-            .find(|node| node.index == 35)
-            .map(|node| (node.x, node.y))
-    };
-    assert_eq!(
-        position(Some(0)),
-        position(None),
-        "the project filter must not rebuild the map"
-    );
-}
-
-#[wasm_bindgen_test]
 fn test_frame_filter_gates_the_pick() {
     // Two nodes 1.2 px apart: index 0 is project 0, index 1 is project 1. A pick
     // at index 1's own pixel returns 1 unfiltered; with project 0 kept, the
@@ -428,6 +553,7 @@ fn test_frame_filter_gates_the_pick() {
     map.nodes[1].3 = 1;
     let flat = FlatMap {
         points: vec![FlatPoint { u: 0.0, v: 0.0 }, FlatPoint { u: 0.01, v: 0.0 }],
+        ..Default::default()
     };
     let view = view();
     let (bx, by) = project(&flat, &view, 1).expect("node 1 is in the disc");
@@ -479,7 +605,7 @@ fn test_pick_returns_the_nearest_screen_node_within_the_radius() {
 #[wasm_bindgen_test]
 fn test_pick_ties_go_to_the_later_entry() {
     // Two nodes on one pixel, indices 0 then 1. The draw is index-ascending, so
-    // the later entry is the mark painted on top and owns the 5.89 % overplot.
+    // the later entry is the mark painted on top and owns the overplot.
     let mut frame = Frame::default();
     frame.nodes.push(NodeVertex {
         x: 200.0,
@@ -503,6 +629,49 @@ fn test_pick_ties_go_to_the_later_entry() {
 }
 
 #[wasm_bindgen_test]
+fn test_hit_test_separates_memory_and_root_targets() {
+    // A project-1 root at (300, 200) with a decoy memory 12 px away, outside the
+    // 8 px pick radius. The cursor on the root must read Root(2), never the
+    // memory and never None.
+    let mut frame = Frame::default();
+    frame.roots.push(RootVertex {
+        x: 200.0,
+        y: 200.0,
+        r: PROFILE_R,
+        root: 0,
+    });
+    frame.roots.push(RootVertex {
+        x: 260.0,
+        y: 200.0,
+        r: PROJECT_R,
+        root: 1,
+    });
+    frame.roots.push(RootVertex {
+        x: 300.0,
+        y: 200.0,
+        r: PROJECT_R,
+        root: 2,
+    });
+    frame.nodes.push(NodeVertex {
+        x: 312.0,
+        y: 200.0,
+        r: 3.0,
+        index: 0,
+        mark: Mark::Normal,
+    });
+    assert_eq!(
+        hit_test(&frame, 300.0, 200.0),
+        Some(Hit::Root(2)),
+        "a project-root click is Root(2); the folded mutant returns Node(..), the excluded mutant None"
+    );
+    assert_eq!(
+        hit_test(&frame, 0.0, 0.0),
+        None,
+        "empty space picks nothing"
+    );
+}
+
+#[wasm_bindgen_test]
 fn test_zoom_about_keeps_the_node_under_the_cursor() {
     let view = view();
     let cursor = (300.0, 200.0);
@@ -512,6 +681,7 @@ fn test_zoom_about_keeps_the_node_under_the_cursor() {
             u: 5.0 / 6.0,
             v: 0.0,
         }],
+        ..Default::default()
     };
     let before = project(&flat, &view, 0).expect("the node is in the view");
     assert!(close(before.0, cursor.0, 1e-3) && close(before.1, cursor.1, 1e-3));
@@ -539,6 +709,7 @@ fn test_zoom_about_clamps_and_keeps_the_anchor() {
             u: 5.0 / 6.0,
             v: 0.0,
         }],
+        ..Default::default()
     };
     let zoomed = zoom_about(view, cursor, 1000.0);
     assert!(
@@ -565,63 +736,55 @@ fn test_empty_payload_draws_and_picks_nothing() {
     };
     let flat = FlatMap::new(&map);
     assert!(flat.points.is_empty());
+    assert!(flat.roots.is_empty());
+    assert!(flat.sectors.is_empty());
     let mut frame = Frame::default();
     frame.build(&map, &flat, &view(), None, Layer::Knn, |_| Mark::Normal);
     assert_eq!(frame.nodes.len(), 0);
     assert_eq!(frame.edges.len(), 0);
+    assert_eq!(frame.roots.len(), 0);
     assert_eq!(pick_frame(&frame, 200.0, 200.0, PICK_RADIUS), None);
-}
-
-#[wasm_bindgen_test]
-fn test_degenerate_extent_does_not_divide_by_zero() {
-    let single = FlatMap::new(&map_with(&[(5.0, 5.0)]));
-    assert_eq!(single.points.len(), 1);
-    assert_zero_radius(&single.points);
-
-    let stacked = FlatMap::new(&map_with(&vec![(5.0, 5.0); 40]));
-    assert_eq!(stacked.points.len(), 40);
-    assert_zero_radius(&stacked.points);
-}
-
-fn assert_zero_radius(points: &[FlatPoint]) {
-    for point in points {
-        assert!(
-            point.u.is_finite() && point.v.is_finite(),
-            "non-finite point {point:?}"
-        );
-        assert!(
-            close(point.u.hypot(point.v), 0.0, 1e-6),
-            "a zero extent must map every node to rho = 0, got {point:?}"
-        );
-    }
+    assert_eq!(pick_root(&frame, 200.0, 200.0, PICK_RADIUS), None);
 }
 
 #[wasm_bindgen_test]
 fn test_frame_reuses_its_buffers_across_rebuilds() {
-    let map = grid_map(6, 10, 60.0);
+    let edges: Vec<u32> = (0..59).flat_map(|i| [i, i + 1]).collect();
+    let map = map_nodes(60, 0, edges);
     let flat = FlatMap::new(&map);
     let mut frame = Frame::default();
     frame.build(&map, &flat, &view(), None, Layer::Knn, |_| Mark::Normal);
     assert_eq!(frame.nodes.len(), 60);
-    let capacity = frame.nodes.capacity();
+    let capacities = (
+        frame.nodes.capacity(),
+        frame.edges.capacity(),
+        frame.roots.capacity(),
+        frame.hier_edges.capacity(),
+    );
 
-    let small = grid_map(2, 5, 60.0);
+    let small_edges: Vec<u32> = (0..9).flat_map(|i| [i, i + 1]).collect();
+    let small = map_nodes(10, 0, small_edges);
     let small_flat = FlatMap::new(&small);
     frame.build(&small, &small_flat, &view(), None, Layer::Knn, |_| {
         Mark::Normal
     });
     assert_eq!(frame.nodes.len(), 10);
     assert_eq!(
-        frame.nodes.capacity(),
-        capacity,
-        "the node buffer was reallocated"
+        (
+            frame.nodes.capacity(),
+            frame.edges.capacity(),
+            frame.roots.capacity(),
+            frame.hier_edges.capacity(),
+        ),
+        capacities,
+        "a buffer was reallocated; the new Vec-per-build mutant reds"
     );
 }
 
 #[wasm_bindgen_test]
 fn test_frame_emits_edges_between_kept_nodes() {
-    // Four nodes, three edges: kept-kept, kept-filtered, filtered-kept.
-    let mut map = map_nodes(4, 0, vec![0, 1, 0, 2, 2, 3]);
+    // Four nodes, a duplicated kept-kept pair, and one filtered end each way.
+    let mut map = map_nodes(4, 0, vec![0, 1, 1, 0, 0, 2, 2, 3]);
     map.nodes[2].3 = 1;
     let flat = FlatMap::new(&map);
     let mut frame = Frame::default();
@@ -629,7 +792,121 @@ fn test_frame_emits_edges_between_kept_nodes() {
     assert_eq!(
         frame.edges.len(),
         1,
-        "only the kept-kept edge is emitted; the filter-ignored mutant emits all three"
+        "only the deduped kept-kept edge is emitted; the no-dedupe mutant emits 2, the filter-ignored mutant 3"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_frame_hierarchy_edges_link_a_root_to_each_memory() {
+    let nodes = vec![
+        node(0, 0.0, 0.0, 0),
+        node(1, 10.0, 0.0, 0),
+        node(2, 20.0, 0.0, 0),
+        node(3, 30.0, 0.0, 1),
+        node(4, 40.0, 0.0, 1),
+    ];
+    let map = map_from(nodes, Vec::new());
+    let flat = FlatMap::new(&map);
+    let view = view();
+    let mut frame = Frame::default();
+    frame.build(&map, &flat, &view, None, Layer::Knn, |_| Mark::Normal);
+    assert_eq!(
+        frame.hier_edges.len(),
+        2 + 5,
+        "2 profile->project edges and 5 project->memory edges"
+    );
+
+    let (bx, by) = project(&flat, &view, 4).expect("node 4 projects");
+    let root = project_root(&flat, &view, 2).expect("project 1's root projects");
+    let edge = frame
+        .hier_edges
+        .iter()
+        .find(|edge| close(edge.bx, bx, 1e-4) && close(edge.by, by, 1e-4))
+        .expect("node 4 has a hierarchy edge");
+    assert!(
+        close(edge.ax, root.0, 1e-4) && close(edge.ay, root.1, 1e-4),
+        "node 4 (project 1) hangs off root 2; the root-0 and index%P mutants hang it elsewhere"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_frame_keeps_cross_project_knn_edges() {
+    // 3 nodes: 0,1 project 0, node 2 project 1. Pairs (0,1) intra, (1,2) cross.
+    let nodes = vec![
+        node(0, 0.0, 0.0, 0),
+        node(1, 10.0, 0.0, 0),
+        node(2, 20.0, 0.0, 1),
+    ];
+    let map = map_from(nodes, vec![0, 1, 1, 2]);
+    let flat = FlatMap::new(&map);
+    let mut frame = Frame::default();
+    frame.build(&map, &flat, &view(), None, Layer::Knn, |_| Mark::Normal);
+    assert_eq!(frame.edges.len(), 1, "the intra pair stays in edges");
+    assert_eq!(
+        frame.cross_edges.len(),
+        1,
+        "the cross pair lives in cross_edges; the drop mutant gives 0, the merge mutant edges=2"
+    );
+    assert!(
+        frame.focus_edges.is_empty(),
+        "no selection -> no focus edges"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_frame_mark_radius_caps_at_scale_one_and_unlocks() {
+    let map = map_nodes(1, 0, Vec::new());
+    let flat = FlatMap::new(&map);
+    let mut frame = Frame::default();
+    let at_one = View {
+        scale: 1.0,
+        ..view()
+    };
+    frame.build(&map, &flat, &at_one, None, Layer::Knn, |_| Mark::Normal);
+    assert!(
+        close(frame.nodes[0].r, CAP, 1e-5),
+        "degree 16 (base 6) caps at 2.5 at scale 1; the no-cap mutant reads 6"
+    );
+
+    let at_three = View {
+        scale: 3.0,
+        ..view()
+    };
+    frame.build(&map, &flat, &at_three, None, Layer::Knn, |_| Mark::Normal);
+    assert!(
+        close(frame.nodes[0].r, 6.0, 1e-5),
+        "at scale 3 the cap unlocks to the base 6; the missing * scale mutant stays 2.5"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_paint_gate_schedules_one_frame_per_burst() {
+    let mut gate = Default::default();
+    let gate: &mut web_ui::graph_scene::PaintGate = &mut gate;
+    assert!(gate.offer(10.0, 0.0), "the first offer schedules a frame");
+    assert!(!gate.offer(20.0, 0.0), "the second offer coalesces");
+    assert!(!gate.offer(30.0, 0.0), "the third offer coalesces");
+
+    let mut writes = 0;
+    let mut last = 0.0f32;
+    // The scheduled callback:
+    if let Some((tx, _)) = gate.take() {
+        writes += 1;
+        last = tx;
+    }
+    // A callback that runs after the flush writes nothing.
+    if let Some((tx, _)) = gate.take() {
+        writes += 1;
+        last = tx;
+    }
+    assert_eq!(writes, 1, "the write-only-on-Some mutant writes twice");
+    assert_eq!(
+        last, 30.0,
+        "the last move wins; the take-first mutant writes 10"
+    );
+    assert!(
+        gate.offer(40.0, 0.0),
+        "after a drain the next burst schedules exactly one more frame"
     );
 }
 

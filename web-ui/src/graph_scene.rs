@@ -1,13 +1,14 @@
 //! The pure flat graph scene the graph renders through.
 //!
-//! Every memory is mapped once onto a unit disc: the layout's coordinate median
-//! at the centre, each node's radius normalised by the farthest node, then each
-//! radial band's angles rank-normalised so no radius is bald. Pan and zoom are a
-//! screen-space affine, and this scene paints the same `Frame` the pick reads.
-//! None of this touches the DOM: the maths is pinned by hand constants.
+//! Every memory is mapped once onto a unit disc, profile-rooted: the owner's
+//! profile sits at the exact centre, the project roots occupy a ring at `R_P`,
+//! and each project's memories live in that project's count-fair angular sector
+//! of the annulus `[R_IN, R_OUT]`. Pan and zoom are a screen-space affine, and
+//! this scene paints the same `Frame` the pick reads. None of this touches the
+//! DOM: the maths is pinned by hand constants.
 //!
 //! Conventions are frozen: screen y is `h/2 − …`, and a mark's radius is
-//! `2 + min(sqrt(degree), 6)`.
+//! `base.min(CAP · scale)`.
 
 use std::f32::consts::{PI, TAU};
 
@@ -21,98 +22,172 @@ pub const MOUNT_FRAC: f32 = 0.42;
 pub const PICK_RADIUS: f32 = 8.0;
 /// The accent ring's gap above the drawn fill radius, CSS px.
 pub const RING_GAP: f32 = 1.5;
-/// Equal-count radial bands.
+/// Equal-count bands per project sector.
 pub const BANDS: usize = 8;
-/// A band smaller than this cannot fill every sector, so it keeps its angles.
-pub const BAND_MIN: usize = 144;
+
+/// The project ring radius, unit disc.
+pub const R_P: f32 = 0.16;
+/// The memory annulus inner edge, unit disc.
+pub const R_IN: f32 = 0.24;
+/// The disc edge, unit disc.
+pub const R_OUT: f32 = 1.0;
+/// The annulus mid-radius the minimum wedge is derived from.
+pub const R_MID: f32 = (R_IN + R_OUT) / 2.0;
+/// The mark-radius cap, CSS px, at scale 1.
+pub const CAP: f32 = 2.5;
+/// The reference stage height the minimum wedge is sized from.
+pub const REF_MOUNT: f32 = MOUNT_FRAC * 896.0;
+/// The minimum sector width: one pick disc at the annulus mid-radius, on the
+/// reference stage. `2 * atan(PICK_RADIUS / (R_MID * REF_MOUNT)) = 0.06855 rad`.
+pub const MIN_WEDGE: f32 = 0.068_55;
+/// The profile mark radius at scale 1, CSS px.
+pub const PROFILE_R: f32 = 9.0;
+/// The project mark radius at scale 1, CSS px.
+pub const PROJECT_R: f32 = 5.5;
+
+/// Unselected memory-to-memory intra-project edge alpha.
+pub const INTRA_ALPHA: f32 = 0.06;
+/// Unselected memory-to-memory cross-project edge alpha.
+pub const CROSS_ALPHA: f32 = 0.04;
+/// The selected node's own incident edges alpha.
+pub const FOCUS_ALPHA: f32 = 0.25;
+/// The tag layer's single edge alpha.
+pub const TAG_ALPHA: f32 = 0.08;
+/// The profile->project and project->memory hierarchy edge alpha.
+pub const HIER_ALPHA: f32 = 0.10;
 
 /// One node on the unit disc, by index, before the view transform.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FlatPoint {
     pub u: f32,
     pub v: f32,
 }
 
-/// The whole map on the unit disc, one point per node, by node index.
-#[derive(Debug, Clone, PartialEq)]
+/// The whole map on the unit disc, one point per node, by node index. `roots[0]`
+/// is the profile at the centre; `roots[1 + p]` is project `p`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FlatMap {
     pub points: Vec<FlatPoint>,
+    pub roots: Vec<FlatPoint>,
+    /// Per project `p`, its sector `(a0, a1)` in radians, partitioning `[-PI, PI)`.
+    pub sectors: Vec<(f32, f32)>,
 }
 
 impl FlatMap {
-    /// Map every node once: the coordinate median at the centre, `r` normalised
-    /// by the farthest node, then the equal-count band pass replaces each
-    /// sufficiently populated band's angles with its rank's uniform angle.
+    /// Map every node once. The coordinate median is the centre; each project's
+    /// members are ranked by distance and placed in that project's sector by an
+    /// area-uniform radius and an 8-band angular pass.
     pub fn new(map: &GraphMap) -> Self {
         let n = map.nodes.len();
         if n == 0 {
-            return Self { points: Vec::new() };
+            return Self::default();
         }
         let mut xs: Vec<f32> = map.nodes.iter().map(|node| node.1).collect();
         let mut ys: Vec<f32> = map.nodes.iter().map(|node| node.2).collect();
         xs.sort_by(|a, b| a.total_cmp(b));
         ys.sort_by(|a, b| a.total_cmp(b));
         let (cx, cy) = (xs[n / 2], ys[n / 2]);
-        let mut rmax = 0.0f32;
-        for node in &map.nodes {
-            let d = (node.1 - cx).hypot(node.2 - cy);
-            if d.is_finite() {
-                rmax = rmax.max(d);
-            }
+
+        let max_project = map.nodes.iter().map(|node| node.3).max().unwrap_or(0);
+        let p_count = map.projects.len().max(max_project + 1).max(1);
+
+        // The profile at the centre, then project `p` at `theta_p`, equal spacing.
+        let mut roots = Vec::with_capacity(p_count + 1);
+        roots.push(FlatPoint { u: 0.0, v: 0.0 });
+        for p in 0..p_count {
+            let theta = -PI + TAU * (p as f32 + 0.5) / p_count as f32;
+            let (sin, cos) = theta.sin_cos();
+            roots.push(FlatPoint {
+                u: R_P * cos,
+                v: R_P * sin,
+            });
         }
 
-        let mut radius = Vec::with_capacity(n);
-        let mut angle = Vec::with_capacity(n);
-        for node in &map.nodes {
+        // Clamp an out-of-range project index before it can index a sector.
+        let proj: Vec<usize> = map
+            .nodes
+            .iter()
+            .map(|node| node.3.min(p_count - 1))
+            .collect();
+        let mut count = vec![0usize; p_count];
+        for &p in &proj {
+            count[p] += 1;
+        }
+
+        // Count-fair widths with the floor, then rescaled to exactly TAU.
+        let raw: Vec<f32> = count
+            .iter()
+            .map(|&c| (TAU * c as f32 / n as f32).max(MIN_WEDGE))
+            .collect();
+        let sum: f32 = raw.iter().sum();
+        let mut sectors = Vec::with_capacity(p_count);
+        let mut start = -PI;
+        for &width in &raw {
+            let width = width * TAU / sum;
+            sectors.push((start, start + width));
+            start += width;
+        }
+
+        // Raw radius and angle, from the whole-payload median.
+        let mut raw_r = vec![0f32; n];
+        let mut angle = vec![0f32; n];
+        for (index, node) in map.nodes.iter().enumerate() {
             let (dx, dy) = (node.1 - cx, node.2 - cy);
             let d = dx.hypot(dy);
-            radius.push(if !d.is_finite() || d < 1e-6 || rmax < 1e-6 {
-                0.0
-            } else {
-                d / rmax
-            });
-            angle.push(if d.is_finite() { dy.atan2(dx) } else { 0.0 });
+            raw_r[index] = if d.is_finite() { d } else { 0.0 };
+            angle[index] = if d.is_finite() { dy.atan2(dx) } else { 0.0 };
         }
 
-        // Equal-count bands: rank by (r, index), then split. Bound by both, so
-        // there is no comparator hole.
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| radius[a].total_cmp(&radius[b]).then(a.cmp(&b)));
-        let mut bands: Vec<Vec<usize>> = vec![Vec::new(); BANDS];
-        for (rank, &index) in order.iter().enumerate() {
-            let band = ((rank * BANDS) / n).min(BANDS - 1);
-            bands[band].push(index);
-        }
-
-        // Per band, sort by (raw angle, r, index) and hand out uniform angles.
-        for band in &bands {
-            let m = band.len();
-            if m < BAND_MIN {
+        let mut final_r = vec![0f32; n];
+        for (p, &(a0, a1)) in sectors.iter().enumerate() {
+            let mut members: Vec<usize> = (0..n).filter(|&index| proj[index] == p).collect();
+            let m = members.len();
+            if m == 0 {
                 continue;
             }
-            let mut sorted = band.clone();
-            sorted.sort_by(|&a, &b| {
-                angle[a]
-                    .total_cmp(&angle[b])
-                    .then(radius[a].total_cmp(&radius[b]))
-                    .then(a.cmp(&b))
-            });
-            for (k, &index) in sorted.iter().enumerate() {
-                angle[index] = -PI + TAU * (k as f32 + 0.5) / m as f32;
+            members.sort_by(|&a, &b| raw_r[a].total_cmp(&raw_r[b]).then(a.cmp(&b)));
+
+            let mut bands: Vec<Vec<usize>> = vec![Vec::new(); BANDS];
+            for (rank, &index) in members.iter().enumerate() {
+                let band = ((rank * BANDS) / m).min(BANDS - 1);
+                bands[band].push(index);
+                let t = (rank as f32 + 0.5) / m as f32;
+                final_r[index] = (R_IN * R_IN + t * (R_OUT * R_OUT - R_IN * R_IN)).sqrt();
+            }
+
+            for band in &bands {
+                let m_b = band.len();
+                if m_b == 0 {
+                    continue;
+                }
+                let mut sorted = band.clone();
+                sorted.sort_by(|&a, &b| {
+                    angle[a]
+                        .total_cmp(&angle[b])
+                        .then(raw_r[a].total_cmp(&raw_r[b]))
+                        .then(a.cmp(&b))
+                });
+                for (k, &index) in sorted.iter().enumerate() {
+                    angle[index] = a0 + (a1 - a0) * (k as f32 + 0.5) / m_b as f32;
+                }
             }
         }
 
         let points = (0..n)
             .map(|index| {
-                let rho = radius[index];
                 let (sin, cos) = angle[index].sin_cos();
                 FlatPoint {
-                    u: rho * cos,
-                    v: rho * sin,
+                    u: final_r[index] * cos,
+                    v: final_r[index] * sin,
                 }
             })
             .collect();
-        Self { points }
+
+        Self {
+            points,
+            roots,
+            sectors,
+        }
     }
 }
 
@@ -168,13 +243,32 @@ pub struct EdgeVertex {
     pub by: f32,
 }
 
+/// One root mark, CSS px. `root` is `0` for the profile, `1 + p` for project `p`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RootVertex {
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+    pub root: u32,
+}
+
 /// One painted frame. The drawer and the pick are both thin reads over this.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
-    /// CSS px, index-ascending paint order.
+    /// CSS px, index-ascending paint order. Memory marks only.
     pub nodes: Vec<NodeVertex>,
-    /// CSS px endpoints.
+    /// Unselected intra-project kNN edges (or the whole tag layer).
     pub edges: Vec<EdgeVertex>,
+    /// Unselected cross-project kNN edges.
+    pub cross_edges: Vec<EdgeVertex>,
+    /// The selected node's own incident kNN edges.
+    pub focus_edges: Vec<EdgeVertex>,
+    /// The profile->project and project->memory hierarchy edges.
+    pub hier_edges: Vec<EdgeVertex>,
+    /// The alpha the `edges` buffer is drawn at.
+    pub main_alpha: f32,
+    /// The profile then project root marks.
+    pub roots: Vec<RootVertex>,
     /// The device-px backing store size.
     pub w: u32,
     pub h: u32,
@@ -188,6 +282,11 @@ impl Default for Frame {
         Self {
             nodes: Vec::new(),
             edges: Vec::new(),
+            cross_edges: Vec::new(),
+            focus_edges: Vec::new(),
+            hier_edges: Vec::new(),
+            main_alpha: INTRA_ALPHA,
+            roots: Vec::new(),
             w: 0,
             h: 0,
             dpr: 1.0,
@@ -197,9 +296,9 @@ impl Default for Frame {
 }
 
 impl Frame {
-    /// Rebuild this frame from the map and view. The node and edge buffers are
-    /// reused; `nodes` is index-ascending, so the later entry of a drawn tie is
-    /// the mark painted on top.
+    /// Rebuild this frame from the map and view. Every buffer is reused;
+    /// `nodes` is index-ascending, so the later entry of a drawn tie is the
+    /// mark painted on top.
     pub fn build(
         &mut self,
         map: &GraphMap,
@@ -211,6 +310,10 @@ impl Frame {
     ) {
         self.nodes.clear();
         self.edges.clear();
+        self.cross_edges.clear();
+        self.focus_edges.clear();
+        self.hier_edges.clear();
+        self.roots.clear();
         self.accepted.clear();
         self.accepted.resize(map.nodes.len(), false);
 
@@ -222,7 +325,8 @@ impl Frame {
                 continue;
             };
             let degree = map.nodes[index].6 as f32;
-            let r = 2.0 + degree.sqrt().min(6.0);
+            let base = 2.0 + degree.sqrt().min(6.0);
+            let r = base.min(CAP * view.scale);
             if !r.is_finite() {
                 continue;
             }
@@ -236,27 +340,120 @@ impl Frame {
             });
         }
 
-        let edges = match layer {
-            Layer::Knn => map.edges.as_slice(),
-            Layer::Tags => map.tag_edges.as_slice(),
-        };
-        for pair in edges.as_chunks::<2>().0 {
-            let (a, b) = (pair[0] as usize, pair[1] as usize);
-            if a >= self.accepted.len() || b >= self.accepted.len() {
-                continue;
-            }
-            if !self.accepted[a] || !self.accepted[b] {
-                continue;
-            }
-            let (Some(pa), Some(pb)) = (project(flat, view, a), project(flat, view, b)) else {
+        // The single selection source: derive the focus before the edge pass.
+        let focus = self
+            .nodes
+            .iter()
+            .find(|node| node.mark == Mark::Selected)
+            .map(|node| node.index as usize);
+
+        // The roots: the profile at the scaled profile radius, projects at the
+        // scaled project radius. Both stop growing above scale 1.
+        let root_scale = view.scale.min(1.0);
+        for (root, point) in flat.roots.iter().enumerate() {
+            let Some((x, y)) = project_unit(*point, view) else {
                 continue;
             };
-            self.edges.push(EdgeVertex {
-                ax: pa.0,
-                ay: pa.1,
-                bx: pb.0,
-                by: pb.1,
+            let r = if root == 0 { PROFILE_R } else { PROJECT_R } * root_scale;
+            if !r.is_finite() {
+                continue;
+            }
+            self.roots.push(RootVertex {
+                x,
+                y,
+                r,
+                root: root as u32,
             });
+        }
+
+        let root_at = |root: usize| {
+            self.roots
+                .get(root)
+                .map(|vertex| (vertex.x, vertex.y))
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+        };
+
+        // Profile -> each project, then project -> each kept memory.
+        if let Some((px, py)) = root_at(0) {
+            for project in 0..flat.sectors.len() {
+                if let Some((rx, ry)) = root_at(project + 1) {
+                    self.hier_edges.push(EdgeVertex {
+                        ax: px,
+                        ay: py,
+                        bx: rx,
+                        by: ry,
+                    });
+                }
+            }
+        }
+        let p_count = flat.sectors.len();
+        for node in &self.nodes {
+            let project = map.nodes[node.index as usize]
+                .3
+                .min(p_count.saturating_sub(1));
+            if let Some((rx, ry)) = root_at(project + 1) {
+                self.hier_edges.push(EdgeVertex {
+                    ax: rx,
+                    ay: ry,
+                    bx: node.x,
+                    by: node.y,
+                });
+            }
+        }
+
+        match layer {
+            Layer::Knn => {
+                self.main_alpha = INTRA_ALPHA;
+                for pair in map.edges.as_chunks::<2>().0 {
+                    let (a, b) = (pair[0] as usize, pair[1] as usize);
+                    // The payload repeats every pair both ways: keep `a < b`.
+                    if a >= b || a >= self.accepted.len() || b >= self.accepted.len() {
+                        continue;
+                    }
+                    if !self.accepted[a] || !self.accepted[b] {
+                        continue;
+                    }
+                    let (Some(pa), Some(pb)) = (project(flat, view, a), project(flat, view, b))
+                    else {
+                        continue;
+                    };
+                    let edge = EdgeVertex {
+                        ax: pa.0,
+                        ay: pa.1,
+                        bx: pb.0,
+                        by: pb.1,
+                    };
+                    if focus == Some(a) || focus == Some(b) {
+                        self.focus_edges.push(edge);
+                    } else if map.nodes[a].3 == map.nodes[b].3 {
+                        self.edges.push(edge);
+                    } else {
+                        self.cross_edges.push(edge);
+                    }
+                }
+            }
+            Layer::Tags => {
+                self.main_alpha = TAG_ALPHA;
+                for pair in map.tag_edges.as_chunks::<2>().0 {
+                    let (a, b) = (pair[0] as usize, pair[1] as usize);
+                    if a >= self.accepted.len() || b >= self.accepted.len() {
+                        continue;
+                    }
+                    if !self.accepted[a] || !self.accepted[b] {
+                        continue;
+                    }
+                    let (Some(pa), Some(pb)) = (project(flat, view, a), project(flat, view, b))
+                    else {
+                        continue;
+                    };
+                    self.edges.push(EdgeVertex {
+                        ax: pa.0,
+                        ay: pa.1,
+                        bx: pb.0,
+                        by: pb.1,
+                    });
+                }
+            }
         }
 
         self.w = (view.w * view.dpr).round() as u32;
@@ -270,10 +467,7 @@ pub fn ring_radius(r: f32) -> f32 {
     r * 0.9 + RING_GAP
 }
 
-/// Project node `index` to stage-local CSS px, or `None` if it is missing or
-/// non-finite.
-pub fn project(flat: &FlatMap, view: &View, index: usize) -> Option<(f32, f32)> {
-    let point = flat.points.get(index)?;
+fn project_unit(point: FlatPoint, view: &View) -> Option<(f32, f32)> {
     if !(point.u.is_finite() && point.v.is_finite()) {
         return None;
     }
@@ -285,6 +479,31 @@ pub fn project(flat: &FlatMap, view: &View, index: usize) -> Option<(f32, f32)> 
         return None;
     }
     Some((sx, sy))
+}
+
+/// Project node `index` to stage-local CSS px, or `None` if it is missing or
+/// non-finite.
+pub fn project(flat: &FlatMap, view: &View, index: usize) -> Option<(f32, f32)> {
+    project_unit(*flat.points.get(index)?, view)
+}
+
+/// Project root `root` (`0` = profile) to stage-local CSS px.
+pub fn project_root(flat: &FlatMap, view: &View, root: usize) -> Option<(f32, f32)> {
+    project_unit(*flat.roots.get(root)?, view)
+}
+
+/// The label the profile root carries: the display name, else the user name,
+/// else `"You"`. Both names must be present and non-blank.
+pub fn label_for(exists: bool, display: Option<&str>, user: Option<&str>) -> String {
+    if exists {
+        if let Some(display) = display.filter(|value| !value.trim().is_empty()) {
+            return display.to_string();
+        }
+        if let Some(user) = user.filter(|value| !value.trim().is_empty()) {
+            return user.to_string();
+        }
+    }
+    "You".to_string()
 }
 
 /// The nearest drawn node within `radius` of `(x, y)`. A screen-distance tie
@@ -304,6 +523,39 @@ pub fn pick_frame(frame: &Frame, x: f32, y: f32, radius: f32) -> Option<u32> {
     best.map(|(index, _)| index)
 }
 
+/// The nearest root within `radius` of `(x, y)`, the same tie-to-later rule. A
+/// root is at least as reachable as its own scaled mark radius.
+pub fn pick_root(frame: &Frame, x: f32, y: f32, radius: f32) -> Option<u32> {
+    let radius = radius.max(0.0);
+    let mut best: Option<(u32, f32)> = None;
+    for root in &frame.roots {
+        let distance = ((root.x - x).powi(2) + (root.y - y).powi(2)).sqrt();
+        if distance > radius.max(root.r) {
+            continue;
+        }
+        if best.is_none_or(|(_, seen)| distance <= seen) {
+            best = Some((root.root, distance));
+        }
+    }
+    best.map(|(root, _)| root)
+}
+
+/// A single-valued pick: a memory mark first, then a root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Node(u32),
+    Root(u32),
+}
+
+/// The one pick both hover and click read: memories first (strict `<`, tie to
+/// the later entry), then roots.
+pub fn hit_test(frame: &Frame, x: f32, y: f32) -> Option<Hit> {
+    if let Some(index) = pick_frame(frame, x, y, PICK_RADIUS) {
+        return Some(Hit::Node(index));
+    }
+    pick_root(frame, x, y, PICK_RADIUS).map(Hit::Root)
+}
+
 /// Zoom by `factor`, keeping the screen point under `at` fixed. `scale` is
 /// clamped, so the ratio stays finite and non-zero.
 pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
@@ -321,22 +573,59 @@ pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
     }
 }
 
-/// Paint a frame on a Canvas2D context. Edges first at 8% alpha; then the
-/// index-ascending nodes; a marked node also gets the accent ring.
+/// One rebuild+paint per animation frame. `offer` stores the latest absolute
+/// target and reports whether this call scheduled a frame; `take` drains it and
+/// always clears `scheduled`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaintGate {
+    pending: Option<(f32, f32)>,
+    scheduled: bool,
+}
+
+impl PaintGate {
+    /// Store the latest target. Returns `true` only on the not-scheduled ->
+    /// scheduled edge, so a burst of moves schedules exactly one frame.
+    pub fn offer(&mut self, tx: f32, ty: f32) -> bool {
+        self.pending = Some((tx, ty));
+        let schedule = !self.scheduled;
+        self.scheduled = true;
+        schedule
+    }
+
+    /// Drain the latest target and clear `scheduled`. Empty after a synchronous
+    /// flush, so the trailing callback writes nothing.
+    pub fn take(&mut self) -> Option<(f32, f32)> {
+        self.scheduled = false;
+        self.pending.take()
+    }
+}
+
+/// Paint a frame on a Canvas2D context: the four edge classes in draw order,
+/// then the memory marks, then the project roots and the profile, then the
+/// accent rings.
 pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, accent: &str) {
     let dpr = if frame.dpr > 0.0 { frame.dpr } else { 1.0 } as f64;
     let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
     ctx.clear_rect(0.0, 0.0, frame.w as f64 / dpr, frame.h as f64 / dpr);
 
-    ctx.set_global_alpha(0.08);
-    ctx.set_line_width(1.0);
-    ctx.set_stroke_style_str(fill);
-    ctx.begin_path();
-    for edge in &frame.edges {
-        ctx.move_to(edge.ax as f64, edge.ay as f64);
-        ctx.line_to(edge.bx as f64, edge.by as f64);
-    }
-    ctx.stroke();
+    let stroke = |alpha: f32, edges: &[EdgeVertex]| {
+        if edges.is_empty() {
+            return;
+        }
+        ctx.set_global_alpha(alpha as f64);
+        ctx.set_line_width(1.0);
+        ctx.set_stroke_style_str(fill);
+        ctx.begin_path();
+        for edge in edges {
+            ctx.move_to(edge.ax as f64, edge.ay as f64);
+            ctx.line_to(edge.bx as f64, edge.by as f64);
+        }
+        ctx.stroke();
+    };
+    stroke(frame.main_alpha, &frame.edges);
+    stroke(CROSS_ALPHA, &frame.cross_edges);
+    stroke(FOCUS_ALPHA, &frame.focus_edges);
+    stroke(HIER_ALPHA, &frame.hier_edges);
 
     ctx.set_global_alpha(1.0);
     for node in &frame.nodes {
@@ -363,6 +652,32 @@ pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, 
             );
             ctx.stroke();
         }
+    }
+
+    // Projects first, the profile last so it sits on top of the ring.
+    for root in frame.roots.iter().filter(|root| root.root != 0) {
+        ctx.set_fill_style_str(fill);
+        ctx.begin_path();
+        let _ = ctx.arc(
+            root.x as f64,
+            root.y as f64,
+            root.r as f64,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.fill();
+    }
+    for root in frame.roots.iter().filter(|root| root.root == 0) {
+        ctx.set_fill_style_str(fill);
+        ctx.begin_path();
+        let _ = ctx.arc(
+            root.x as f64,
+            root.y as f64,
+            root.r as f64,
+            0.0,
+            std::f64::consts::TAU,
+        );
+        ctx.fill();
     }
 
     let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);

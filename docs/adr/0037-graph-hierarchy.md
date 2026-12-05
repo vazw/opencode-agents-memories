@@ -1,0 +1,121 @@
+# 0037 — The flat disc becomes the memory tier of a profile-rooted map
+
+- **Status:** Accepted (owner ruling, 2026-12-05)
+- **Amends:** [0036](0036-flat-graph-layout.md) — the flat disc keeps its projection, its pick rule and
+  its pan/zoom, but it is no longer the whole map: it becomes the memory tier inside a profile-rooted
+  hierarchy. 0036's body stays as the record of the flat-disc decision.
+- **Date:** 2026-12-05
+- **Builds on:** the A/B wave report `.tmp/progress/graph-hierarchy-ab.md`, the prototype
+  `.tmp/scratch/hier4.cjs` (both arms, the cap-held baseline and the A/B rows), the no-cap probe
+  `.tmp/scratch/gate-nocap.cjs` (reproduces 490,600 / 1,217), `.tmp/scratch/gate-fixtures.cjs`,
+  `.tmp/scratch/hier5.json`, `.tmp/scratch/paint-bench.js`, `.tmp/scratch/shape-check.json` and
+  `.tmp/scratch/e27-r3.mjs` (the E27 literals and their measured sample clearances), all gitignored —
+  so this ADR is the durable record.
+- **Decides:** the layout in `web-ui/src/graph_scene.rs`, the mirrored map in
+  `web-ui/scripts/test-graph-cdp.cjs`, and the profile read, pick dispatch, drag coalescer and drag dpr
+  in `web-ui/src/graph.rs`.
+- **Evidence:** MEASURED on the live 6,572-node `/api/graph` payload at 1292x896 (centre 646,448,
+  `MOUNT = 0.42·min = 376.32`), re-derived by the wasm tests and CDP cases P and Q after implementation.
+
+## Context
+
+0036's disc is centre-dense but structureless: a payload with 28 projects reads as one cloud, and the
+owner's question — where does this memory sit relative to its project, and its project relative to me —
+has no answer on it. At 6,572 nodes the flat disc as shipped (no cap) puts 490,600 node pairs inside
+8 px and 1,217 nodes in the worst 8 px disc; with the 2.5 px cap that becomes 133,379 pairs and 188
+nodes. The owner asked for profile -> project -> memory and for the all-project relations to stay
+visible; a hierarchy that hides the cross-project edges would trade one unreadable map for another.
+
+## The two arms, measured
+
+Both arms were measured on the same payload with the same scripts. Columns: overlapping node pairs,
+nodes in the worst 8 px disc, and the intra / cross chord lengths (mean / p95, px). The cap-held
+baseline (2.5 px marks) is the fair comparison for either arm; the no-cap shipped row is the status quo.
+
+| arm | overlapping pairs | worst disc | intra mean / p95 | cross mean / p95 |
+| --- | --- | --- | --- | --- |
+| shipped, no cap | 490,600 | 1,217 | 18.8 / 52.3 | 21.0 / 55.1 |
+| shipped, cap 2.5 | 133,379 | 188 | — | — |
+| A: project ring, radial rank inside the sector | 6,081 | 4 | 150.9 / 353.4 | 269.9 / 450.1 |
+| **B: profile centre, project sectors, area-uniform rank** (adopted) | **2,552** | **5** | **87.8 / 239.6** | **288.6 / 495.2** |
+
+B beats A on overlaps (2,552 vs 6,081) and on intra legibility (87.8 px vs 150.9 px mean) while paying
+a longer cross chord (288.6 px vs 269.9 px) — the accepted cost, because a cross-project relation is
+rare (7.57 %) and the long chord is what makes it visible as cross-project. Arm B dominates the rest of
+the gamma family on the same metric: C (raw radius) 29,937 / 52 / 36.3 px, D 14,438, E 9,118, F 6,780.
+
+Against the cap-held baseline B gains **52.3x** fewer overlapping pairs and **37.6x** fewer nodes in
+the worst disc; the cap alone buys 3.68x / 6.47x, and the total change from the uncapped disc is
+192x / 243x.
+
+## Decision
+
+- **Profile root.** One client read of the existing `/api/user-profile` (`get_user_profile_spec`), never
+  a field on `/api/graph`. The root is drawn at the stage centre at `PROFILE_R = 9` px and labelled with
+  `label_for(exists, displayName, userName)`: the display name, else the user name, else `"You"`. A
+  failed read, `exists: false` and a blank name all keep `"You"`; the label never blocks the graph.
+- **Project roots** sit on a ring of `R_P = 0.16` at `-PI + TAU*(p + 0.5)/P`, radius
+  `PROJECT_R * scale.min(1.0)` (5.5 px at rest). Both root radii stop growing above scale 1 so they
+  cannot swallow the memory tier when zoomed in; unscaled radii overlap project marks below
+  `scale ~0.82`.
+- **Memories** are ranked inside their project by raw distance from the payload's coordinate median,
+  placed in that project's count-fair sector `[R_IN, R_OUT] = [0.24, 1.0]` at the area-uniform radius
+  `r = sqrt(R_IN^2 + t*(R_OUT^2 - R_IN^2))`, `t = (rank + 0.5)/m`, then spread by an 8-band angular pass
+  **per sector**. Count-fair widths are floored at `MIN_WEDGE = 0.06855 rad` (3.93 deg — the angular
+  size of an 8 px pick disc at the reference mount) and rescaled to `TAU`, so a one-node project still
+  gets a visible wedge and 28 projects still tile the circle.
+- **Marks are capped**, `r = base.min(CAP * scale)` with `CAP = 2.5` px and `base = 2 + sqrt(degree)`.
+  At rest every mark is 2.0-2.5 px, so the hierarchy reads as structure rather than as a degree
+  histogram; zooming releases the cap.
+- **Three edge classes plus focus.** The kNN layer splits into intra-project (`0.06`) and
+  cross-project (`0.04`) chords — 16,228 intra / 1,330 cross pairs, 7.57 % — the layer toggle still
+  switches it on and off. The selected node's incident pairs are drawn **only** at `0.25`, moved out of
+  the main buffers so the alpha is exact and nothing composites (the 0.06-over-0.25 composite gave
+  0.295 and was rejected). Root-to-memory segments draw at `0.10`: `28 + 6,572 = 6,600` on the live
+  payload.
+- **Drag coalescing.** Pointer moves write an absolute target into a `PaintGate`; one `requestAnimationFrame`
+  takes the latest value and writes `transform` only when it is `Some`. Eight moves in one frame paint at
+  most three frames and land at the last target, never the accumulated sum.
+- **Drag dpr.** The canvas paints at dpr 1 while `panning`, and every terminal pointer path
+  (`pointerup`, `pointercancel`, `pointerleave`) applies the pending target **before** restoring dpr, so
+  the final move is painted at its final position and a lost pointerup cannot strand the canvas.
+- **Pick dispatch.** `hit_test` tries memories first (8 px, tie to the later entry), then roots at their
+  scaled mark radius. Hover uses only `Hit::Node`; a memory click selects, a profile click clears the
+  filter and the selection, a project click filters to that project and clears the selection.
+
+## Consequences
+
+- The map reads as a hierarchy: the profile at the centre, one wedge per project on the ring, each
+  wedge's memories on a count-fair angular fan with an empty annulus hole inside `R_IN`. The disc's
+  emptiness is now the payload's, as before.
+- `BAND_MIN`, `rmax` and the whole-map band pass are retired; the shipped 6,572-node payload needs no
+  threshold. A project with `m <= 8` collapses to a single ray (every band holds one node, at the sector
+  mid-angle); `m >= 9` fills all eight bands with `floor(m/8)`..`ceil(m/8)` nodes — 2,1,1,1,1,1,1,1 at
+  `m = 9`, 3x8 at `m = 24`, 6,5,5,5,5,5,5,5 at `m = 41`, 9,8,8,8,9,8,8,8 at `m = 66`. The 28 live
+  projects fall in three buckets: 8 at `m <= 8`, 11 between 9 and 66, 9 at `m >= 81`.
+- Project sectors are not uniform: the largest is 172.2 deg, the smallest 3.4 deg, and the ring
+  separation between neighbouring roots is `13.48 px * scale`.
+- Paint cost is unchanged in kind: 2.4 ms p50 / 3.1 ms p95 (nodes 1.3, edges 1.3, hierarchy
+  +0.4 / +1.2), 2.9 % of a frame; a cold raster is 169.1 ms. The frame pair 83.9 ms (dpr 2) / 33.4 ms
+  (dpr 1) is **REPORTED** by the harness timer, not re-derived here, and in this container (headless
+  software Canvas2D) the lag is compositor-bound. On the owner's machine that stays **INFERRED**. The
+  two levers (rAF coalescing, drag dpr 1) stand either way; no raster cache is added.
+- **Determinism and filter invariance.** Every sort is `(key.total_cmp, ..., index)` and the map is
+  built once from the full payload, so a filter change repaints without moving anything. Non-finite
+  coordinates fall back to radius 0, a project index is clamped below `P`, and an empty band or an empty
+  payload divides by nothing.
+- **One-project payloads** get the whole circle (`TAU`); no division by zero. A missing or failed
+  profile keeps `"You"` and changes nothing else.
+
+## Verification
+
+- wasm: 318 -> 325 (22 -> 29 in `tests/graph_scene.rs`: 10 added, 3 rewritten in place, 2 deleted).
+- CDP: `PASS A B C D E F G H I P Q` in one run; case P is P1, P2, P3, P5, P6, P7, P8 and case Q is
+  Q1-Q5 (profile label and centre, project roots on the ring, a memory in its own sector, the three edge
+  alphas with their clearances, the rAF coalescer). Case F additionally proves the drag dpr and the
+  `pointercancel` / `pointerleave` flush.
+- The scoped token grep over `web-ui/src/graph_scene.rs`, `web-ui/src/graph.rs`,
+  `web-ui/tests/graph_scene.rs` and `web-ui/scripts/test-graph-cdp.cjs` prints nothing for
+  `BAND_MIN|rmax`; the class census is unchanged (`sites=254 literal=227 const=22 brace=5 residue=0`,
+  `emitted=205 hooks=205`), because the gate counts `class=` tokens and the inline root label carries
+  none.

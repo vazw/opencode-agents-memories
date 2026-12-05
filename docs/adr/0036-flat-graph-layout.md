@@ -1,6 +1,7 @@
 # 0036 — The graph drops the sphere for a flat centre-dense disc
 
 - **Status:** Accepted (owner ruling, 2026-12-05)
+- **Amended by:** [0037](0037-graph-hierarchy.md) - the flat disc becomes the memory tier of a profile-rooted map (2026-12-05).
 - **Supersedes in part:** [0035](0035-graph-sphere-projection.md) — the sphere map, its perspective and
   its cull are deleted; the ADR body stays as the record of that layout.
 - **Date:** 2026-12-05
