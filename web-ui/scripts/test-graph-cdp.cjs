@@ -1959,10 +1959,81 @@ async function caseR(base) {
     assert.deepEqual(page.state.detailHits, ['mem-g13-6'], 'R1: the click selects node 6');
     await pressEsc(page);
     await waitClosed(page, 'R1 drawer closed');
+    await settle(120);
+
+    // R2: hover coalescing. Eight pointer moves, one per macrotask (NOT a
+    // synchronous burst: the debug measured 30 synchronous moves coalescing to
+    // one paint even before this change), alternating marks 6,7,8,9. The gate
+    // paints at most three frames; the ungated baseline paints one per move.
+    const node7 = await flatScreen(page, g13H.points, 7);
+    const node8 = await flatScreen(page, g13H.points, 8);
+    const node9 = await flatScreen(page, g13H.points, 9);
+    for (const [name, pt] of [['7', node7], ['8', node8], ['9', node9]]) {
+      assert.ok(pt && pt.x < 1600 && pt.y < 1000 && pt.y > rect.top, `R2: node ${name} must sit in the viewport, got ${JSON.stringify(pt)}`);
+    }
+    const drawsBefore = (await readStatus(page)).draws;
+    const seq = [node6, node7, node8, node9, node6, node7, node8, node9];
+    await page.evaluate(`new Promise(resolve => {
+      const stage = document.querySelector('[data-testid="graph-stage"]');
+      const seq = ${JSON.stringify(seq.map(p => ({ x: p.x, y: p.y })))};
+      let i = 0;
+      const step = () => {
+        if (i >= seq.length) { resolve(true); return; }
+        const p = seq[i];
+        i += 1;
+        stage.dispatchEvent(new PointerEvent('pointermove', {
+          bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, pointerId: 1, buttons: 0,
+        }));
+        setTimeout(step, 0);
+      };
+      step();
+    })`);
+    await settle(200);
+    const afterHover = await readStatus(page);
+    const hoverDelta = afterHover.draws - drawsBefore;
+    assert.ok(hoverDelta <= 3, `R2: eight one-per-task hover moves must paint <= 3 frames, painted ${hoverDelta}`);
+    assert.equal(await attrRequired(page, 'data-dpr'), '2', 'R2: a hover keeps the device dpr');
+    const mark6 = await maxPixel3(page, node6);
+    assert.ok(mark6[3] >= 200, `R2: the marks stay opaque while hovering, node 6 alpha ${mark6[3]}`);
+
+    // R5: suppression is panning-only. A hover keeps every layer; a drag drops
+    // the two memory-edge layers but keeps the hierarchy; release restores them.
+    assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R5: cross is 1 at rest after R1');
+    await mouse(page, 'mouseMoved', node6.x, node6.y);
+    await settle(120);
+    const hoverCross = await attrRequired(page, 'data-cross-edges');
+    const hoverHier = await attrRequired(page, 'data-hier-edges');
+    const hoverDpr = await attrRequired(page, 'data-dpr');
+    assert.equal(hoverCross, '1', `R5: a hover keeps the cross layer, got ${hoverCross}`);
+    assert.equal(hoverHier, '16', `R5: a hover keeps the hierarchy, got ${hoverHier}`);
+    assert.equal(hoverDpr, '2', `R5: a hover keeps the device dpr, got ${hoverDpr}`);
+
+    // Mid-drag: press node 6, move 40 px (> DRAG_THRESHOLD 6).
+    await mouse(page, 'mousePressed', node6.x, node6.y);
+    await settle(80);
+    await mouse(page, 'mouseMoved', node6.x + 40, node6.y, { buttons: 1 });
+    await settle(150);
+    const dragCross = await attrRequired(page, 'data-cross-edges');
+    const dragHier = await attrRequired(page, 'data-hier-edges');
+    const dragDpr = await attrRequired(page, 'data-dpr');
+    assert.equal(dragCross, '0', `R5: a drag drops the cross layer, got ${dragCross}`);
+    assert.equal(dragHier, '16', `R5: a drag keeps the hierarchy, got ${dragHier}`);
+    assert.equal(dragDpr, '1', `R5: a drag drops the dpr to 1, got ${dragDpr}`);
+
+    await mouse(page, 'mouseReleased', node6.x + 40, node6.y);
+    await settle(200);
+    const upCross = await attrRequired(page, 'data-cross-edges');
+    const upHier = await attrRequired(page, 'data-hier-edges');
+    const upDpr = await attrRequired(page, 'data-dpr');
+    assert.equal(upCross, '1', `R5: release restores the cross layer, got ${upCross}`);
+    assert.equal(upHier, '16', `R5: release keeps the hierarchy, got ${upHier}`);
+    assert.equal(upDpr, '2', `R5: release restores the device dpr, got ${upDpr}`);
 
     assert.deepEqual(page.failures, [], 'R: no failed fulfilments');
     console.log('PASS R', JSON.stringify({
       R1: { node6: [Number(node6.x.toFixed(2)), Number(node6.y.toFixed(2))], tx0, txMid, dprDown, dprMid, drawer: true },
+      R2: { hoverDelta, dpr: '2', mark6Alpha: mark6[3] },
+      R5: { hover: [hoverCross, hoverHier, hoverDpr], drag: [dragCross, dragHier, dragDpr], up: [upCross, upHier, upDpr] },
     }));
   } finally {
     await page.close();

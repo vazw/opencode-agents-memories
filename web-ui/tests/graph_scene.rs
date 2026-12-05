@@ -7,9 +7,10 @@ use std::f32::consts::{PI, TAU};
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{GraphMap, Layer};
 use web_ui::graph_scene::{
-    BANDS, CAP, DRAG_THRESHOLD, FlatMap, FlatPoint, Frame, Hit, MIN_WEDGE, Mark, NodeVertex,
-    PICK_RADIUS, PROFILE_R, PROJECT_R, R_IN, R_OUT, R_P, RootVertex, View, drag_exceeded, hit_test,
-    label_for, pick_frame, pick_root, project, project_root, ring_radius, zoom_about,
+    BANDS, CAP, DRAG_THRESHOLD, EdgeVertex, FlatMap, FlatPoint, Frame, Hit, HoverState, MIN_WEDGE,
+    Mark, NodeVertex, PICK_RADIUS, PROFILE_R, PROJECT_R, PaintGate, R_IN, R_OUT, R_P, RootVertex,
+    View, drag_exceeded, hit_test, hover_for, label_for, pick_frame, pick_root, project,
+    project_root, ring_radius, suppress_for_interaction, zoom_about,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -997,4 +998,146 @@ fn test_drag_threshold_separates_a_click_from_a_pan() {
     // Non-finite deltas never start a pan (NaN comparisons are false).
     assert!(!drag_exceeded(f32::NAN, 0.0), "a NaN x delta is not a drag");
     assert!(!drag_exceeded(0.0, f32::NAN), "a NaN y delta is not a drag");
+}
+
+#[wasm_bindgen_test]
+fn test_hover_for_keeps_the_root_out_of_the_node_slot() {
+    // Root branch: the root index goes to `root`, never `node`. The `_ => None`
+    // mutant gives both None; the folded-into-node mutant gives node Some(2).
+    assert_eq!(
+        hover_for(Some(Hit::Root(2))),
+        HoverState {
+            node: None,
+            root: Some(2)
+        },
+        "a root hover fills only the root slot"
+    );
+    // Node branch: the node index goes to `node`, never `root` (the mutant that
+    // also sets `root` gives root Some(7)).
+    assert_eq!(
+        hover_for(Some(Hit::Node(7))),
+        HoverState {
+            node: Some(7),
+            root: None
+        },
+        "a node hover fills only the node slot"
+    );
+    // No hit: both slots empty.
+    assert_eq!(
+        hover_for(None),
+        HoverState::default(),
+        "a miss hovers nothing"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_paint_gate_coalesces_hover_offers() {
+    let mut gate = PaintGate::default();
+    // The first hover offer schedules; the second coalesces. The per-event
+    // mutant returns true for the second and paints per move.
+    assert!(
+        gate.offer_hover(HoverState {
+            node: Some(3),
+            root: None
+        }),
+        "the first hover offer schedules a frame"
+    );
+    assert!(
+        !gate.offer_hover(HoverState {
+            node: None,
+            root: Some(2)
+        }),
+        "the second hover offer coalesces"
+    );
+    // Channel separation: a hover offer is never stored as a pan target. The
+    // conflated mutant returns Some here and would move the graph.
+    assert!(
+        gate.take().is_none(),
+        "a hover-only burst leaves the pan slot empty"
+    );
+    // Last wins: the take returns the second offer. The take-first mutant
+    // returns node 3.
+    assert_eq!(
+        gate.take_hover(),
+        Some(HoverState {
+            node: None,
+            root: Some(2)
+        }),
+        "the last hover offer wins"
+    );
+    // Drain: the hover slot clears. The no-clear mutant returns Some twice.
+    assert_eq!(gate.take_hover(), None, "the hover slot drains once");
+}
+
+#[wasm_bindgen_test]
+fn test_interaction_suppression_keeps_the_hierarchy_and_marks() {
+    let mut frame = Frame::default();
+    frame.edges.push(EdgeVertex {
+        ax: 0.0,
+        ay: 0.0,
+        bx: 1.0,
+        by: 1.0,
+    });
+    frame.cross_edges.push(EdgeVertex {
+        ax: 2.0,
+        ay: 2.0,
+        bx: 3.0,
+        by: 3.0,
+    });
+    frame.focus_edges.push(EdgeVertex {
+        ax: 4.0,
+        ay: 4.0,
+        bx: 5.0,
+        by: 5.0,
+    });
+    frame.hier_edges.push(EdgeVertex {
+        ax: 6.0,
+        ay: 6.0,
+        bx: 7.0,
+        by: 7.0,
+    });
+    frame.nodes.push(NodeVertex {
+        x: 1.0,
+        y: 2.0,
+        r: 1.0,
+        index: 0,
+        mark: Mark::Hovered,
+    });
+    frame.roots.push(RootVertex {
+        x: 3.0,
+        y: 4.0,
+        r: 5.0,
+        root: 0,
+    });
+
+    suppress_for_interaction(&mut frame);
+
+    // Both memory layers are dropped: the no-op mutant leaves 1 in each.
+    assert!(frame.edges.is_empty(), "the memory edge layer is dropped");
+    assert!(
+        frame.cross_edges.is_empty(),
+        "the cross edge layer is dropped"
+    );
+    // The hierarchy, focus, marks and roots survive: an over-clear mutant
+    // empties them.
+    assert_eq!(
+        frame.focus_edges.len(),
+        1,
+        "the focus layer is kept (an over-clear mutant gives 0)"
+    );
+    assert_eq!(
+        frame.hier_edges.len(),
+        1,
+        "the hierarchy is kept (an over-clear mutant gives 0)"
+    );
+    assert_eq!(
+        frame.nodes.len(),
+        1,
+        "marks are kept (a clear-everything mutant gives 0)"
+    );
+    assert_eq!(
+        frame.roots.len(),
+        1,
+        "roots are kept (a clear-everything mutant gives 0)"
+    );
 }

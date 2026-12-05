@@ -27,8 +27,8 @@ use crate::api_request::{self, RequestSpec};
 use crate::core_screens::{ProfileView, get_user_profile_spec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
-    FlatMap, Frame, Hit, Mark, PaintGate, View, drag_exceeded, draw_canvas2d, hit_test, label_for,
-    project, project_root, zoom_about,
+    FlatMap, Frame, Hit, Mark, PaintGate, View, drag_exceeded, draw_canvas2d, hit_test, hover_for,
+    label_for, project, project_root, suppress_for_interaction, zoom_about,
 };
 use crate::paths::{self, EndpointId};
 
@@ -295,6 +295,9 @@ pub fn GraphPanel() -> impl IntoView {
     let layer = RwSignal::new(Layer::Knn);
     let selected = RwSignal::new(None::<usize>);
     let hover = RwSignal::new(None::<usize>);
+    // The root under the cursor, beside `hover` (a node). Written only by the
+    // rAF callback from a queued `HoverState`; names the project in the tooltip.
+    let hovered_root = RwSignal::new(None::<usize>);
     // ponytail: no UI writes a pin yet; the mark exists so the ring has a slot
     // and a later "pin this memory" control is one `set`. Upgrade: write it.
     let pinned = RwSignal::new(None::<usize>);
@@ -326,12 +329,26 @@ pub fn GraphPanel() -> impl IntoView {
         let gate = gate;
         let transform = transform;
         let callback = Closure::once_into_js(move || {
-            let next = gate.try_update_value(|pending| pending.take()).flatten();
-            if let Some((tx, ty)) = next {
+            let (pan, hover_next) = gate
+                .try_update_value(|pending| (pending.take(), pending.take_hover()))
+                .unwrap_or((None, None));
+            if let Some((tx, ty)) = pan {
                 transform.update(|t| {
                     t.tx = tx;
                     t.ty = ty;
                 });
+            }
+            if let Some(next) = hover_next {
+                // The rAF callback is the only writer of `hover`/`hovered_root`.
+                // Guarded compares: an unchanged value must not notify the draw.
+                let node = next.node.map(|node| node as usize);
+                if hover.get_untracked() != node {
+                    hover.set(node);
+                }
+                let root = next.root.map(|root| root as usize);
+                if hovered_root.get_untracked() != root {
+                    hovered_root.set(root);
+                }
             }
         });
         if let Some(window) = web_sys::window() {
@@ -518,7 +535,7 @@ pub fn GraphPanel() -> impl IntoView {
             }
         };
 
-        let dragging = panning.get();
+        let interacting = panning.get();
         let view = View {
             mount: View::mount_for(w, h),
             scale: t.scale,
@@ -526,11 +543,17 @@ pub fn GraphPanel() -> impl IntoView {
             ty: t.ty,
             w,
             h,
-            dpr: paint_dpr(device_dpr(), dragging),
+            dpr: paint_dpr(device_dpr(), interacting),
         };
         let (fill, accent) = theme_colours();
         frame.update_value(|frame| {
             frame.build(map_ref, scene_ref, &view, filter_now, layer_now, mark_of);
+            // A drag drops the two memory-edge layers; a hover keeps every layer.
+            // Applied after `build`, before the draw, so `pick_frame`/`hit_test`
+            // still read the full nodes/roots. Recomputed on every effect run.
+            if interacting {
+                suppress_for_interaction(frame);
+            }
             // Only resize the backing store when the effective dpr or the stage
             // changed: assigning width resets the context.
             if canvas.width() != frame.w || canvas.height() != frame.h {
@@ -543,7 +566,7 @@ pub fn GraphPanel() -> impl IntoView {
         // The F proof: log every drag paint's effective dpr. A dpr-2 entry here
         // would mean the 12 MP store was repainted mid-drag (a real stutter).
         // Non-reactive: a bare `Vec` push, no notify, no per-frame DOM write.
-        if dragging {
+        if interacting {
             paint_log.update_value(|log| {
                 log.push(view.dpr.round() as u8);
                 if log.len() > 256 {
@@ -638,6 +661,11 @@ pub fn GraphPanel() -> impl IntoView {
         ty0.set_value(t.ty);
         // A fresh drag starts a fresh paint log.
         paint_log.set_value(Vec::new());
+        // A press drops any queued hover: the drag's first rAF must not write a
+        // hover captured before the press.
+        gate.update_value(|gate| {
+            gate.take_hover();
+        });
     };
 
     let on_move = move |event: leptos::ev::PointerEvent| {
@@ -664,12 +692,18 @@ pub fn GraphPanel() -> impl IntoView {
             // pan would read as a pick.
             return;
         }
-        let next = match hit_target(stage_cursor(current)) {
-            Some(Hit::Node(index)) => Some(index as usize),
-            _ => None,
-        };
-        if hover.get_untracked() != next {
-            hover.set(next);
+        let next = hover_for(hit_target(stage_cursor(current)));
+        if hover.get_untracked() != next.node.map(|node| node as usize)
+            || hovered_root.get_untracked() != next.root.map(|root| root as usize)
+        {
+            // Offer through the gate; the rAF callback is the only writer, so a
+            // sweep paints at most once per frame.
+            if gate
+                .try_update_value(|gate| gate.offer_hover(next))
+                .unwrap_or(false)
+            {
+                request_paint();
+            }
         }
     };
 
@@ -717,6 +751,10 @@ pub fn GraphPanel() -> impl IntoView {
     };
 
     let on_cancel = move |_event: leptos::ev::PointerEvent| {
+        // Drop any queued hover: a tooltip must not appear after the pointer is gone.
+        gate.update_value(|gate| {
+            gate.take_hover();
+        });
         if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
             transform.update(|t| {
                 t.tx = tx;
@@ -731,6 +769,10 @@ pub fn GraphPanel() -> impl IntoView {
     };
 
     let on_leave = move |_event: leptos::ev::PointerEvent| {
+        // Drop any queued hover, then clear the committed hover: the pointer is gone.
+        gate.update_value(|gate| {
+            gate.take_hover();
+        });
         if let Some((tx, ty)) = gate.try_update_value(|gate| gate.take()).flatten() {
             transform.update(|t| {
                 t.tx = tx;
@@ -745,6 +787,9 @@ pub fn GraphPanel() -> impl IntoView {
         drag_state.update_value(|state| state.end());
         if hover.get_untracked().is_some() {
             hover.set(None);
+        }
+        if hovered_root.get_untracked().is_some() {
+            hovered_root.set(None);
         }
     };
 

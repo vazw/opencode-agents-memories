@@ -565,6 +565,38 @@ pub fn hit_test(frame: &Frame, x: f32, y: f32) -> Option<Hit> {
     pick_root(frame, x, y, PICK_RADIUS).map(Hit::Root)
 }
 
+/// What the pointer is over: at most one node or one root. The slots are
+/// distinct so a root index can never masquerade as a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HoverState {
+    pub node: Option<u32>,
+    pub root: Option<u32>,
+}
+
+/// Map a pick to the hover slots: `Hit::Node` fills only `node`, `Hit::Root`
+/// only `root`, `None` neither.
+pub fn hover_for(hit: Option<Hit>) -> HoverState {
+    match hit {
+        Some(Hit::Node(index)) => HoverState {
+            node: Some(index),
+            root: None,
+        },
+        Some(Hit::Root(root)) => HoverState {
+            node: None,
+            root: Some(root),
+        },
+        None => HoverState::default(),
+    }
+}
+
+/// Drop the two memory-edge layers for a drag paint. The hierarchy, focus,
+/// marks and roots are kept; a hover never calls this. Recomputed every frame,
+/// never stored on the `Frame` across a non-dragging paint.
+pub fn suppress_for_interaction(frame: &mut Frame) {
+    frame.edges.clear();
+    frame.cross_edges.clear();
+}
+
 /// Zoom by `factor`, keeping the screen point under `at` fixed. `scale` is
 /// clamped, so the ratio stays finite and non-zero.
 pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
@@ -583,11 +615,14 @@ pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
 }
 
 /// One rebuild+paint per animation frame. `offer` stores the latest absolute
-/// target and reports whether this call scheduled a frame; `take` drains it and
-/// always clears `scheduled`.
+/// target and `offer_hover` the latest hover; each reports whether this call
+/// scheduled a frame. `take` drains the pan target and always clears
+/// `scheduled`; `take_hover` drains only its own slot. A pan target is never
+/// stored in the hover slot, so a hover-only burst moves nothing.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PaintGate {
     pending: Option<(f32, f32)>,
+    pending_hover: Option<HoverState>,
     scheduled: bool,
 }
 
@@ -601,11 +636,26 @@ impl PaintGate {
         schedule
     }
 
+    /// Store the latest hover. Returns `true` only on the not-scheduled ->
+    /// scheduled edge, so a sweep of moves schedules at most one frame.
+    pub fn offer_hover(&mut self, hover: HoverState) -> bool {
+        self.pending_hover = Some(hover);
+        let schedule = !self.scheduled;
+        self.scheduled = true;
+        schedule
+    }
+
     /// Drain the latest target and clear `scheduled`. Empty after a synchronous
     /// flush, so the trailing callback writes nothing.
     pub fn take(&mut self) -> Option<(f32, f32)> {
         self.scheduled = false;
         self.pending.take()
+    }
+
+    /// Drain the latest hover offer. Clears only its own slot; `scheduled` is
+    /// cleared by `take` alone.
+    pub fn take_hover(&mut self) -> Option<HoverState> {
+        self.pending_hover.take()
     }
 }
 
