@@ -126,3 +126,46 @@ the worst disc; the cap alone buys 3.68x / 6.47x, and the total change from the 
   `BAND_MIN|rmax`; the class census is unchanged (`sites=254 literal=227 const=22 brace=5 residue=0`,
   `emitted=205 hooks=205`), because the gate counts `class=` tokens and the inline root label carries
   none.
+
+## Amendment - interaction policy (2026-12-06, base a322914)
+
+The owner reported the live graph as "laggy and only show 1 profile and can't click to show
+memories"; `.tmp/progress/graph-hierarchy.live-debug.md` measured all three on the running engine
+(REPORTED: 6,678 nodes, 27 projects; one hover repaint 690 ms at dpr 2 vs 70 ms at dpr 1; 29 paints
+for 40 hover moves; a 4 or 6 px press pans and selects nothing while a 0-3 px press selects and
+pans by the drift; 30 synchronous moves already coalesce to 1 paint).
+
+- **Click vs drag.** A press is a drag only once travel exceeds `DRAG_THRESHOLD = 6.0` CSS px,
+  strictly. 6 < `PICK_RADIUS = 8`, so a press classified as a click still releases inside the pick
+  disc of the point it started on; 3 px was measured to misclassify real clicks. No pan target is
+  offered and no `panning` is armed until `moved` flips, so a plain click pans nothing and never
+  resizes the backing store (it used to pay a dpr 2 -> 1 -> 2 pair). A drag that crosses the
+  threshold on its first move pans from that move.
+- **dpr transition cost.** The one-time backing-store resize (dpr 2 -> 1 on drag start, 1 -> 2 on
+  release) moved from `pointerdown` - paid on every click - to the first drag move, paid once per
+  drag; a click no longer resizes the backing store. The resize is inherent to the dpr drop and is
+  now measured inside the drag window (the CDP F harness logs it as `transitionMs`), not newly
+  created; no paint occurs at dpr 2 during the drag (proven by the F proof gate).
+- **Hover coalescing.** Hover goes through the same `PaintGate` (`HoverState { node, root }`); the
+  rAF callback is the only writer of `hover`/`hovered_root`, so a sweep paints at most once per
+  frame. It removes the redundant repaints (29 paints for 40 moves -> at most 1 per frame); it does
+  not lower a single hover frame's raster cost. This supersedes "Hover (non-drag) stays synchronous".
+- **Interaction suppression is `panning`-only.** While `panning`, and only then, the frame drops
+  `edges` and `cross_edges` and keeps `hier_edges`, `focus_edges`, marks and roots. A hover of any
+  kind - node or root - keeps every layer: `hit_test` picks within the 8 px `PICK_RADIUS` whatever
+  the mark size, and the pick discs cover 3.2x the annulus (1,342,000 px^2 vs 419,200 px^2), so a
+  hover-triggered suppression would skeleton the graph under an ordinary pointer and rob a hovered
+  node of its own kNN/cross relations. Hover keeps the device dpr: dropping to dpr 1 resizes the
+  backing store on every mark crossing and blurs the graph to read one tooltip. The lever is
+  measured, not guessed: the memory-edge strokes dominate a repaint (17,756 -> 20,671 strokes moved
+  one 716 -> 1,642 ms). If hover still lags on the owner's INFERRED-GPU machine, the next measured
+  lever is dpr 1 while hovering or the batched single-path mark fill - a separate measured decision,
+  not this one. This supersedes "Hover uses only `Hit::Node`" and "No labels on project roots".
+- **Root identity.** `hovered_root` names the project under the cursor
+  (`projects[r - 1].label`; the profile root keeps its profile label) in the existing tooltip.
+- **Not changed.** Drag dpr 1, the terminal-path flush, the 8 px pick radius, `root - 1` filtering,
+  no raster cache, no edge decimation. Rejected: hover-triggered suppression (skeleton, above); ring
+  labels for all 27 projects (DOM clutter, census churn). Deferred, not rejected: dpr 1 while
+  hovering and the batched single-path mark fill (the named next levers).
+- **Verification.** wasm 325 -> 330, `tests/graph_scene.rs` 29 -> 34 (5 new, none deleted);
+  CDP `PASS A B C D E F G H I P Q R`; the class census pair unchanged.

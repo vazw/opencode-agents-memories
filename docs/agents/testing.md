@@ -48,7 +48,10 @@ cd web-ui && node scripts/check-class-coverage.mjs --self-test --min-emitted=191
   run as the hook runs it with `--min-emitted=191 --self-test`) the pair is still
   `sites=254 literal=227 const=22 brace=5 residue=0`, `emitted=205 hooks=205` — the inline profile-root
   label is styled inline and adds no `class=` — and the wasm suite moves 318 -> 325 with
-  `tests/graph_scene.rs` 22 -> 29.
+  `tests/graph_scene.rs` 22 -> 29. Re-derived once more at the graph interaction wave (2026-12-06,
+  base `a322914`) the pair is still `sites=254 literal=227 const=22 brace=5 residue=0`,
+  `emitted=205 hooks=205` — the wave adds `data-*` hooks only — and the wasm suite moves 325 -> 330
+  with `tests/graph_scene.rs` 29 -> 34.
 - `.githooks/pre-commit` runs the same command whenever a `web-ui/` path is staged (missing `node`
   fails the commit — never a silent skip), and `scripts/test-pre-commit.sh` case 17 proves the gate
   names the unwired hook: a fixture carrying the real `web-ui/src` and the post-wave stylesheet with
