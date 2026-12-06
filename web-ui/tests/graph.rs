@@ -6,7 +6,7 @@
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{
     CacheKey, DragState, GraphMap, Layer, clamp_scale, detail_request, keeps_node, needs_rebuild,
-    neighbours, visible,
+    neighbours, tooltip_style, visible,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -295,4 +295,59 @@ fn test_cache_key_changes_for_every_static_input() {
             "row {field}: an unchanged key must not rebuild"
         );
     }
+}
+
+#[wasm_bindgen_test]
+fn test_tooltip_style_keeps_a_mid_stage_mark_below_and_right() {
+    let style = tooltip_style(800.0, 200.0, 1292.0, 896.0);
+    assert_eq!(
+        style, "left:812px; top:212px",
+        "a mid-stage mark keeps the +12 offset and no transform; a bare max-width or stage-midpoint mutant flips it"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_tooltip_style_flips_right_when_a_max_width_box_would_cross_the_edge() {
+    let style = tooltip_style(1000.0, 200.0, 1292.0, 896.0);
+    assert_eq!(
+        style, "left:988px; top:212px; transform:translateX(-100%)",
+        "past the right edge the anchor moves to x - 12 and the box translates by its own width; a no-translate mutant leaves the right edge at 988 + 352"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_tooltip_style_flips_up_when_a_max_height_box_would_cross_the_bottom() {
+    let fits = tooltip_style(200.0, 750.0, 1292.0, 896.0);
+    assert_eq!(
+        fits, "left:212px; top:762px",
+        "750 + 108 does not cross 896, so no vertical flip; a 364 px bound over-flips"
+    );
+    let flips = tooltip_style(200.0, 820.0, 1292.0, 896.0);
+    assert_eq!(
+        flips, "left:212px; top:808px; transform:translateY(-100%)",
+        "820 + 108 crosses 896 past the midpoint, so the box flips above the mark"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_tooltip_style_composes_both_flips_at_the_corner() {
+    let style = tooltip_style(1000.0, 820.0, 1292.0, 896.0);
+    assert_eq!(
+        style, "left:988px; top:808px; transform:translate(-100%, -100%)",
+        "both edges flip in one transform; an X-only mutant leaves bottom at 808 + h"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_tooltip_style_never_flips_in_the_left_half_of_a_narrow_stage() {
+    let left = tooltip_style(100.0, 100.0, 300.0, 500.0);
+    assert_eq!(
+        left, "left:112px; top:112px",
+        "a narrow stage must not flip a left-half mark off its left edge; dropping the midpoint clause emits left:88px"
+    );
+    let right = tooltip_style(200.0, 100.0, 300.0, 500.0);
+    assert_eq!(
+        right, "left:188px; top:112px; transform:translateX(-100%)",
+        "past the midpoint a narrow stage still flips"
+    );
 }

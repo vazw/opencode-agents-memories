@@ -1647,8 +1647,8 @@ body {
   /* The clip is the stage box; the canvas is inset to it and never translated,
      so the flat map cannot spill. It also clips the tooltip at the stage's
      right/bottom edge.
-     ponytail: accepted, not fixed — the tooltip is `max-width: 22rem`; upgrade
-     path is to flip it left of the cursor when `x > stage_w - 120`. */
+     The tooltip flips itself at the stage's right/bottom edge via
+     `tooltip_style` in `src/graph.rs`; the stage clip is why that exists. */
   overflow: hidden;
 }
 

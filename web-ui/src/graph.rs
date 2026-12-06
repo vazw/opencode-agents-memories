@@ -131,6 +131,42 @@ pub fn keeps_node(map: &GraphMap, filter: Option<usize>, index: usize) -> bool {
         .is_some_and(|node| filter.is_none_or(|project| node.3 == project))
 }
 
+/// The tooltip's gap from its mark, CSS px (the pre-flip `+ 12` offset).
+const TOOLTIP_GAP: f32 = 12.0;
+/// The tooltip's widest box, CSS px: `max-width: 22rem` (styles.css:1666) at the
+/// 16 px root. A bound read from the stylesheet, never measured per hover.
+pub const TOOLTIP_MAX_W: f32 = 352.0;
+/// The tooltip's tallest box, CSS px: four wrapped 0.85 rem lines inside
+/// TOOLTIP_MAX_W, which covers mem-web's 96-char excerpt (api/graph.rs:35).
+pub const TOOLTIP_MAX_H: f32 = 96.0;
+
+/// The tooltip's inline placement, stage-local CSS px. Anchored 12 px right and
+/// below its mark; when a maximum-width box would cross the stage's right edge
+/// (or a maximum-height box its bottom) and the anchor is past the stage's
+/// midpoint, the box flips to the other side of the mark with a percentage
+/// translate, so the flip needs no width or height read. `x`/`y` are the
+/// mark's `project`/`project_root` point; `stage_w`/`stage_h` are the signals.
+pub fn tooltip_style(x: f32, y: f32, stage_w: f32, stage_h: f32) -> String {
+    let flip_x = x + TOOLTIP_GAP + TOOLTIP_MAX_W > stage_w && x > stage_w / 2.0;
+    let flip_y = y + TOOLTIP_GAP + TOOLTIP_MAX_H > stage_h && y > stage_h / 2.0;
+    let left = if flip_x {
+        x - TOOLTIP_GAP
+    } else {
+        x + TOOLTIP_GAP
+    };
+    let top = if flip_y {
+        y - TOOLTIP_GAP
+    } else {
+        y + TOOLTIP_GAP
+    };
+    match (flip_x, flip_y) {
+        (false, false) => format!("left:{left}px; top:{top}px"),
+        (true, false) => format!("left:{left}px; top:{top}px; transform:translateX(-100%)"),
+        (false, true) => format!("left:{left}px; top:{top}px; transform:translateY(-100%)"),
+        (true, true) => format!("left:{left}px; top:{top}px; transform:translate(-100%, -100%)"),
+    }
+}
+
 /// The neighbours of node `i` in a flat `u32` pair list, both directions.
 pub fn neighbours(edges: &[u32], n: usize, i: usize) -> Vec<usize> {
     let mut out = Vec::new();
@@ -1170,7 +1206,7 @@ pub fn GraphPanel() -> impl IntoView {
             return view! {
                 <p
                     data-testid="graph-tooltip"
-                    style=format!("left:{}px; top:{}px", x + 12.0, y + 12.0)
+                    style=tooltip_style(x, y, stage_w.get(), stage_h.get())
                 >
                     {text}
                 </p>
@@ -1200,7 +1236,7 @@ pub fn GraphPanel() -> impl IntoView {
         view! {
             <p
                 data-testid="graph-tooltip"
-                style=format!("left:{}px; top:{}px", x + 12.0, y + 12.0)
+                style=tooltip_style(x, y, stage_w.get(), stage_h.get())
             >
                 {text}
             </p>

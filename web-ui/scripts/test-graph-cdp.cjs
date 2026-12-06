@@ -4,8 +4,9 @@
 // single-canvas contract), E (filter repaint at 6,000 nodes), F (pan frames at
 // 6,000 nodes), G (zoom anchors, resize refits), H (the filter gates the pick),
 // I (unbounded pan, the pick follows, a wheel anchors after a pan) and P (the
-// painted flat disc, P1-P8); Q, R and S extend the battery, and T checks the
-// filter/zoom row (the four panel controls share one line).
+// painted flat disc, P1-P8); Q, R and S extend the battery, T checks the
+// filter/zoom row (the four panel controls share one line), and Y checks that
+// the tooltip flips off the stage's right and bottom edges.
 //
 // Harness: serves the built `web-ui/dist` with serve-dist.mjs and answers every
 // `/api/*` request through CDP `Fetch` interception. The lane is self-contained:
@@ -2826,6 +2827,136 @@ async function caseX(base) {
   }
 }
 
+// Y: the tooltip flips off the stage's right/bottom edge. Both coordinate bases
+// are pinned: `Input.dispatchMouseEvent` takes PAGE coords, the flip thresholds
+// are stage-local, so selection and guards use `stage` and the hover the `page`
+// point. A vertical-only stage re-pin (1292x420) is what makes Y/3 RED: at 896
+// the deepest box bottom is 880, inside the stage.
+async function caseY(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    await load(page, base);
+    await pinStage(page, 1292, 896);
+
+    const pointsOf = cam => gridFlat.map((_, i) => {
+      const pagePt = flatPixel(cam, gridFlat, i);
+      return { index: i, page: pagePt, stage: { x: pagePt.x - cam.rect.left, y: pagePt.y - cam.rect.top } };
+    });
+    let cam = await readCam(page);
+    let pts = pointsOf(cam);
+
+    const rightNode = pts.reduce((a, b) => (b.stage.x > a.stage.x ? b : a));
+    assert.ok(rightNode.stage.x > 1292 - 364 + 20, `Y: the right node must sit in the flip band, stage.x ${rightNode.stage.x.toFixed(2)}`);
+    const rightNearest = await nearestOther(page, gridFlat, rightNode.index);
+    assert.ok(rightNearest.nearest > 10, `Y: the right node must be isolated (> 10 px), got ${rightNearest.nearest.toFixed(2)}`);
+
+    const midNode = pts.reduce((a, b) => (Math.abs(b.stage.x - 800) < Math.abs(a.stage.x - 800) ? b : a));
+    assert.ok(midNode.stage.x > 700 && midNode.stage.x < 900, `Y: the mid node must sit near x 800, got ${midNode.stage.x.toFixed(2)}`);
+    assert.ok(midNode.stage.y < 896 - 108 - 20, `Y: the mid node must stay clear of the vertical flip band, got y ${midNode.stage.y.toFixed(2)}`);
+    const midNearest = await nearestOther(page, gridFlat, midNode.index);
+    assert.ok(midNearest.nearest > 10, `Y: the mid node must be isolated (> 10 px), got ${midNearest.nearest.toFixed(2)}`);
+
+    const rootPage = await rootScreen(page, gridH.roots, 1);
+    const rootNode = {
+      index: 'root-1',
+      page: rootPage,
+      stage: { x: rootPage.x - cam.rect.left, y: rootPage.y - cam.rect.top },
+    };
+
+    const readTip = async () => {
+      const rect = await page.evaluate(`(() => {
+        const stage = document.querySelector('[data-testid="graph-stage"]').getBoundingClientRect();
+        const tip = document.querySelector('[data-testid="graph-tooltip"]');
+        if (!tip) return null;
+        const r = tip.getBoundingClientRect();
+        return {
+          text: tip.textContent,
+          stage: { left: stage.left, top: stage.top, width: stage.width, height: stage.height },
+          tip: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+          transform: getComputedStyle(tip).transform,
+        };
+      })()`);
+      if (!rect) throw Error('Y: the hover painted no tooltip');
+      const tipLocal = {
+        left: rect.tip.left - rect.stage.left,
+        right: rect.tip.right - rect.stage.left,
+        top: rect.tip.top - rect.stage.top,
+        bottom: rect.tip.bottom - rect.stage.top,
+      };
+      return { ...rect, tipLocal };
+    };
+    const hover = async node => {
+      await mouse(page, 'mouseMoved', node.page.x, node.page.y);
+      await settle(250);
+      return readTip();
+    };
+
+    // Row failures are accumulated, then asserted once: Y/2 alone throws, but the
+    // RED gate needs BOTH the Y/2 right and the Y/3 bottom measurement in one log.
+    const problems = [];
+    const expect = (ok, message) => { if (!ok) problems.push(message); };
+
+    // Y/1: a mid-stage mark keeps today's placement and no transform.
+    const midTip = await hover(midNode);
+    expect(
+      Math.abs(midTip.tipLocal.left - (midNode.stage.x + 12)) <= 1,
+      `Y/1: the mid tooltip keeps left = x + 12 (${(midNode.stage.x + 12).toFixed(2)}), got ${midTip.tipLocal.left.toFixed(2)}`,
+    );
+    expect(midTip.transform === 'none', `Y/1: a mid-stage mark must not flip, transform ${midTip.transform}`);
+    expect(midTip.tipLocal.right <= midTip.stage.width, `Y/1: the mid box must stay inside the stage, right ${midTip.tipLocal.right.toFixed(2)} vs ${midTip.stage.width}`);
+
+    // Y/2: a right-edge mark flips left; the box's right edge is 12 px from the mark.
+    const rightTip = await hover(rightNode);
+    expect(
+      Math.abs(rightTip.tipLocal.right - (rightNode.stage.x - 12)) <= 1,
+      `Y/2: the flipped box's right edge must sit 12 px left of the mark (${(rightNode.stage.x - 12).toFixed(2)}), got ${rightTip.tipLocal.right.toFixed(2)} (stage width ${rightTip.stage.width})`,
+    );
+    expect(rightTip.tipLocal.right <= rightTip.stage.width, `Y/2: the box must not cross the stage's right edge, right ${rightTip.tipLocal.right.toFixed(2)} vs ${rightTip.stage.width}`);
+    expect(rightTip.tip.width <= 353, `Y/2: the box width binds max-width 22rem, got ${rightTip.tip.width.toFixed(2)}`);
+    expect(rightTip.tip.height <= 97, `Y/2: the box height binds the 96 px line bound, got ${rightTip.tip.height.toFixed(2)}`);
+
+    // Y/4: the root-hover arm shares the same helper (guard: today's root box fits).
+    const rootTip = await hover(rootNode);
+    expect(rootTip.text === 'Alpha', `Y/4: root 1 names project Alpha, got ${JSON.stringify(rootTip.text)}`);
+    expect(
+      Math.abs(rootTip.tipLocal.left - (rootNode.stage.x + 12)) <= 1,
+      `Y/4: the root tooltip keeps left = x + 12 (${(rootNode.stage.x + 12).toFixed(2)}), got ${rootTip.tipLocal.left.toFixed(2)}`,
+    );
+    expect(rootTip.transform === 'none', `Y/4: the root box fits, so it must not flip, transform ${rootTip.transform}`);
+    expect(rootTip.tipLocal.right <= rootTip.stage.width, `Y/4: the root box must stay inside the stage, right ${rootTip.tipLocal.right.toFixed(2)} vs ${rootTip.stage.width}`);
+
+    // Y/3: re-pin the stage shorter so the deepest mark is in the bottom band.
+    await pinStage(page, 1292, 420);
+    cam = await readCam(page);
+    pts = pointsOf(cam);
+    const bottomNode = pts.reduce((a, b) => (b.stage.y > a.stage.y ? b : a));
+    assert.ok(bottomNode.stage.y > 420 - 108 + 20, `Y: the bottom node must sit in the vertical flip band, stage.y ${bottomNode.stage.y.toFixed(2)}`);
+    const bottomNearest = await nearestOther(page, gridFlat, bottomNode.index);
+    assert.ok(bottomNearest.nearest > 10, `Y: the bottom node must be isolated (> 10 px), got ${bottomNearest.nearest.toFixed(2)}`);
+
+    const bottomTip = await hover(bottomNode);
+    expect(
+      Math.abs(bottomTip.tipLocal.bottom - (bottomNode.stage.y - 12)) <= 1,
+      `Y/3: the flipped box's bottom edge must sit 12 px above the mark (${(bottomNode.stage.y - 12).toFixed(2)}), got ${bottomTip.tipLocal.bottom.toFixed(2)} (stage height ${bottomTip.stage.height})`,
+    );
+    expect(bottomTip.tipLocal.bottom <= bottomTip.stage.height, `Y/3: the box must not cross the stage's bottom edge, bottom ${bottomTip.tipLocal.bottom.toFixed(2)} vs ${bottomTip.stage.height}`);
+
+    assert.deepEqual(problems, [], 'Y: tooltip placement rows');
+    assert.deepEqual(page.failures, [], 'Y: no failed fulfilments');
+    console.log('PASS Y', JSON.stringify({
+      right: Number(rightTip.tipLocal.right.toFixed(2)),
+      bottom: Number(bottomTip.tipLocal.bottom.toFixed(2)),
+      left: Number(midTip.tipLocal.left.toFixed(2)),
+      rightNode: rightNode.index,
+      midNode: midNode.index,
+      bottomNode: bottomNode.index,
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -2848,6 +2979,7 @@ const CASES = [
   ['V', caseV],
   ['W', caseW],
   ['X', caseX],
+  ['Y', caseY],
 ];
 
 const selectCases = () => {
