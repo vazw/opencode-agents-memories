@@ -5,7 +5,7 @@
 
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{
-    DragState, GraphMap, clamp_scale, detail_request, keeps_node, neighbours, visible, wheel_factor,
+    DragState, GraphMap, clamp_scale, detail_request, keeps_node, neighbours, visible,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -25,10 +25,6 @@ fn test_zoom_clamps_scale() {
         outward = clamp_scale(outward * 0.8);
     }
     assert!(close(outward, 0.05), "scale clamps at 0.05: {outward}");
-
-    // The wheel's own factor: one notch up zooms in, one notch down zooms out.
-    assert!(wheel_factor(-120.0) > 1.0, "wheel up zooms in");
-    assert!(wheel_factor(120.0) < 1.0, "wheel down zooms out");
 }
 
 #[wasm_bindgen_test]

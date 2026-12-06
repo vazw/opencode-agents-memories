@@ -27,8 +27,9 @@ use crate::api_request::{self, RequestSpec};
 use crate::core_screens::{ProfileView, get_user_profile_spec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
-    FlatMap, Frame, Hit, Mark, PaintGate, View, drag_exceeded, draw_canvas2d, hit_test, hover_for,
-    label_for, project, project_root, root_hover_text, suppress_for_interaction, zoom_about,
+    FlatMap, Frame, Hit, Mark, PaintGate, View, ZOOM_STEP, drag_exceeded, draw_canvas2d, hit_test,
+    hover_for, label_for, project, project_root, root_hover_text, suppress_for_interaction,
+    zoom_button,
 };
 use crate::paths::{self, EndpointId};
 
@@ -109,11 +110,6 @@ impl Default for Transform {
 /// Clamp a zoom scale into the supported range.
 pub fn clamp_scale(scale: f32) -> f32 {
     scale.clamp(MIN_SCALE, MAX_SCALE)
-}
-
-/// The factor one wheel notch applies: up (negative `deltaY`) zooms in.
-pub fn wheel_factor(delta_y: f32) -> f32 {
-    (-delta_y * 0.0015).exp()
 }
 
 /// Which nodes the project filter keeps. `None` keeps every node.
@@ -797,10 +793,9 @@ pub fn GraphPanel() -> impl IntoView {
         }
     };
 
-    let on_wheel = move |event: leptos::ev::WheelEvent| {
-        event.prevent_default();
-        let cursor = stage_cursor((event.client_x() as f32, event.client_y() as f32));
-        let next = zoom_about(view(), cursor, wheel_factor(event.delta_y() as f32));
+    // The +/- buttons are the only zoom input: a wheel scrolls the page.
+    let zoom = move |factor: f32| {
+        let next = zoom_button(view(), factor);
         transform.set(Transform {
             scale: next.scale,
             tx: next.tx,
@@ -921,6 +916,22 @@ pub fn GraphPanel() -> impl IntoView {
                     Layer::Knn => "Edges: nearest neighbours",
                     Layer::Tags => "Edges: shared tags",
                 }}
+            </button>
+            <button
+                type="button"
+                data-testid="graph-zoom-in"
+                aria-label="Zoom in"
+                on:click=move |_event| zoom(ZOOM_STEP)
+            >
+                "+"
+            </button>
+            <button
+                type="button"
+                data-testid="graph-zoom-out"
+                aria-label="Zoom out"
+                on:click=move |_event| zoom(1.0 / ZOOM_STEP)
+            >
+                "-"
             </button>
         }
     };
@@ -1139,7 +1150,6 @@ pub fn GraphPanel() -> impl IntoView {
                 on:pointerup=on_up
                 on:pointercancel=on_cancel
                 on:pointerleave=on_leave
-                on:wheel=on_wheel
             >
                 <canvas data-testid="graph-canvas" node_ref=canvas_ref></canvas>
                 {move || root_label_view()}
