@@ -191,13 +191,15 @@ paints immediately".
   `zoom_button(view, ZOOM_STEP)` / `zoom_button(view, 1.0 / ZOOM_STEP)`, which is `zoom_about` at the
   stage centre. A press is independent of the pointer; zooming about a point now needs a pan
   afterwards. `zoom_about` is untouched, so a future ctrl+wheel-at-cursor is one handler.
-- **Hover rest.** A non-drag move arms a 130 ms rest (`HOVER_REST_MS`) through `defer`, carrying a
+- **Hover rest.** A non-drag move arms an 80 ms rest (`HOVER_REST_MS`) through `defer`, carrying a
   `StoredValue<u32>` token that every move bumps; a stale timer no-ops, and the newest offer goes
   through `PaintGate::offer_hover`, so `PaintGate` stays the only paint scheduler. A press, a pointer
   cancel, a pointer exit and a project-filter change each invalidate the pending rest. The committed
-  hover lags 130 ms; a settled hover still paints exactly once (R2) and the drawer still opens on
+  hover lags 80 ms; a settled hover still paints exactly once (R2) and the drawer still opens on
   release (R1, R2b). Every rest read/write is `try_get_value`/`try_update_value`, because the timer can
-  outlive the component and a disposed `StoredValue` aborts on `get_value`.
+  outlive the component and a disposed `StoredValue` aborts on `get_value`. Shortened to 80 ms on
+  2026-12-06 at the owner's request; the CDP reads moved with it (R2 silent 50 ms, settled ~112 ms,
+  R2b/R2c settle 30 ms).
 - **Verification.** wasm 330 -> 332 (`tests/graph_scene.rs` 34 -> 36: `edge_line_width` at five ratios,
   `zoom_button` anchor + clamp); `tests/graph.rs` stays 9 (the two `wheel_factor` assertions are gone
   with the function, both clamp loops stay). CDP cases touched: A (button + inert wheel), G (G1-G4

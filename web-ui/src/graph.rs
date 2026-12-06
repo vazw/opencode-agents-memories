@@ -89,7 +89,7 @@ pub const MIN_SCALE: f32 = 0.05;
 pub const MAX_SCALE: f32 = 40.0;
 
 /// How long the pointer must rest before a hover ring paints.
-const HOVER_REST_MS: i32 = 130;
+const HOVER_REST_MS: i32 = 80;
 
 /// The zoom and the pan translate, CSS px. `scale` is clamped so the zoom
 /// ratio stays finite and non-zero.
@@ -701,7 +701,7 @@ pub fn GraphPanel() -> impl IntoView {
         let next = hover_for(hit_target(stage_cursor(current)));
         // Every non-drag move invalidates an earlier rest, even when the pick is
         // unchanged: a rest armed for node A must not commit after the pointer
-        // has moved to empty canvas (the committed hover lags 130 ms).
+        // has moved to empty canvas (the committed hover lags 80 ms).
         let token = rest
             .try_update_value(|n| {
                 *n = n.wrapping_add(1);
@@ -1137,7 +1137,6 @@ pub fn GraphPanel() -> impl IntoView {
 
     view! {
         <section class="graph-panel" data-testid="graph-panel" style="--app-bg: var(--bg)">
-            <h2>"Graph"</h2>
             {filter_row}
             <p
                 data-testid="graph-status"

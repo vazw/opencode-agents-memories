@@ -1067,18 +1067,21 @@ async function caseA(base) {
     await waitFor(page, `document.activeElement && document.activeElement.getAttribute('data-testid') === 'graph-stage'`, 'focus returns to the stage after Escape');
     sameStage(await stageSnapshot(page), beforeDrawer, 'R10: the Escape close resizes the stage');
 
-    // R14: closing restores focus without scrolling the page.
-    await page.evaluate(`window.scrollTo(0, 150); true`);
+    // R14: closing restores focus without scrolling the page. The target is the
+    // page's maximum scroll: with the panel heading gone the document is 33 px
+    // shorter, so a hardcoded 150 would clamp and read as a scroll.
+    const scrollTarget = await page.evaluate('document.documentElement.scrollHeight - window.innerHeight');
+    await page.evaluate(`window.scrollTo(0, ${scrollTarget}); true`);
     await settle(60);
     const node35c = await nodeScreen(page, 35);
     await mouse(page, 'mousePressed', node35c.x, node35c.y);
     await mouse(page, 'mouseReleased', node35c.x, node35c.y);
     await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-drawer-open') === 'true'`, 'drawer opens after the scroll');
-    assert.equal(await page.evaluate('window.scrollY'), 150, 'R14: opening does not scroll the page');
+    assert.equal(await page.evaluate('window.scrollY'), scrollTarget, 'R14: opening does not scroll the page');
     await page.evaluate(`document.querySelector('[data-testid="graph-drawer-close"]').click(); true`);
     await waitClosed(page, 'R14 drawer closed');
     const scrollY = await page.evaluate('window.scrollY');
-    assert.ok(Math.abs(scrollY - 150) <= 1, `R14: closing restores the page scroll, got ${scrollY}`);
+    assert.ok(Math.abs(scrollY - scrollTarget) <= 1, `R14: closing restores the page scroll, got ${scrollY}`);
     assert.equal(await activeTestId(page), 'graph-stage', 'R14: focus returns to the stage after the guarded close');
     await page.evaluate(`window.scrollTo(0, 0); true`);
 
@@ -2043,19 +2046,23 @@ async function caseR(base) {
         }, 0);
       });
     })`);
-    // The hover paints only after the pointer rests: at 100 ms (< the 130 ms
-    // rest) the sweep must be silent, and after 300 ms exactly one frame shows
-    // the last pick's tooltip.
+    // The hover paints only after the pointer rests: at 50 ms (< the 80 ms
+    // rest) the sweep must be silent, by ~112 ms exactly one frame shows the
+    // last pick's tooltip, and ~300 ms after the burst it is still one frame.
     const readHover = () => page.evaluate(`(() => {
       const s = document.querySelector('[data-testid="graph-status"]');
       const tip = document.querySelector('[data-testid="graph-tooltip"]');
       return { draws: Number(s.getAttribute('data-draws')), tip: tip ? tip.textContent : null };
     })()`);
-    await settle(100);
+    await settle(50);
     const early = await readHover();
     assert.equal(early.draws - drawsBefore, 0, `R2: a hover sweep must not paint before the rest, painted ${early.draws - drawsBefore}`);
     assert.equal(early.tip, null, `R2: no tooltip before the rest, got ${JSON.stringify(early.tip)}`);
-    await settle(300);
+    await settle(60);
+    const settled = await readHover();
+    assert.equal(settled.draws - drawsBefore, 1, `R2: the hover must paint by 112 ms (rest 80 ms + one rAF), painted ${settled.draws - drawsBefore}`);
+    assert.equal(settled.tip, 'G13 9', `R2: the 112 ms read shows the last pick, got ${JSON.stringify(settled.tip)}`);
+    await settle(180);
     const afterHover = await readHover();
     const hoverDelta = afterHover.draws - drawsBefore;
     assert.equal(hoverDelta, 1, `R2: a settled hover paints exactly one frame, painted ${hoverDelta}`);
@@ -2078,7 +2085,7 @@ async function caseR(base) {
     await mouse(page, 'mouseMoved', empty.x, empty.y);
     await settle(300);
     await mouse(page, 'mouseMoved', node7.x, node7.y);
-    await settle(60);
+    await settle(30);
     await mouse(page, 'mousePressed', node6.x, node6.y);
     await mouse(page, 'mouseReleased', node6.x, node6.y);
     await settle(300);
@@ -2092,7 +2099,7 @@ async function caseR(base) {
     await pressEsc(page);
     await waitClosed(page, 'R2c drawer closed');
     await mouse(page, 'mouseMoved', node6.x, node6.y);
-    await settle(60);
+    await settle(30);
     await mouse(page, 'mouseMoved', empty.x, empty.y);
     await settle(300);
     const r2cTip = await page.evaluate(`(() => { const el = document.querySelector('[data-testid="graph-tooltip"]'); return el ? el.textContent : null; })()`);
@@ -2174,7 +2181,7 @@ async function caseR(base) {
     assert.deepEqual(page.failures, [], 'R: no failed fulfilments');
     console.log('PASS R', JSON.stringify({
       R1: { node6: [Number(node6.x.toFixed(2)), Number(node6.y.toFixed(2))], tx0, txMid, dprDown, dprMid, drawer: true },
-      R2: { hoverDelta, earlyDraws: early.draws - drawsBefore, tip: afterHover.tip, dpr: '2', mark6Alpha: mark6[3] },
+      R2: { hoverDelta, earlyDraws: early.draws - drawsBefore, settledDraws: settled.draws - drawsBefore, tip: afterHover.tip, dpr: '2', mark6Alpha: mark6[3] },
       R2b: { drawer: true, tip: r2bTip },
       R2c: { tip: r2cTip },
       R3: { projectTip, profileTip, rootDelta, cross: '1' },
