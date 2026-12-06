@@ -624,6 +624,15 @@ pub fn zoom_about(view: View, at: (f32, f32), factor: f32) -> View {
     }
 }
 
+/// The factor one +/- button press applies.
+pub const ZOOM_STEP: f32 = 1.25;
+
+/// One button press: zoom by `factor` about the stage centre, so the press
+/// never depends on where the pointer is.
+pub fn zoom_button(view: View, factor: f32) -> View {
+    zoom_about(view, (view.w / 2.0, view.h / 2.0), factor)
+}
+
 /// One rebuild+paint per animation frame. `offer` stores the latest absolute
 /// target and `offer_hover` the latest hover; each reports whether this call
 /// scheduled a frame. `take` drains the pan target and always clears
@@ -669,6 +678,13 @@ impl PaintGate {
     }
 }
 
+/// A stroke is one device pixel at any device ratio: the context transform is
+/// `(dpr,0,0,dpr,0,0)`, so a CSS-px width of `1/dpr` is 1 device px. A
+/// non-positive ratio falls back to 1.0 (the same guard `draw_canvas2d` uses).
+pub fn edge_line_width(dpr: f64) -> f64 {
+    if dpr > 0.0 { 1.0 / dpr } else { 1.0 }
+}
+
 /// Paint a frame on a Canvas2D context: the four edge classes in draw order,
 /// then the memory marks, then the project roots and the profile, then the
 /// accent rings.
@@ -682,7 +698,7 @@ pub fn draw_canvas2d(ctx: &CanvasRenderingContext2d, frame: &Frame, fill: &str, 
             return;
         }
         ctx.set_global_alpha(alpha as f64);
-        ctx.set_line_width(1.0);
+        ctx.set_line_width(edge_line_width(dpr));
         ctx.set_stroke_style_str(fill);
         ctx.begin_path();
         for edge in edges {

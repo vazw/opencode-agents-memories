@@ -601,6 +601,7 @@ const overlapFlat = hierarchy(probeNodes(true), 2).points;
 const filterH = hierarchy(filterNodes(), 2);
 const filterFlat = filterH.points;
 const f62Flat = hierarchy(f62Nodes(), 2).points;
+const bigFlat = hierarchy(bigNodes(), 2).points;
 const h8H = hierarchy(h8Nodes(), 2);
 const e27H = hierarchy(e27Nodes(), 3);
 const g13H = hierarchy(g13Nodes(), 3);
@@ -2084,6 +2085,77 @@ async function caseR(base) {
   }
 }
 
+// S: the hover repaint budget on the 6,000-node BIG fixture at dpr 2. Edges are
+// stroked at 1 device px, so a hover repaint stays far below the 200 ms
+// gross-regression ceiling; the 2-device-px mutant measured ~690 ms here. The
+// sampler reads `data-draws` (incremented after the synchronous raster) and
+// reports the rAF interval that contained the paint.
+async function caseS(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    page.state.big = true;
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${BIG}'`, 'S: big node count 6000');
+    await pinStage(page, 1292, 896);
+    const cam = await readCam(page);
+    // Mount settle: two equal data-draws reads 150 ms apart, bounded.
+    let prev = -1;
+    let stable = false;
+    for (let i = 0; i < 20; i += 1) {
+      const now = (await readStatus(page)).draws;
+      if (now > 0 && now === prev) { stable = true; break; }
+      prev = now;
+      await settle(150);
+    }
+    assert.ok(stable, 'S: the mount paint never settled (vacuous timing)');
+    let node = null;
+    for (let i = 0; i < bigFlat.length; i += 1) {
+      const p = flatPixel(cam, bigFlat, i);
+      if (!p) continue;
+      if (p.x <= cam.rect.left + 40 || p.x >= cam.rect.left + cam.rect.width - 40) continue;
+      if (p.y <= cam.rect.top + 40 || p.y >= cam.rect.top + cam.rect.height - 40) continue;
+      node = { index: i, x: p.x, y: p.y };
+      break;
+    }
+    assert.ok(node, 'S: the fixture needs an on-stage node with a 40 px margin');
+    const HOVER_FRAME = (x, y) => `new Promise(resolve => {
+      const stage = document.querySelector('[data-testid="graph-stage"]');
+      const status = document.querySelector('[data-testid="graph-status"]');
+      const draws0 = Number(status.getAttribute('data-draws'));
+      const frames = []; const t0 = performance.now(); let last = t0; let painted = -1;
+      const step = () => {
+        const now = performance.now();
+        frames.push(now - last); last = now;
+        if (painted < 0 && Number(status.getAttribute('data-draws')) > draws0) painted = frames.length - 1;
+        if (painted >= 0 && frames.length >= painted + 4) return resolve(JSON.stringify({ frames, painted }));
+        if (frames.length >= 60 || now - t0 > 2000) return resolve(JSON.stringify({ frames, painted }));
+        requestAnimationFrame(step);
+      };
+      stage.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true, cancelable: true, clientX: ${Math.round(x)}, clientY: ${Math.round(y)},
+        pointerId: 1, buttons: 0,
+      }));
+      requestAnimationFrame(step);
+    })`;
+    const m = JSON.parse(await page.evaluate(HOVER_FRAME(node.x, node.y)));
+    assert.ok(m.painted >= 0, 'S: the hover never painted (vacuous)');
+    // The blocking raster lands in the interval AFTER `data-draws` becomes
+    // visible on this build (measured: draws increments, then the next rAF is
+    // the one delayed), so the repaint cost is the worst interval seen from the
+    // paint onward, not `frames[painted]` alone.
+    const ms = Math.max(...m.frames.slice(m.painted));
+    assert.ok(ms <= 200, `S: hover repaint ${ms.toFixed(1)} ms > 200`);
+    assert.deepEqual(page.failures, [], 'S: no failed fulfilments');
+    console.log('PASS S', JSON.stringify({
+      node: node.index, painted: m.painted, ms: Number(ms.toFixed(1)), dpr: 2, nodes: BIG,
+      frames: m.frames.map(v => Number(v.toFixed(1))),
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -2100,6 +2172,7 @@ const CASES = [
   ['P', caseP],
   ['Q', caseQ],
   ['R', caseR],
+  ['S', caseS],
 ];
 
 const selectCases = () => {

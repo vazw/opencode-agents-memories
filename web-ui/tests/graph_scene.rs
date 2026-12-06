@@ -9,8 +9,9 @@ use web_ui::graph::{GraphMap, Layer};
 use web_ui::graph_scene::{
     BANDS, CAP, DRAG_THRESHOLD, EdgeVertex, FlatMap, FlatPoint, Frame, Hit, HoverState, MIN_WEDGE,
     Mark, NodeVertex, PICK_RADIUS, PROFILE_R, PROJECT_R, PaintGate, R_IN, R_OUT, R_P, RootVertex,
-    View, drag_exceeded, hit_test, hover_for, label_for, pick_frame, pick_root, project,
-    project_root, ring_radius, root_hover_text, suppress_for_interaction, zoom_about,
+    View, ZOOM_STEP, drag_exceeded, edge_line_width, hit_test, hover_for, label_for, pick_frame,
+    pick_root, project, project_root, ring_radius, root_hover_text, suppress_for_interaction,
+    zoom_about, zoom_button,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -722,6 +723,100 @@ fn test_zoom_about_clamps_and_keeps_the_anchor() {
     assert!(
         close(sx, cursor.0, 0.5) && close(sy, cursor.1, 0.5),
         "the anchor drifted to ({sx}, {sy})"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_edge_line_width_is_one_device_pixel_at_any_dpr() {
+    // The context transform is `(dpr,0,0,dpr,0,0)`, so a CSS-px width of
+    // `1/dpr` strokes exactly one device pixel.
+    assert!(
+        (edge_line_width(1.0) - 1.0).abs() <= 1e-9,
+        "dpr 1 -> 1.0, got {}",
+        edge_line_width(1.0)
+    );
+    assert!(
+        (edge_line_width(2.0) - 0.5).abs() <= 1e-9,
+        "dpr 2 -> 0.5 (the shipped 1.0 mutant strokes 2 device px), got {}",
+        edge_line_width(2.0)
+    );
+    assert!(
+        (edge_line_width(1.5) - 1.0 / 1.5).abs() <= 1e-9,
+        "dpr 1.5 -> 1/1.5, got {}",
+        edge_line_width(1.5)
+    );
+    // A non-positive ratio falls back to 1.0; the unguarded `1.0 / dpr` is inf
+    // at 0.0 and -0.5 at -2.0.
+    assert!(
+        (edge_line_width(0.0) - 1.0).abs() <= 1e-9,
+        "dpr 0 -> 1.0 (the unguarded mutant gives inf), got {}",
+        edge_line_width(0.0)
+    );
+    assert!(
+        (edge_line_width(-2.0) - 1.0).abs() <= 1e-9,
+        "dpr -2 -> 1.0 (the unguarded mutant gives -0.5), got {}",
+        edge_line_width(-2.0)
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_zoom_button_anchors_the_stage_centre() {
+    let v = View {
+        mount: 240.0,
+        scale: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+        w: 800.0,
+        h: 600.0,
+        dpr: 2.0,
+    };
+    let flat = FlatMap {
+        points: vec![
+            FlatPoint { u: 0.0, v: 0.0 }, // base pixel (400, 300) = the stage centre
+            FlatPoint {
+                u: -1.25,
+                v: 5.0 / 6.0,
+            }, // base pixel (100, 100)
+        ],
+        roots: vec![],
+        sectors: vec![],
+    };
+    let zoomed = zoom_button(v, ZOOM_STEP);
+    assert!(
+        close(zoomed.scale, 1.25, 1e-4),
+        "one press multiplies the scale by 1.25, got {}",
+        zoomed.scale
+    );
+    assert!(
+        close(zoomed.tx, -100.0, 1e-4),
+        "tx anchors at the centre: 0 + (400 - 0) * (1 - 1.25) = -100, got {}",
+        zoomed.tx
+    );
+    assert!(
+        close(zoomed.ty, -75.0, 1e-4),
+        "ty anchors at the centre: 0 + (300 - 0) * (1 - 1.25) = -75, got {}",
+        zoomed.ty
+    );
+    // The centre is the fixed point; the origin-anchored mutant moves it.
+    let (cx, cy) = project(&flat, &zoomed, 0).expect("the centre stays in the view");
+    assert!(
+        close(cx, 400.0, 1e-3) && close(cy, 300.0, 1e-3),
+        "the stage centre stays fixed, got ({cx}, {cy})"
+    );
+    // `(100,100)` -> `(1.25 * 100 - 100, 1.25 * 100 - 75) = (25, 50)`. The
+    // `(25, 25)` mutant leaves `ty` at 0; the origin-anchored mutant gives
+    // `(125, 125)`.
+    let (x, y) = project(&flat, &zoomed, 1).expect("the off-centre node stays in the view");
+    assert!(
+        close(x, 25.0, 1e-3) && close(y, 50.0, 1e-3),
+        "the off-centre node lands at (25, 50), got ({x}, {y})"
+    );
+    // The `zoom_about` clamp holds: a view at the ceiling stays there.
+    let top = View { scale: 40.0, ..v };
+    assert!(
+        close(zoom_button(top, ZOOM_STEP).scale, 40.0, 1e-4),
+        "a press at scale 40 clamps at 40 (the clamp-removed mutant gives 50), got {}",
+        zoom_button(top, ZOOM_STEP).scale
     );
 }
 
