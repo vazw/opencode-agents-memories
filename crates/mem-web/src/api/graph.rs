@@ -3,7 +3,8 @@
 //! One payload is built per store version and cached: node tuples, project and
 //! type index spaces, kNN edges and per-tag chain edges. Nothing is projected
 //! per bucket, nothing is paged. The cache is keyed on the shard fingerprints
-//! (row count plus `MAX(updated_at)`), so a write invalidates it without an
+//! (row count, `MAX(updated_at)` and the pinned-row sum), so a write — a pin
+//! included, which never moves `updated_at` — invalidates it without an
 //! explicit signal.
 //!
 //! Single-flight: the tokio mutex is held across the snapshot read and the
@@ -107,7 +108,7 @@ fn respond(body: &[u8]) -> Response {
 
 /// The 12-lowercase-hex store version over the shard fingerprints (in
 /// `shards()` order), `K`, and the layout/tag rule constants.
-fn version_for(fingerprints: &[(u64, i64)]) -> String {
+fn version_for(fingerprints: &[(u64, i64, u64)]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut eat = |bytes: &[u8]| {
         for byte in bytes {
@@ -115,9 +116,10 @@ fn version_for(fingerprints: &[(u64, i64)]) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    for (count, max_updated_at) in fingerprints {
+    for (count, max_updated_at, pinned) in fingerprints {
         eat(&count.to_le_bytes());
         eat(&max_updated_at.to_le_bytes());
+        eat(&pinned.to_le_bytes());
     }
     eat(&(K as u64).to_le_bytes());
     eat(&u64::from(LAYOUT_RULE_VERSION).to_le_bytes());

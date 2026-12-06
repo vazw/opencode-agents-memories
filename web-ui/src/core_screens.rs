@@ -356,7 +356,7 @@ async fn fetch_status_and_bytes(
 /// [`crate::screens::delete_outcome`] decoder the session delete uses. The
 /// request itself is still prepared by [`api_request::prepare`]: same-origin,
 /// same-origin credentials, token header included.
-async fn perform_action(spec: &RequestSpec, auth: &AuthContext) -> Result<(), ApiError> {
+pub(crate) async fn perform_action(spec: &RequestSpec, auth: &AuthContext) -> Result<(), ApiError> {
     let (status, bytes) = fetch_status_and_bytes(spec, auth).await?;
     crate::screens::delete_outcome(status, &bytes)
 }

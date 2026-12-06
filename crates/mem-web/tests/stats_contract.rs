@@ -409,7 +409,7 @@ impl MemoryPort for FailingShardPort {
         Err(PortError::Unavailable)
     }
 
-    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
+    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64, u64), PortError> {
         Err(PortError::Unavailable)
     }
 }
@@ -690,7 +690,7 @@ impl MemoryPort for FailingListingPort {
         Err(PortError::Unavailable)
     }
 
-    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
+    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64, u64), PortError> {
         Err(PortError::Unavailable)
     }
 }
@@ -908,7 +908,7 @@ async fn test_stats_memories_default_fallback() {
             Err(PortError::Unavailable)
         }
 
-        async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
+        async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64, u64), PortError> {
             Err(PortError::Unavailable)
         }
     }

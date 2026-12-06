@@ -983,9 +983,9 @@ pub async fn update_memory_vectors(
     Ok(())
 }
 
-/// The store fingerprint the graph cache keys on: `(row count, MAX(updated_at))`
-/// in one statement. A negative count or timestamp is reported, never coerced.
-pub async fn graph_fingerprint(db: &dyn Db) -> Result<(u64, i64), StoreError> {
+/// The store fingerprint the graph cache keys on: `(row count, MAX(updated_at),
+/// pinned rows)` in one statement. A negative value is reported, never coerced.
+pub async fn graph_fingerprint(db: &dyn Db) -> Result<(u64, i64, u64), StoreError> {
     let rows = db.query(crate::sql::GRAPH_FINGERPRINT, Vec::new()).await?;
     let row = rows.first().ok_or_else(|| StoreError::Internal {
         message: "graph fingerprint: no row".to_string(),
@@ -998,6 +998,9 @@ pub async fn graph_fingerprint(db: &dyn Db) -> Result<(u64, i64), StoreError> {
         .ok_or_else(|| StoreError::Internal {
             message: "graph fingerprint: missing max_updated_at column".to_string(),
         })?;
+    let pinned_sum = row.i64("pinned_sum").ok_or_else(|| StoreError::Internal {
+        message: "graph fingerprint: missing pinned_sum column".to_string(),
+    })?;
     let count = u64::try_from(count).map_err(|_| StoreError::Internal {
         message: format!("graph fingerprint: negative count {count}"),
     })?;
@@ -1006,5 +1009,8 @@ pub async fn graph_fingerprint(db: &dyn Db) -> Result<(u64, i64), StoreError> {
             message: format!("graph fingerprint: negative max_updated_at {max_updated_at}"),
         });
     }
-    Ok((count, max_updated_at))
+    let pinned_sum = u64::try_from(pinned_sum).map_err(|_| StoreError::Internal {
+        message: format!("graph fingerprint: negative pinned_sum {pinned_sum}"),
+    })?;
+    Ok((count, max_updated_at, pinned_sum))
 }

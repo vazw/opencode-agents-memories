@@ -760,7 +760,7 @@ impl MemoryPort for ProductionMemory {
         Ok(snapshot)
     }
 
-    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64), PortError> {
+    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64, u64), PortError> {
         self.stat_shard_file(shard).await?;
         let db = self.open(shard).await?;
         mem_store::vector::graph_fingerprint(db.as_ref())

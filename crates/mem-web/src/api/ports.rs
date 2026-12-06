@@ -628,8 +628,9 @@ pub trait MemoryPort: Send + Sync {
     /// the expected width, carrying the decoded vector.
     async fn graph_snapshot(&self, shard: &ShardRef) -> Result<Vec<GraphNodeRow>, PortError>;
 
-    /// The store fingerprint the graph cache keys on: `(row count, max updated_at)`.
-    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64), PortError>;
+    /// The store fingerprint the graph cache keys on: `(row count, max
+    /// updated_at, pinned rows)`.
+    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64, u64), PortError>;
 }
 
 /// The user-prompt store seam.
@@ -1081,7 +1082,7 @@ impl MemoryPort for UnavailablePort {
         Err(PortError::Unavailable)
     }
 
-    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64), PortError> {
+    async fn graph_fingerprint(&self, _shard: &ShardRef) -> Result<(u64, i64, u64), PortError> {
         Err(PortError::Unavailable)
     }
 }

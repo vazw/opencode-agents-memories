@@ -76,9 +76,16 @@ const tagEdges = () => {
   return out;
 };
 
-const graphPayload = () => ({
-  version: '0123456789ab',
-  nodes: fixtureNodes(),
+// `fixtureNodes` stays pure so the module-scope mirrors (`gridFlat`, `gridH`)
+// keep mirroring it; the pin overlay and the version bump live only here. The
+// overlay never moves `x`/`y`, so a pinned payload still lays out identically.
+// `graphVersion` starts at 0, so the default version is `012345678900` and every
+// pin the stub accepts moves it — the same invalidation a real pin causes.
+const graphPayload = state => ({
+  version: `0123456789${String(state.graphVersion).padStart(2, '0')}`,
+  nodes: fixtureNodes().map(([id, x, y, project, type, pinned, degree, text]) => [
+    id, x, y, project, type, state.pinned.has(id) ? 1 : pinned, degree, text,
+  ]),
   projects: [
     { tag: 'mem_project_c1c2c3d4e5f67890', label: 'Alpha', count: 1 },
     { tag: 'mem_project_d1d2d3d4e5f67890', label: 'Bravo', count: N - 1 },
@@ -363,7 +370,7 @@ async function openPage(url) {
   const pending = new Map();
   const failures = [];
   // Fixture switches the cases flip.
-  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, f62: false, q: false, g13: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [] };
+  const state = { empty: false, big: false, probe: false, overlap: false, filter: false, f62: false, q: false, g13: false, detailStatus: 200, graphCount: 0, detailHits: [], tags: [], pinned: new Set(), graphVersion: 0, pinStatus: 200, pinOk: true, pinHits: [] };
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const n = ++id; pending.set(n, [resolve, reject]); ws.send(JSON.stringify({ id: n, method, params }));
   });
@@ -393,8 +400,28 @@ async function openPage(url) {
                   : state.f62 ? f62Payload()
                   : state.overlap ? overlapPayload()
                     : state.probe ? probePayload()
-                      : graphPayload();
+                      : graphPayload(state);
       respond(requestId, ok(payload));
+      return;
+    }
+    // The pin lane. It must sit BEFORE the `/api/memories/` detail branch, or a
+    // pin POST would be answered `ok(detail(id))` and land in `detailHits`.
+    // A failure answer mutates neither `state.pinned` nor `graphVersion`: a
+    // rejected POST changes nothing on the server.
+    const pinMatch = /^\/api\/memories\/([^/]+)\/(pin|unpin)$/.exec(url.pathname);
+    if (pinMatch && request.method === 'POST') {
+      const id = decodeURIComponent(pinMatch[1]);
+      state.pinHits.push(`${request.method} ${url.pathname}`);
+      if (state.pinStatus !== 200) {
+        respond(requestId, { success: false, error: 'Memory not found' }, state.pinStatus);
+      } else if (state.pinOk === false) {
+        respond(requestId, { success: false, error: 'Memory not found' }, 200);
+      } else {
+        if (pinMatch[2] === 'pin') state.pinned.add(id);
+        else state.pinned.delete(id);
+        state.graphVersion += 1;
+        respond(requestId, { success: true });
+      }
       return;
     }
     if (url.pathname.startsWith('/api/memories/')) {
@@ -1039,13 +1066,21 @@ async function caseA(base) {
       return document.activeElement ? document.activeElement.getAttribute('data-testid') : null;
     })()`);
     assert.equal(await tabFrom(false), 'graph-drawer-close', 'R5: Tab from the shell reaches the close button');
-    assert.equal(await tabFrom(true), null, 'R5: Shift+Tab from the close button reaches the explorer link');
-    assert.equal(
-      await page.evaluate(`(() => { const a = document.activeElement; return a ? (a.tagName === 'A' && a.textContent) : null; })()`),
-      'Open in Explorer',
-      'R5: Shift+Tab lands on the explorer link',
+    // The trap's focusables, in DOM order: the header's close, the explorer
+    // link, then the drawer's pin toggle. `trap_tab` only moves focus at the
+    // edges (an interior press is left to the browser), so the toggle is the
+    // wrap target behind the close and the close is the wrap target ahead.
+    assert.equal(await tabFrom(true), 'graph-pin-toggle', 'R5: Shift+Tab from the close button wraps to the last control');
+    assert.equal(await tabFrom(false), 'graph-drawer-close', 'R5: Tab from the last control wraps to the close button');
+    assert.deepEqual(
+      await page.evaluate(`(() => {
+        const d = document.querySelector('[data-testid="graph-drawer"]');
+        const sel = 'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+        return [...d.querySelectorAll(sel)].map(el => el.getAttribute('data-testid') || el.textContent.trim());
+      })()`),
+      ['graph-drawer-close', 'Open in Explorer', 'graph-pin-toggle'],
+      'R5: the trap owns the close, the explorer link and the pin toggle, in document order',
     );
-    assert.equal(await tabFrom(false), 'graph-drawer-close', 'R5: Tab from the explorer link wraps to the close button');
 
     // R6: the open did not resize or rebuild the stage. Poll the settled width:
     // the attribute trails the rect after a lock injection.
@@ -2957,6 +2992,166 @@ async function caseY(base) {
   }
 }
 
+// Z: the drawer's Pin/Unpin control. The label is the payload's own
+// `is_pinned` (node field 5) at all times — never the detail body, which this
+// lane's stub answers `isPinned: true` for every id. Every row assumes only the
+// state the rows before it leave: Z2b closes the drawer, so every later row
+// selects node 35 again first.
+async function caseZ(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${N}'`, 'Z: node count 60');
+    await pinStage(page, 1292, 896);
+    const SUBJECT = 35;
+
+    const toggle = () => page.evaluate(`(() => {
+      const all = document.querySelectorAll('[data-testid="graph-pin-toggle"]');
+      const b = all[0];
+      return { count: all.length, text: b ? b.textContent.trim() : null };
+    })()`);
+    const toggleIs = text => `(() => {
+      const b = document.querySelector('[data-testid="graph-pin-toggle"]');
+      return Boolean(b) && b.textContent.trim() === ${JSON.stringify(text)};
+    })()`;
+    // select: the caseV guard (40 px margin), a real press/release, and a wait
+    // on the toggle — not `graph-detail`, which exists from `Loading` onward.
+    const select = async () => {
+      const cam = await readCam(page);
+      const p = flatPixel(cam, gridFlat, SUBJECT);
+      assert.ok(
+        p.x > cam.rect.left + 40 && p.x < cam.rect.left + cam.rect.width - 40
+          && p.y > cam.rect.top + 40 && p.y < cam.rect.top + cam.rect.height - 40,
+        `Z: node ${SUBJECT} must sit on stage with a 40 px margin, got ${JSON.stringify(p)}`,
+      );
+      await mouse(page, 'mousePressed', p.x, p.y);
+      await mouse(page, 'mouseReleased', p.x, p.y);
+      await waitFor(page, `document.querySelector('[data-testid="graph-pin-toggle"]')`, 'Z: pin toggle in a Ready drawer');
+      return p;
+    };
+    const deselect = async () => {
+      await clickButton(page, '[data-testid="graph-drawer-close"]');
+      await waitClosed(page, 'Z: drawer closed');
+    };
+    // node 35's own ring point: the same stroke `Knn` paints, derived from the
+    // live camera (degree 2, `fixtureNodes` field 6).
+    const ringPoint = async () => {
+      const cam = await readCam(page);
+      const p = flatPixel(cam, gridFlat, SUBJECT);
+      return { x: p.x, y: p.y - ringRadius(2, cam.scale) };
+    };
+    const ringAlpha = async () => (await maxPixel3(page, await ringPoint()))[3];
+
+    // Z0: the control exists in a Ready drawer, labelled from the payload.
+    await select();
+    const z0 = await toggle();
+    assert.equal(z0.count, 1, `Z0: exactly one pin control, got ${z0.count}`);
+    assert.equal(z0.text, 'Pin', `Z0: node ${SUBJECT} is not pinned in the payload, label ${JSON.stringify(z0.text)}`);
+
+    // Z1: the label comes from the map, not the detail — the stub answers
+    // `isPinned: true` for every id, so a detail-sourced label reads `Unpin`.
+    assert.equal(page.state.detailHits.at(-1), `mem-node-${String(SUBJECT).padStart(2, '0')}`, 'Z1: the selection fetched the detail (whose stub says isPinned true)');
+    assert.equal((await toggle()).text, 'Pin', 'Z1: the label follows payload field 5 (0), not the detail isPinned');
+
+    // Z1b: one click refetches: the label flips only when the new payload lands.
+    const baseline = { r: await readRebuilds(page), g: page.state.graphCount };
+    assert.ok(baseline.r >= 1, `Z1b: the mount build must have run, rebuilds ${baseline.r}`);
+    await clickButton(page, '[data-testid="graph-pin-toggle"]');
+    await waitFor(page, toggleIs('Unpin'), 'Z1b: label flips to Unpin after the refetch');
+    assert.equal(page.state.graphCount, baseline.g + 1, `Z1b: exactly one refetch, graphCount ${baseline.g} -> ${page.state.graphCount}`);
+
+    // Z2: the version bump rebuilt the static layer.
+    await settle(300);
+    const rebuilt = await readRebuilds(page);
+    assert.ok(rebuilt >= baseline.r + 1, `Z2: the refetch must rebuild the static layer (${baseline.r} -> ${rebuilt})`);
+
+    // Z2b: the pinned mark is painted. Deselect first (a selected node paints
+    // `Selected`'s ring at the same radius) and park the pointer off every mark
+    // so `Selected`/hover cannot stand in for the pin.
+    await deselect();
+    await moveToEmpty(page);
+    await settle(300);
+    const accent = parseColour((await themeColours(page)).accent);
+    const pinnedRing = await maxPixel3(page, await ringPoint());
+    assert.ok(nearColour(pinnedRing, accent), `Z2b: node ${SUBJECT} must paint the accent ring, got ${JSON.stringify(pinnedRing)} vs ${JSON.stringify(accent)}`);
+
+    // Z3: unpin returns the mark to `Normal`.
+    await select();
+    assert.equal((await toggle()).text, 'Unpin', 'Z3: the reopened drawer reads the pinned payload');
+    await clickButton(page, '[data-testid="graph-pin-toggle"]');
+    await waitFor(page, toggleIs('Pin'), 'Z3: label flips back to Pin');
+    assert.ok(page.state.pinHits.at(-1).endsWith('/unpin'), `Z3: the click sent an unpin, hits ${JSON.stringify(page.state.pinHits)}`);
+    await deselect();
+    await moveToEmpty(page);
+    await settle(300);
+    const clearedRing = await ringAlpha();
+    assert.ok(clearedRing < 50, `Z3: the unpinned node must lose its ring, alpha ${clearedRing}`);
+
+    // Z4a: a 200 business failure must not claim success.
+    await select();
+    assert.equal((await toggle()).text, 'Pin', 'Z4a: the node is unpinned entering the row');
+    const failBase = { g: page.state.graphCount, pins: page.state.pinHits.length };
+    page.state.pinOk = false;
+    await clickButton(page, '[data-testid="graph-pin-toggle"]');
+    await waitFor(page, `document.querySelector('[data-testid="graph-pin-error"]')`, 'Z4a: pin error shown');
+    assert.equal((await toggle()).text, 'Pin', 'Z4a: a failed POST must leave the label at the last verified payload');
+    assert.equal(page.state.graphCount, failBase.g, 'Z4a: a failed POST must not refetch');
+    assert.equal(page.state.pinHits.length, failBase.pins + 1, 'Z4a: exactly one POST');
+
+    // Z4b: a 404 must not claim success either. Deselect + select clears the
+    // error, which is the observable for the stale-error rule.
+    await deselect();
+    await select();
+    assert.equal(await page.evaluate(`Boolean(document.querySelector('[data-testid="graph-pin-error"]'))`), false, 'Z4b: reopening the drawer clears the pin error');
+    const notFoundBase = { g: page.state.graphCount, pins: page.state.pinHits.length };
+    page.state.pinOk = true;
+    page.state.pinStatus = 404;
+    await clickButton(page, '[data-testid="graph-pin-toggle"]');
+    await waitFor(page, `document.querySelector('[data-testid="graph-pin-error"]')`, 'Z4b: 404 error shown');
+    assert.equal((await toggle()).text, 'Pin', 'Z4b: a 404 must leave the label as `Pin`');
+    assert.equal(page.state.graphCount, notFoundBase.g, 'Z4b: a 404 must not refetch');
+    assert.equal(page.state.pinHits.length, notFoundBase.pins + 1, 'Z4b: exactly one POST');
+
+    // Z5: no POST reaches the detail branch.
+    page.state.pinStatus = 200;
+    page.state.pinOk = true;
+    await deselect();
+    await select();
+    const id = page.state.detailHits.at(-1);
+    const pins = page.state.pinHits.length;
+    const details = page.state.detailHits.length;
+    await clickButton(page, '[data-testid="graph-pin-toggle"]');
+    await waitFor(page, toggleIs('Unpin'), 'Z5: the pin lands and the label flips');
+    assert.equal(page.state.pinHits.length, pins + 1, `Z5: exactly one POST (${pins} -> ${page.state.pinHits.length})`);
+    assert.equal(page.state.pinHits.at(-1), `POST /api/memories/${id}/pin`, `Z5: the toggle posts the pin route for ${id}`);
+    assert.equal(page.state.detailHits.length, details, 'Z5: the pin POST must not reach the detail branch');
+    assert.ok(page.state.detailHits.every(hit => !hit.endsWith('/pin')), `Z5: no detail hit is a pin, ${JSON.stringify(page.state.detailHits)}`);
+
+    // Z3b: the pin survives a reload, so it is server truth and not client
+    // state. The stage size is an inline style destroyed by navigation.
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${N}'`, 'Z3b: node count 60 after reload');
+    await pinStage(page, 1292, 896);
+    await select();
+    assert.equal((await toggle()).text, 'Unpin', 'Z3b: the fresh payload carries the pin');
+    await deselect();
+    await moveToEmpty(page);
+    await settle(300);
+    const reloadedRing = await maxPixel3(page, await ringPoint());
+    assert.ok(nearColour(reloadedRing, accent), `Z3b: the reloaded pin paints its ring, got ${JSON.stringify(reloadedRing)}`);
+
+    assert.deepEqual(page.failures, [], 'Z: no failed fulfilments');
+    console.log('PASS Z', JSON.stringify({
+      rebuilds: [baseline.r, rebuilt],
+      ring: Number((await ringPoint()).y.toFixed(2)),
+      pins: page.state.pinHits.length,
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -2980,6 +3175,7 @@ const CASES = [
   ['W', caseW],
   ['X', caseX],
   ['Y', caseY],
+  ['Z', caseZ],
 ];
 
 const selectCases = () => {

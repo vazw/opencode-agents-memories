@@ -5,9 +5,10 @@
 
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{
-    CacheKey, DragState, GraphMap, Layer, clamp_scale, detail_request, keeps_node, needs_rebuild,
-    neighbours, tooltip_style, visible,
+    CacheKey, DragState, GraphMap, Layer, clamp_scale, detail_request, keeps_node, map_request,
+    mark_for, needs_rebuild, neighbours, tooltip_style, visible,
 };
+use web_ui::graph_scene::Mark;
 
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-3
@@ -122,6 +123,59 @@ fn test_graph_map_decodes_the_servers_integer_pinned_node() {
 }
 
 #[wasm_bindgen_test]
+fn test_map_request_is_the_graph_get() {
+    let spec = map_request();
+    assert_eq!(spec.method, "GET", "the map read is a GET");
+    assert_eq!(
+        spec.path, "/api/graph",
+        "never GetMemory's /api/memories/<id>"
+    );
+    assert!(spec.query.is_empty() && spec.body.is_none());
+}
+
+#[wasm_bindgen_test]
+fn test_mark_for_selected_beats_pinned() {
+    assert_eq!(
+        mark_for(4, Some(4), true, &[]),
+        Mark::Selected,
+        "the selected node paints Selected even when the payload pins it; dropping the first arm answers Pinned"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_mark_for_pinned_beats_knn() {
+    assert_eq!(
+        mark_for(7, None, true, &[7]),
+        Mark::Pinned,
+        "a pinned neighbour paints Pinned; swapping the Pinned and Knn arms answers Knn"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_mark_for_pinned_is_its_own_mark() {
+    assert_eq!(
+        mark_for(2, None, true, &[]),
+        Mark::Pinned,
+        "an unpinned payload must not produce Pinned; without the arm the pin is invisible"
+    );
+    assert_eq!(
+        mark_for(2, None, false, &[]),
+        Mark::Normal,
+        "and a payload field 5 of 0 is Normal"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_mark_for_normal_and_knn() {
+    assert_eq!(
+        mark_for(3, None, false, &[3]),
+        Mark::Knn,
+        "a kNN neighbour is Knn; inverting binary_search(...).is_ok() reads Normal"
+    );
+    assert_eq!(mark_for(4, None, false, &[3]), Mark::Normal);
+}
+
+#[wasm_bindgen_test]
 fn test_drag_state_reports_the_client_delta() {
     let mut state = DragState::default();
     state.begin((200.0, 200.0));
@@ -137,7 +191,7 @@ fn test_drag_state_reports_the_client_delta() {
     );
 }
 
-// The fourteen `CacheKey` base values are pairwise distinct, so no invalidation
+// The thirteen `CacheKey` base values are pairwise distinct, so no invalidation
 // row can pass or red for the wrong reason: a comparator that ignores one field
 // cannot be masked by two fields sharing a value.
 fn base() -> CacheKey {
@@ -153,7 +207,6 @@ fn base() -> CacheKey {
         filter: Some(8),
         layer: Layer::Tags,
         selected: Some(9),
-        pinned: Some(10),
         fill: "f".into(),
         accent: "a".into(),
     }
@@ -190,7 +243,6 @@ fn test_cache_key_changes_for_every_static_input() {
         format!("{:?}", b.filter),
         format!("{:?}", b.layer),
         format!("{:?}", b.selected),
-        format!("{:?}", b.pinned),
         format!("{:?}", b.fill),
         format!("{:?}", b.accent),
     ];
@@ -198,12 +250,12 @@ fn test_cache_key_changes_for_every_static_input() {
     assert_eq!(
         unique.len(),
         values.len(),
-        "the fourteen base values must be pairwise distinct: {values:?}"
+        "the thirteen base values must be pairwise distinct: {values:?}"
     );
 
     // One row per field, each changing exactly that field to a value absent from
     // `base()`. The mutant for a row is that field's removal from `CacheKey`.
-    let rows: [(&str, CacheKey); 14] = [
+    let rows: [(&str, CacheKey); 13] = [
         (
             "map_version",
             CacheKey {
@@ -258,13 +310,6 @@ fn test_cache_key_changes_for_every_static_input() {
             },
         ),
         (
-            "pinned",
-            CacheKey {
-                pinned: Some(100),
-                ..base()
-            },
-        ),
-        (
             "fill",
             CacheKey {
                 fill: "g".into(),
@@ -279,7 +324,7 @@ fn test_cache_key_changes_for_every_static_input() {
             },
         ),
     ];
-    assert_eq!(rows.len(), 14, "one row per CacheKey field");
+    assert_eq!(rows.len(), 13, "one row per CacheKey field");
     for (field, changed) in rows {
         assert_ne!(
             changed,

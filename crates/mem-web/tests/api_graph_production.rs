@@ -542,3 +542,62 @@ async fn measure_graph_budget() {
 
     cleanup(&store);
 }
+
+/// A pin writes only `is_pinned`, never `updated_at`, so the graph fingerprint
+/// must carry the pinned-row sum: otherwise the warm `GraphCache` answers the
+/// pre-pin body and the same version.
+#[tokio::test]
+async fn test_graph_reflects_a_pin_after_the_cache_is_warm() {
+    let store = real_store("graph-prod-pin").await;
+    insert_row(
+        &store.manager,
+        &store.project_shards[0],
+        "mem_a",
+        "content a",
+        None,
+        "fact",
+        1_000,
+    )
+    .await;
+    insert_row(
+        &store.manager,
+        &store.project_shards[0],
+        "mem_b",
+        "content b",
+        None,
+        "fact",
+        2_000,
+    )
+    .await;
+    // ONE AppState: a second `router(&store)` would start with an empty cache.
+    let app = router(&store);
+    let first = graph_data(app.clone()).await;
+    let pinned = api_request(
+        app.clone(),
+        "POST",
+        "/api/memories/mem_a/pin",
+        Some(API_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(pinned.status, 200, "{}", pinned.body_string());
+    let body: Value = serde_json::from_slice(&pinned.body).expect("json");
+    assert_eq!(body["success"], json!(true), "{body}");
+    let second = graph_data(app.clone()).await;
+
+    assert_ne!(
+        first["version"], second["version"],
+        "a pin must move the version"
+    );
+    let node = second["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|node| node[0] == json!("mem_a"))
+        .expect("mem_a in nodes");
+    assert_eq!(
+        node[5],
+        json!(1),
+        "payload field 5 carries is_pinned: {node}"
+    );
+}

@@ -611,10 +611,11 @@ pub const LIST_MEMORIES_ALL: &str = r#"
       LIMIT ?
     "#;
 
-/// The store version fingerprint the graph cache keys on: row count plus the
-/// highest `updated_at`. `COALESCE` keeps an empty shard at `0`, never NULL.
-pub const GRAPH_FINGERPRINT: &str =
-    "SELECT COUNT(*) AS count, COALESCE(MAX(updated_at), 0) AS max_updated_at FROM memories";
+/// The store version fingerprint the graph cache keys on: row count, the
+/// highest `updated_at`, and the pinned-row sum. `COALESCE` keeps an empty
+/// shard at `0`, never NULL. `is_pinned` is not touched by `PIN_MEMORY`/
+/// `UNPIN_MEMORY`, so without the sum a pin would move no fingerprint.
+pub const GRAPH_FINGERPRINT: &str = "SELECT COUNT(*) AS count, COALESCE(MAX(updated_at), 0) AS max_updated_at, COALESCE(SUM(is_pinned), 0) AS pinned_sum FROM memories";
 
 // vector-search.ts L346-350 (updateVector, with a tags vector).
 pub const UPDATE_MEMORY_VECTORS: &str = r#"

@@ -24,7 +24,9 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ResizeObserver};
 use crate::api::auth::{AuthContext, read_marker_token};
 use crate::api::envelope::ApiError;
 use crate::api_request::{self, RequestSpec};
-use crate::core_screens::{ProfileView, get_user_profile_spec};
+use crate::core_screens::{
+    ProfileView, get_user_profile_spec, perform_action, pin_memory_spec, unpin_memory_spec,
+};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
     FlatMap, Frame, Hit, Mark, PaintGate, View, ZOOM_STEP, drag_exceeded, draw_canvas2d, hit_test,
@@ -192,6 +194,30 @@ pub fn detail_request(id: &str) -> RequestSpec {
     RequestSpec::get(paths::fill(template, id))
 }
 
+/// The whole-store map read: the mount, and the refetch a pin issues.
+pub fn map_request() -> RequestSpec {
+    RequestSpec::get(paths::endpoint(EndpointId::GetGraph).template)
+}
+
+/// Read `GET /api/graph` through the shared seam.
+pub async fn load_map(auth: &AuthContext) -> Result<GraphMap, ApiError> {
+    api_request::request::<GraphMap>(&map_request(), auth).await
+}
+
+/// The mark a node paints. `Selected` wins, then the payload's own pinned flag,
+/// then a kNN neighbour of the selection; `pinned` is the payload's field 5.
+pub fn mark_for(index: usize, selected: Option<usize>, pinned: bool, knn: &[usize]) -> Mark {
+    if selected == Some(index) {
+        Mark::Selected
+    } else if pinned {
+        Mark::Pinned
+    } else if knn.binary_search(&index).is_ok() {
+        Mark::Knn
+    } else {
+        Mark::Normal
+    }
+}
+
 /// The edge layer the toggle selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
@@ -282,7 +308,6 @@ pub struct CacheKey {
     pub filter: Option<usize>,
     pub layer: Layer,
     pub selected: Option<usize>,
-    pub pinned: Option<usize>,
     pub fill: String,
     pub accent: String,
 }
@@ -400,9 +425,6 @@ pub fn GraphPanel() -> impl IntoView {
     // The root under the cursor, beside `hover` (a node). Written only by the
     // rAF callback from a queued `HoverState`; names the project in the tooltip.
     let hovered_root = RwSignal::new(None::<usize>);
-    // ponytail: no UI writes a pin yet; the mark exists so the ring has a slot
-    // and a later "pin this memory" control is one `set`. Upgrade: write it.
-    let pinned = RwSignal::new(None::<usize>);
     let stage_w = RwSignal::new(0.0f32);
     let stage_h = RwSignal::new(0.0f32);
     let draws = RwSignal::new(0u32);
@@ -424,6 +446,10 @@ pub fn GraphPanel() -> impl IntoView {
     let root_label = RwSignal::new("You".to_string());
     let detail = RwSignal::new(DetailState::Idle);
     let detail_id = RwSignal::new(None::<String>);
+    // The drawer's pin gesture: the last failure, and the in-flight guard that
+    // makes a double press one POST.
+    let pin_error = RwSignal::new(None::<String>);
+    let pin_busy = RwSignal::new(false);
 
     // The pan anchor, latched at pointerdown: a drag never changes meaning
     // under the hand.
@@ -483,6 +509,7 @@ pub fn GraphPanel() -> impl IntoView {
         selected.set(None);
         detail.set(DetailState::Idle);
         detail_id.set(None);
+        pin_error.set(None);
     };
     // The drawer's read half: open iff a detail read is in flight or done.
     // Derived, never a second boolean, so thaw's own close (Esc) cannot desync it.
@@ -557,8 +584,7 @@ pub fn GraphPanel() -> impl IntoView {
     leptos::task::spawn_local({
         let auth = auth.clone();
         async move {
-            let spec = RequestSpec::get(paths::endpoint(EndpointId::GetGraph).template);
-            match api_request::request::<GraphMap>(&spec, &auth).await {
+            match load_map(&auth).await {
                 Ok(payload) => {
                     scene.set(Some(FlatMap::new(&payload)));
                     map.set(Some(payload));
@@ -608,7 +634,6 @@ pub fn GraphPanel() -> impl IntoView {
         let layer_now = layer.get();
         let hovered = hover.get();
         let chosen = selected.get();
-        let pinned_now = pinned.get();
 
         let Some(canvas) = canvas_ref.get() else {
             return;
@@ -635,15 +660,8 @@ pub fn GraphPanel() -> impl IntoView {
             .unwrap_or_default();
         let mark_of = move |index: u32| {
             let index = index as usize;
-            if chosen == Some(index) {
-                Mark::Selected
-            } else if pinned_now == Some(index) {
-                Mark::Pinned
-            } else if knn.binary_search(&index).is_ok() {
-                Mark::Knn
-            } else {
-                Mark::Normal
-            }
+            let pinned = map_ref.nodes.get(index).is_some_and(|node| node.5 != 0);
+            mark_for(index, chosen, pinned, &knn)
         };
 
         let interacting = panning.get();
@@ -673,7 +691,6 @@ pub fn GraphPanel() -> impl IntoView {
             filter: filter_now,
             layer: layer_now,
             selected: chosen,
-            pinned: pinned_now,
             fill: fill.clone(),
             accent: accent.clone(),
         };
@@ -798,7 +815,10 @@ pub fn GraphPanel() -> impl IntoView {
     let hit_target =
         move |offset: (f32, f32)| frame.with_value(|frame| hit_test(frame, offset.0, offset.1));
 
+    // The drawer's own copy: `select_node` takes `auth` by move below.
+    let drawer_auth = auth.clone();
     let select_node = move |index: usize| {
+        pin_error.set(None);
         let Some(id) = map.with_untracked(|payload| {
             payload
                 .as_ref()
@@ -1263,7 +1283,9 @@ pub fn GraphPanel() -> impl IntoView {
             }
             .into_any(),
             DetailState::Ready(body) => {
-                let header = map.with_untracked(|payload| {
+                // Tracked: the label and the pinned paragraph must flip when
+                // the refetch replaces the payload.
+                let header = map.with(|payload| {
                     let Some(payload) = payload else {
                         return (
                             "(unknown project)".to_string(),
@@ -1299,15 +1321,63 @@ pub fn GraphPanel() -> impl IntoView {
                     None => "/project-memories".to_string(),
                 };
                 let tags = body.tags.clone();
+                let (project_label, kind, degree, is_pinned) = header;
+                // The gesture: pin/unpin through the shared seam, then re-read
+                // the map. The label is never flipped optimistically — it is the
+                // payload's own field 5, and the refetch is what moves it.
+                let toggle_id = body.id.clone();
+                let toggle_auth = drawer_auth.clone();
+                let toggle = move |_| {
+                    if pin_busy.get_untracked() {
+                        return;
+                    }
+                    pin_busy.set(true);
+                    let spec = if is_pinned {
+                        unpin_memory_spec(&toggle_id)
+                    } else {
+                        pin_memory_spec(&toggle_id)
+                    };
+                    let auth = toggle_auth.clone();
+                    leptos::task::spawn_local(async move {
+                        match perform_action(&spec, &auth).await {
+                            Ok(()) => match load_map(&auth).await {
+                                Ok(payload) => {
+                                    scene.set(Some(FlatMap::new(&payload)));
+                                    map.set(Some(payload));
+                                    pin_error.set(None);
+                                }
+                                Err(_) => pin_error.set(Some(
+                                    "Pinned, but the map could not be refreshed.".to_string(),
+                                )),
+                            },
+                            Err(failure) => pin_error.set(Some(failure.to_string())),
+                        }
+                        pin_busy.set(false);
+                    });
+                };
+                let pin_notice = move || {
+                    pin_error
+                        .get()
+                        .map(|message| view! { <p data-testid="graph-pin-error">{message}</p> })
+                };
                 view! {
                     <>
-                        <h3>{header.0.clone()}</h3>
-                        <p>{format!("{} · {} links", header.1, header.2)}{header.3.then_some(" · pinned")}</p>
+                        <h3>{project_label}</h3>
+                        <p>{format!("{} · {} links", kind, degree)}{is_pinned.then_some(" · pinned")}</p>
                         <p>{body.content.clone()}</p>
                         <ul>
                             {tags.into_iter().map(|tag| view! { <li>{tag}</li> }).collect_view()}
                         </ul>
                         <a href=href>"Open in Explorer"</a>
+                        <Button
+                            appearance=ButtonAppearance::Subtle
+                            attr:data-testid="graph-pin-toggle"
+                            disabled=Signal::derive(move || pin_busy.get())
+                            on_click=toggle
+                        >
+                            {if is_pinned { "Unpin" } else { "Pin" }}
+                        </Button>
+                        {pin_notice}
                     </>
                 }
                 .into_any()

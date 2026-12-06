@@ -1072,7 +1072,7 @@ impl MemoryPort for FakeBackend {
             .collect())
     }
 
-    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64), PortError> {
+    async fn graph_fingerprint(&self, shard: &ShardRef) -> Result<(u64, i64, u64), PortError> {
         self.record(format!(
             "graph_fingerprint:{}:{}",
             shard.scope_hash, shard.shard_index
@@ -1091,14 +1091,16 @@ impl MemoryPort for FakeBackend {
         }
         let mut count = 0u64;
         let mut max_updated_at = 0i64;
+        let mut pinned_sum = 0u64;
         for (owner, row) in &state.memories {
             if owner.scope_hash != shard.scope_hash || owner.shard_index != shard.shard_index {
                 continue;
             }
             count += 1;
             max_updated_at = max_updated_at.max(row.updated_at.unwrap_or(0));
+            pinned_sum += u64::from(row.is_pinned);
         }
-        Ok((count, max_updated_at))
+        Ok((count, max_updated_at, pinned_sum))
     }
 }
 
