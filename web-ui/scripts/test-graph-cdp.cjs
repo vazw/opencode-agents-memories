@@ -797,6 +797,29 @@ const mouse = (page, type, x, y, extra = {}) => page.call('Input.dispatchMouseEv
   type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...extra,
 });
 
+// One real pointer click on the +/- zoom button. The buttons sit in the filter
+// row, outside the stage, so the click can never start a pan.
+const clickZoom = async (page, direction = 'in') => {
+  const point = await page.evaluate(`(() => {
+    const b = document.querySelector('[data-testid="graph-zoom-${direction}"]');
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  if (!point) throw Error(`missing [data-testid="graph-zoom-${direction}"]`);
+  await mouse(page, 'mousePressed', point.x, point.y);
+  await mouse(page, 'mouseReleased', point.x, point.y);
+};
+
+// Dispatch a cancelable wheel on the stage. `dispatchEvent` returns true when
+// no handler called `preventDefault`, i.e. the page would still scroll.
+const wheelInert = page => page.evaluate(`(() => {
+  const stage = document.querySelector('[data-testid="graph-stage"]');
+  const event = new WheelEvent('wheel', { deltaX: 0, deltaY: -120, bubbles: true, cancelable: true });
+  const dispatched = stage.dispatchEvent(event);
+  return { dispatched, prevented: event.defaultPrevented };
+})()`);
+
 const selectFilter = async (page, value) => {
   await page.evaluate(`(() => {
     const select = document.querySelector('[data-testid="graph-project-filter"]');
@@ -833,22 +856,20 @@ async function caseA(base) {
       `step 1b: node 35 must be inside the stage at mount, got ${JSON.stringify(front)}`,
     );
 
-    // Step 2: one wheel notch at the stage centre raises the zoom.
-    const rect = await stageRect(page);
-    const centreX = Math.round(rect.left + rect.width / 2);
-    const centreY = Math.round(rect.top + rect.height / 2);
-    await page.call('Input.dispatchMouseEvent', {
-      type: 'mouseMoved', x: centreX, y: centreY, button: 'none', buttons: 0,
-    });
-    await page.call('Input.dispatchMouseEvent', {
-      type: 'mouseWheel', x: centreX, y: centreY, deltaX: 0, deltaY: -120,
-    });
+    // Step 2: the zoom-in button raises the zoom; the wheel is inert, so the
+    // page scrolls instead of zooming.
+    await clickZoom(page, 'in');
     await settle(150);
     const zoomed = Number(await attr(page, 'data-scale'));
     assert.ok(
       zoomed > mount,
-      `step 2: one wheel notch must raise data-scale, ${mount} -> ${zoomed}`,
+      `step 2: one zoom-in click must raise data-scale, ${mount} -> ${zoomed}`,
     );
+    const wheel = await wheelInert(page);
+    await settle(150);
+    assert.equal(wheel.dispatched, true, 'step 2: the wheel is not defaultPrevented (the page scrolls)');
+    assert.equal(wheel.prevented, false, 'step 2: no handler cancels the wheel');
+    assert.equal(Number(await attr(page, 'data-scale')), zoomed, 'step 2: a wheel never zooms');
 
     // Step 3: a plain drag is a screen-space pan; it never zooms.
     const before = {
@@ -1419,16 +1440,40 @@ async function caseG(base) {
     assert.ok(target, 'G: the fixture needs a node at least 60 px off-centre');
 
     const before = await nodeScreen(page, target.index);
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: before.x, y: before.y, button: 'none', buttons: 0 });
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: before.x, y: before.y, deltaX: 0, deltaY: -120 });
+    // G1/G2: one zoom-in click multiplies the scale by ZOOM_STEP and anchors at
+    // the stage centre, so the off-centre node drifts by exactly its centre
+    // offset * (ratio - 1). An origin-anchored mutant drifts by its distance
+    // from the stage origin instead (several times larger).
+    await clickZoom(page, 'in');
     await settle(150);
     const ratio = (await readCam(page)).scale / cam.scale;
     const after = await nodeScreen(page, target.index);
     const drift = Math.hypot(after.x - before.x, after.y - before.y);
-    const affine = target.offset * (ratio - 1);
-    assert.ok(ratio > 1.19, `G: one notch zooms, ratio ${ratio}`);
-    assert.ok(affine > 11.8, `G: the node must sit far enough out to tell the arms apart, ${affine.toFixed(1)} px`);
-    assert.ok(drift <= 1, `G: the anchored node drifted ${drift.toFixed(2)} px (an affine zoom moves it ${affine.toFixed(1)} px)`);
+    const expectedDrift = target.offset * (ratio - 1);
+    assert.ok(ratio > 1.19 && ratio < 1.35, `G: one click zooms by 1.25, ratio ${ratio}`);
+    assert.ok(target.offset >= 60, `G: the node must sit far enough out to tell the arms apart, ${target.offset.toFixed(1)} px`);
+    assert.ok(
+      Math.abs(drift - expectedDrift) <= 1.5,
+      `G: the centre-anchored node drifted ${drift.toFixed(2)} px, expected ${expectedDrift.toFixed(2)} px`,
+    );
+
+    // G3: one zoom-out click returns the scale to 1 and the node to its pixel.
+    await clickZoom(page, 'out');
+    await settle(150);
+    const back = await readCam(page);
+    const backPx = await nodeScreen(page, target.index);
+    assert.ok(Math.abs(back.scale - 1) <= 0.01, `G: one zoom-out click restores scale 1, got ${back.scale}`);
+    assert.ok(
+      Math.hypot(backPx.x - before.x, backPx.y - before.y) <= 1.5,
+      `G: the node returns to its pixel, drifted ${Math.hypot(backPx.x - before.x, backPx.y - before.y).toFixed(2)} px`,
+    );
+
+    // G4: the wheel is inert: the event is not cancelled and the scale is unmoved.
+    const wheel = await wheelInert(page);
+    await settle(150);
+    assert.equal(wheel.dispatched, true, 'G4: the wheel is not defaultPrevented (the page scrolls)');
+    assert.equal(wheel.prevented, false, 'G4: no handler cancels the wheel');
+    assert.equal((await readCam(page)).scale, back.scale, 'G4: a wheel never zooms');
 
     // Pass 2: a resize refits the mount and the projected offset scales with it.
     await load(page, base);
@@ -1453,7 +1498,8 @@ async function caseG(base) {
     assert.deepEqual(page.failures, [], 'G: no failed fulfilments');
     console.log('PASS G', JSON.stringify({
       node: target.index, ratio: Number(ratio.toFixed(4)), drift: Number(drift.toFixed(2)),
-      affine: Number(affine.toFixed(1)), offset: [Number(offBefore.toFixed(1)), Number(offAfter.toFixed(1))],
+      expectedDrift: Number(expectedDrift.toFixed(2)),
+      offset: [Number(offBefore.toFixed(1)), Number(offAfter.toFixed(1))],
     }));
   } finally {
     await page.close();
@@ -1590,16 +1636,24 @@ async function caseI(base) {
     await waitClosed(page, 'I/3 drawer closed by Escape');
     assert.equal(await attr(page, 'data-drawer-open'), 'false', 'I/3: Escape closes the drawer');
 
-    // I/4: a wheel after the pan anchors the node under the cursor.
+    // I/4: a zoom-in click after the pan zooms about the stage centre; the node
+    // drifts by exactly its centre offset * (ratio - 1).
     const anchored = await nodeScreen(page, safe.index);
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: anchored.x, y: anchored.y, button: 'none', buttons: 0 });
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: anchored.x, y: anchored.y, deltaX: 0, deltaY: -120 });
+    await clickZoom(page, 'in');
     await settle(150);
     const zoomed = await readCam(page);
     const moved = await nodeScreen(page, safe.index);
     const drift = Math.hypot(moved.x - anchored.x, moved.y - anchored.y);
-    assert.ok(zoomed.scale > second.scale, `I/4: one notch zooms, ${second.scale} -> ${zoomed.scale}`);
-    assert.ok(drift <= 1, `I/4: the anchored node drifted ${drift.toFixed(2)} px after the pan`);
+    const ratio = zoomed.scale / second.scale;
+    const offset = Math.hypot(
+      anchored.x - (zoomed.rect.left + zoomed.w / 2),
+      anchored.y - (zoomed.rect.top + zoomed.h / 2),
+    );
+    assert.ok(zoomed.scale > second.scale, `I/4: one click zooms, ${second.scale} -> ${zoomed.scale}`);
+    assert.ok(
+      Math.abs(drift - offset * (ratio - 1)) <= 1.5,
+      `I/4: the centre-anchored node drifted ${drift.toFixed(2)} px, expected ${(offset * (ratio - 1)).toFixed(2)} px`,
+    );
 
     assert.deepEqual(page.failures, [], 'I: no failed fulfilments');
     console.log('PASS I', JSON.stringify({ tx: [first.tx, second.tx], ty: second.ty, node: safe.index, scale: zoomed.scale }));
@@ -1715,21 +1769,19 @@ async function caseP(base) {
     assert.equal(visibleKept, 60, `P6: the visible count falls to the grid, got ${visibleKept}`);
 
     // P7: the cap. At the fitted scale every mark is capped to 2.5 px, so degree
-    // is invisible; one wheel notch of 3x on the midpoint of node 35 and probe 60
-    // releases it (cap 2.5 * 3.59 = 8.98 > 6). Node 35 is degree 2 (base 3.414,
+    // is invisible; five 1.25x centre-anchored zoom-in clicks give 3.0518x and
+    // release it (cap 2.5 * 3.0518 = 7.63 > 6). Node 35 is degree 2 (base 3.414,
     // fill 3.07) so 5 px out is dark and 2 px out lit; probe 60 is degree 16
     // (base 6, fill 5.4) so 5 px out is lit. The no-scale mutant draws both at
     // 2.5 and reds the probe sample.
     await fresh({ f62: true });
     const rect7 = await stageRect(page);
-    const before7 = await flatScreen(page, f62Flat, 35);
-    const probe7Pre = await flatScreen(page, f62Flat, 60);
-    const wheelAt = { x: (before7.x + probe7Pre.x) / 2, y: (before7.y + probe7Pre.y) / 2 };
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: wheelAt.x, y: wheelAt.y, button: 'none', buttons: 0 });
-    await page.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: wheelAt.x, y: wheelAt.y, deltaX: 0, deltaY: -732.4 });
-    await settle(200);
+    for (let k = 0; k < 5; k += 1) {
+      await clickZoom(page, 'in');
+      await settle(150);
+    }
     const cam7 = await readCam(page);
-    assert.ok(cam7.scale > 2.5, `P7: the wheel must release the cap, scale ${cam7.scale}`);
+    assert.ok(cam7.scale > 2.5, `P7: five zoom-in clicks must release the cap, scale ${cam7.scale}`);
     const center7 = await flatScreen(page, f62Flat, 35);
     const probe7 = await flatScreen(page, f62Flat, 60);
     const stageRight7 = rect7.left + rect7.width;
@@ -2003,7 +2055,7 @@ async function caseR(base) {
     // the two memory-edge layers but keeps the hierarchy; release restores them.
     assert.equal(await attrRequired(page, 'data-cross-edges'), '1', 'R5: cross is 1 at rest after R1');
     await mouse(page, 'mouseMoved', node6.x, node6.y);
-    await settle(120);
+    await settle(300);
     const hoverCross = await attrRequired(page, 'data-cross-edges');
     const hoverHier = await attrRequired(page, 'data-hier-edges');
     const hoverDpr = await attrRequired(page, 'data-dpr');
