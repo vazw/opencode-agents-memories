@@ -88,6 +88,9 @@ pub const MIN_SCALE: f32 = 0.05;
 /// The zoom clamp's ceiling.
 pub const MAX_SCALE: f32 = 40.0;
 
+/// How long the pointer must rest before a hover ring paints.
+const HOVER_REST_MS: i32 = 130;
+
 /// The zoom and the pan translate, CSS px. `scale` is clamped so the zoom
 /// ratio stays finite and non-zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -321,6 +324,12 @@ pub fn GraphPanel() -> impl IntoView {
     let drag_state = StoredValue::new(DragState::default());
     // One rebuild+paint per animation frame while dragging.
     let gate = StoredValue::new(PaintGate::default());
+    // The hover rest's token: every arm bumps it, so a stale timer no-ops.
+    let rest = StoredValue::new(0u32);
+    // Invalidate every pending rest (a press, a pointer exit, a filter change).
+    let cancel_rest = move || {
+        let _ = rest.try_update_value(|n| *n = n.wrapping_add(1));
+    };
     let request_paint = move || {
         let gate = gate;
         let transform = transform;
@@ -659,6 +668,7 @@ pub fn GraphPanel() -> impl IntoView {
         paint_log.set_value(Vec::new());
         // A press drops any queued hover: the drag's first rAF must not write a
         // hover captured before the press.
+        cancel_rest();
         gate.update_value(|gate| {
             gate.take_hover();
         });
@@ -689,17 +699,34 @@ pub fn GraphPanel() -> impl IntoView {
             return;
         }
         let next = hover_for(hit_target(stage_cursor(current)));
+        // Every non-drag move invalidates an earlier rest, even when the pick is
+        // unchanged: a rest armed for node A must not commit after the pointer
+        // has moved to empty canvas (the committed hover lags 130 ms).
+        let token = rest
+            .try_update_value(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            })
+            .unwrap_or(0);
         if hover.get_untracked() != next.node.map(|node| node as usize)
             || hovered_root.get_untracked() != next.root.map(|root| root as usize)
         {
-            // Offer through the gate; the rAF callback is the only writer, so a
-            // sweep paints at most once per frame.
-            if gate
-                .try_update_value(|gate| gate.offer_hover(next))
-                .unwrap_or(false)
-            {
-                request_paint();
-            }
+            defer(
+                HOVER_REST_MS,
+                Box::new(move || {
+                    // A disposed store must not panic: `get_value` aborts
+                    // (reactive_graph-0.1.8 traits.rs:748).
+                    if rest.try_get_value() != Some(token) {
+                        return;
+                    }
+                    if gate
+                        .try_update_value(|gate| gate.offer_hover(next))
+                        .unwrap_or(false)
+                    {
+                        request_paint();
+                    }
+                }),
+            );
         }
     };
 
@@ -752,6 +779,7 @@ pub fn GraphPanel() -> impl IntoView {
 
     let on_cancel = move |_event: leptos::ev::PointerEvent| {
         // Drop any queued hover: a tooltip must not appear after the pointer is gone.
+        cancel_rest();
         gate.update_value(|gate| {
             gate.take_hover();
         });
@@ -770,6 +798,7 @@ pub fn GraphPanel() -> impl IntoView {
 
     let on_leave = move |_event: leptos::ev::PointerEvent| {
         // Drop any queued hover, then clear the committed hover: the pointer is gone.
+        cancel_rest();
         gate.update_value(|gate| {
             gate.take_hover();
         });
@@ -883,6 +912,9 @@ pub fn GraphPanel() -> impl IntoView {
                     on:change=move |event: leptos::ev::Event| {
                         let next = event_target_value(&event).parse::<usize>().ok();
                         filter.set(next);
+                        // A rest armed before the filter change must not commit
+                        // a tooltip for a node the filter now hides.
+                        cancel_rest();
                         hover.set(None);
                         let kept = selected.get_untracked().is_some_and(|index| {
                             map.with_untracked(|payload| {

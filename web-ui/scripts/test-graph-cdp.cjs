@@ -2042,14 +2042,60 @@ async function caseR(base) {
         }, 0);
       });
     })`);
-    await settle(250);
-    await settle(200);
-    const afterHover = await readStatus(page);
+    // The hover paints only after the pointer rests: at 100 ms (< the 130 ms
+    // rest) the sweep must be silent, and after 300 ms exactly one frame shows
+    // the last pick's tooltip.
+    const readHover = () => page.evaluate(`(() => {
+      const s = document.querySelector('[data-testid="graph-status"]');
+      const tip = document.querySelector('[data-testid="graph-tooltip"]');
+      return { draws: Number(s.getAttribute('data-draws')), tip: tip ? tip.textContent : null };
+    })()`);
+    await settle(100);
+    const early = await readHover();
+    assert.equal(early.draws - drawsBefore, 0, `R2: a hover sweep must not paint before the rest, painted ${early.draws - drawsBefore}`);
+    assert.equal(early.tip, null, `R2: no tooltip before the rest, got ${JSON.stringify(early.tip)}`);
+    await settle(300);
+    const afterHover = await readHover();
     const hoverDelta = afterHover.draws - drawsBefore;
-    assert.ok(hoverDelta <= 3, `R2: eight one-per-task hover moves must paint <= 3 frames, painted ${hoverDelta}`);
+    assert.equal(hoverDelta, 1, `R2: a settled hover paints exactly one frame, painted ${hoverDelta}`);
+    assert.equal(afterHover.tip, 'G13 9', `R2: the settled hover shows the last pick, got ${JSON.stringify(afterHover.tip)}`);
     assert.equal(await attrRequired(page, 'data-dpr'), '2', 'R2: a hover keeps the device dpr');
     const mark6 = await maxPixel3(page, node6);
     assert.ok(mark6[3] >= 200, `R2: the marks stay opaque while hovering, node 6 alpha ${mark6[3]}`);
+
+    // R2b: a press cancels the pending rest. Clear the committed hover, arm a
+    // rest on node 7, then press+release node 6 before that rest can commit: the
+    // drawer opens and no tooltip appears. The no-cancel mutant commits "G13 7".
+    const empty = { x: rect.left + 12, y: rect.top + 12 };
+    const guardNodes = (await allScreen(page, g13H.points)).filter(p => Math.hypot(p.x - empty.x, p.y - empty.y) <= 12);
+    const guardRoots = [];
+    for (let k = 0; k < g13H.roots.length; k += 1) {
+      const p = await rootScreen(page, g13H.roots, k);
+      if (p && Math.hypot(p.x - empty.x, p.y - empty.y) <= 12) guardRoots.push(k);
+    }
+    assert.deepEqual([guardNodes.length, guardRoots.length], [0, 0], 'R2b: the empty pixel must be clear of every node and root');
+    await mouse(page, 'mouseMoved', empty.x, empty.y);
+    await settle(300);
+    await mouse(page, 'mouseMoved', node7.x, node7.y);
+    await settle(60);
+    await mouse(page, 'mousePressed', node6.x, node6.y);
+    await mouse(page, 'mouseReleased', node6.x, node6.y);
+    await settle(300);
+    assert.equal(await attrRequired(page, 'data-drawer-open'), 'true', 'R2b: the press opens the drawer');
+    const r2bTip = await page.evaluate(`(() => { const el = document.querySelector('[data-testid="graph-tooltip"]'); return el ? el.textContent : null; })()`);
+    assert.equal(r2bTip, null, `R2b: a press cancels the pending hover, got ${JSON.stringify(r2bTip)}`);
+
+    // R2c: a hover rest that outlives a move to empty canvas must not commit.
+    // R2b left the drawer open. The r2 snippet with the press-cancel kept (bump
+    // only inside the `if`) leaves the node-6 rest armed and shows "G13 6".
+    await pressEsc(page);
+    await waitClosed(page, 'R2c drawer closed');
+    await mouse(page, 'mouseMoved', node6.x, node6.y);
+    await settle(60);
+    await mouse(page, 'mouseMoved', empty.x, empty.y);
+    await settle(300);
+    const r2cTip = await page.evaluate(`(() => { const el = document.querySelector('[data-testid="graph-tooltip"]'); return el ? el.textContent : null; })()`);
+    assert.equal(r2cTip, null, `R2c: a move to empty canvas cancels the rest, got ${JSON.stringify(r2cTip)}`);
 
     // R5: suppression is panning-only. A hover keeps every layer; a drag drops
     // the two memory-edge layers but keeps the hierarchy; release restores them.
@@ -2127,7 +2173,9 @@ async function caseR(base) {
     assert.deepEqual(page.failures, [], 'R: no failed fulfilments');
     console.log('PASS R', JSON.stringify({
       R1: { node6: [Number(node6.x.toFixed(2)), Number(node6.y.toFixed(2))], tx0, txMid, dprDown, dprMid, drawer: true },
-      R2: { hoverDelta, dpr: '2', mark6Alpha: mark6[3] },
+      R2: { hoverDelta, earlyDraws: early.draws - drawsBefore, tip: afterHover.tip, dpr: '2', mark6Alpha: mark6[3] },
+      R2b: { drawer: true, tip: r2bTip },
+      R2c: { tip: r2cTip },
       R3: { projectTip, profileTip, rootDelta, cross: '1' },
       R4: { rootCounts },
       R5: { hover: [hoverCross, hoverHier, hoverDpr], drag: [dragCross, dragHier, dragDpr], up: [upCross, upHier, upDpr] },
