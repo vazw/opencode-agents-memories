@@ -223,7 +223,8 @@ impl View {
     }
 }
 
-/// The ring a node carries into the draw.
+/// The ring a node carries into the draw. `Hovered` is no longer produced by the
+/// graph: the hover ring is painted by `draw_hover_ring`, not baked into the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Normal,
@@ -474,6 +475,16 @@ impl Frame {
 /// The accent ring's radius for a fill radius `r`.
 pub fn ring_radius(r: f32) -> f32 {
     r * 0.9 + RING_GAP
+}
+
+/// The hover ring's geometry for node `index`: its centre and the accent ring
+/// radius. `None` when the node is not in the frame (filtered out, or absent).
+pub fn hover_ring(frame: &Frame, index: u32) -> Option<(f32, f32, f32)> {
+    frame
+        .nodes
+        .iter()
+        .find(|node| node.index == index)
+        .map(|node| (node.x, node.y, ring_radius(node.r)))
 }
 
 fn project_unit(point: FlatPoint, view: &View) -> Option<(f32, f32)> {

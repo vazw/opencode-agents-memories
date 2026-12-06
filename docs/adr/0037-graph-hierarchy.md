@@ -212,3 +212,37 @@ paints immediately".
   closure is cheaper and cannot write); disabling the buttons at the clamp (the clamp is a no-op).
   Deferred: the base-raster cache - its earlier "169 ms" was the one-time base BUILD, not a per-frame
   blit (5-17 ms), so it is a viable measured follow-up, not a rejection.
+
+## Amendment - a hover blit cache (2026-12-06, base 0e9da78)
+
+- **What.** The static layer is drawn once into one detached, stage-sized canvas and blitted onto the
+  visible canvas on every later paint; only the hover ring is stroked live, as an overlay, on both the
+  blit and the direct path. Hover-only: pan keeps today's path byte-identical (the cache is bypassed
+  while `panning`), and there is no pan margin.
+- **The key.** Fourteen `CacheKey` fields (fourteen invalidation groups, with a map load counted as
+  `map_version` + `map_nodes`): `map_version`, `map_nodes`, `w`, `h`, `dpr`, `scale`, `tx`, `ty`,
+  `filter`, `layer`, `selected`, `pinned`, `fill`, `accent`. `pinned` guards ahead of its writer
+  (`graph.rs:302`, no `pinned.set` today). `w`/`h`/`dpr` are kept in the key although the `sized`
+  guard (`graph.rs:646-647`) is their real trigger: they also change the pixels, and a key omitting
+  them would mis-describe the cache.
+- **The guard order.** `interacting` -> `sized` -> `needs_rebuild` -> blit. `sized` is evaluated
+  before `needs_rebuild` so a dpr-1 visible canvas can never be blitted by a dpr-2 key; a
+  returned-to-origin drag (V11) restores the key bit-exactly, so only `sized` can force that rebuild.
+- **The map proxy.** `(version, nodes.len())` identifies the map, safe only because `map` and `scene`
+  are set together (`graph.rs:455-456`) and the payload is fetched once per mount. Do not add a hash.
+- **Theme.** `theme_colours()` is read on every paint in its old position (`graph.rs:627`), and
+  `fill`/`accent` are key fields, so a runtime toggle (`shell.rs`) makes the next paint miss and
+  rebuild exactly once (~92 ms, then 16.9 ms per hover) instead of blitting the old palette.
+- **Memory.** One extra RGBA backing store, `2584x1792` = 18,522,112 B = 17.66 MiB at the pinned
+  1292x896 stage/dpr 2 (4.42 MiB at dpr 1): canvas memory doubles, not triples. The rejected
+  `MAX_RASTER_PX` cap does not exist in this tree; the large-stage knob, if ever needed, is one line.
+- **The margin raster stays rejected.** Pan optimisation is out of scope; the measured follow-up
+  remains the base-raster cache's build cost, not a per-frame blit.
+- **Verification.** wasm 332 -> 337 (`tests/graph.rs` 9 -> 12: first build, identical key, fourteen
+  rows; `tests/graph_scene.rs` 36 -> 38: `hover_ring` centre/radius and absence). Four clippy gates
+  clean, both `cargo fmt --all --check` clean. CDP: A-T unamended and passing; new `U` (hover budget)
+  92 -> 16.9 ms, `V` (the invalidation matrix, one killable mutant per row), `W` (cached blit equal to
+  a stubbed direct-draw reference, ring confined to its annulus), `X` (theme toggle rebuilds once).
+  Class census pair unchanged (`sites=254 literal=227 const=22 brace=5 residue=0`,
+  `emitted=205 hooks=205`). `grep -rn "fn draw_canvas2d" web-ui/src` = 1,
+  `grep -c "draw_canvas2d(" web-ui/src/graph.rs` = 2.

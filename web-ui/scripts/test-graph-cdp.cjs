@@ -602,7 +602,9 @@ const overlapFlat = hierarchy(probeNodes(true), 2).points;
 const filterH = hierarchy(filterNodes(), 2);
 const filterFlat = filterH.points;
 const f62Flat = hierarchy(f62Nodes(), 2).points;
-const bigFlat = hierarchy(bigNodes(), 2).points;
+const bigH = hierarchy(bigNodes(), 2);
+const bigFlat = bigH.points;
+const bigRoots = bigH.roots;
 const h8H = hierarchy(h8Nodes(), 2);
 const e27H = hierarchy(e27Nodes(), 3);
 const g13H = hierarchy(g13Nodes(), 3);
@@ -717,6 +719,78 @@ const pixelAt = async (page, point) => {
   const rect = await stageRect(page);
   return canvasPixel(page, point.x - rect.left, point.y - rect.top);
 };
+
+// The rebuilt counter. `attrRequired` throws on a missing hook, so a RED run
+// fails loudly instead of reading 0.
+const readRebuilds = async page => Number(await attrRequired(page, 'data-cache-rebuilds'));
+
+// The visible canvas's device-px backing width.
+const canvasWidth = page => page.evaluate(
+  `Number(document.querySelector('[data-testid="graph-canvas"]').width)`,
+);
+
+// A stage-local point with neither a node nor a root under it: the stage's
+// top-left corner, well outside the centred disc.
+const emptyStagePoint = async page => {
+  const rect = await stageRect(page);
+  return { x: rect.left + 14, y: rect.top + 14 };
+};
+const moveToEmpty = async page => {
+  const point = await emptyStagePoint(page);
+  await mouse(page, 'mouseMoved', point.x, point.y);
+};
+
+// One real click on a toolbar element, outside the stage, so no pan can start.
+const clickButton = (page, selector) => page.evaluate(`(() => {
+  const b = document.querySelector(${JSON.stringify(selector)});
+  if (!b) throw Error('missing ' + ${JSON.stringify(selector)});
+  b.click();
+  return true;
+})()`);
+
+// Keep a full-canvas snapshot in a PAGE GLOBAL. At 2584x1792 the pixel buffer is
+// 4.6 M samples; it must never cross the CDP boundary. Returns only the stride.
+const snapshotStore = (page, slot) => page.evaluate(`(() => {
+  const c = document.querySelector('[data-testid="graph-canvas"]');
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+  window.__graphSnap = window.__graphSnap || {};
+  window.__graphSnap[${JSON.stringify(slot)}] = { data: d.data, width: c.width, height: c.height };
+  return { width: Number(c.width), height: Number(c.height) };
+})()`);
+
+// Diff two stored snapshots in page JS, with an optional ring-annulus predicate
+// ({cx, cy, dpr, r} in device px / CSS-px radius). Returns a summary only.
+const diffStore = (page, a, b, annulus = null) => page.evaluate(`(() => {
+  const A = window.__graphSnap[${JSON.stringify(a)}];
+  const B = window.__graphSnap[${JSON.stringify(b)}];
+  const W = A.width, ann = ${annulus === null ? 'null' : JSON.stringify(annulus)};
+  let count = 0, outside = 0, first = null, last = null, offenders = [];
+  for (let i = 0; i < A.data.length; i += 4) {
+    if (A.data[i] === B.data[i] && A.data[i + 1] === B.data[i + 1]
+        && A.data[i + 2] === B.data[i + 2] && A.data[i + 3] === B.data[i + 3]) continue;
+    count += 1;
+    const p = i / 4, x = p % W, y = (p - x) / W;
+    if (first === null) first = [x, y];
+    last = [x, y];
+    if (ann !== null) {
+      const d = Math.hypot(x - ann.cx, y - ann.cy);
+      // The stroke is 1.5 CSS px wide, so the band is plus/minus 0.75 CSS px
+      // around r; a measured antialias fringe reaches 2 device px past that edge.
+      if (d < (ann.r - 0.75) * ann.dpr - 2 || d > (ann.r + 0.75) * ann.dpr + 2) {
+        outside += 1;
+        if (offenders.length < 8) offenders.push([x, y, Number(d.toFixed(2))]);
+      }
+    }
+  }
+  return { width: W, height: A.height, count, outside, first, last, offenders };
+})()`);
+
+// The mark and ring radii at a given scale, mirroring graph_scene.rs:337-338 and
+// :475-477. Derived from the node's own degree, never a constant: a degree-0 node
+// is r = 2.0 -> ring 3.3, not 3.75.
+const markRadius = (degree, scale) => Math.min(2 + Math.min(Math.sqrt(degree), 6), 2.5 * scale);
+const ringRadius = (degree, scale) => markRadius(degree, scale) * 0.9 + 1.5;
+
 // The max-alpha pixel of the 3x3 device-pixel window centred on `point`'s device
 // pixel. A 1-CSS-px antialiased diagonal at 5 alpha units apart cannot be read
 // from a single pixel, so the edge-alpha probes read the window maximum.
@@ -2197,7 +2271,28 @@ async function caseR(base) {
 // stroked at 1 device px, so a hover repaint stays far below the 200 ms
 // gross-regression ceiling; the 2-device-px mutant measured ~690 ms here. The
 // sampler reads `data-draws` (incremented after the synchronous raster) and
-// reports the rAF interval that contained the paint.
+// reports the rAF interval that contained the paint. Shared with U, whose only
+// difference is the ceiling.
+const hoverFrame = (x, y) => `new Promise(resolve => {
+  const stage = document.querySelector('[data-testid="graph-stage"]');
+  const status = document.querySelector('[data-testid="graph-status"]');
+  const draws0 = Number(status.getAttribute('data-draws'));
+  const frames = []; const t0 = performance.now(); let last = t0; let painted = -1;
+  const step = () => {
+    const now = performance.now();
+    frames.push(now - last); last = now;
+    if (painted < 0 && Number(status.getAttribute('data-draws')) > draws0) painted = frames.length - 1;
+    if (painted >= 0 && frames.length >= painted + 4) return resolve(JSON.stringify({ frames, painted }));
+    if (frames.length >= 60 || now - t0 > 2000) return resolve(JSON.stringify({ frames, painted }));
+    requestAnimationFrame(step);
+  };
+  stage.dispatchEvent(new PointerEvent('pointermove', {
+    bubbles: true, cancelable: true, clientX: ${Math.round(x)}, clientY: ${Math.round(y)},
+    pointerId: 1, buttons: 0,
+  }));
+  requestAnimationFrame(step);
+})`;
+
 async function caseS(base) {
   const page = await openPage(`${base}/graph`);
   try {
@@ -2227,26 +2322,8 @@ async function caseS(base) {
       break;
     }
     assert.ok(node, 'S: the fixture needs an on-stage node with a 40 px margin');
-    const HOVER_FRAME = (x, y) => `new Promise(resolve => {
-      const stage = document.querySelector('[data-testid="graph-stage"]');
-      const status = document.querySelector('[data-testid="graph-status"]');
-      const draws0 = Number(status.getAttribute('data-draws'));
-      const frames = []; const t0 = performance.now(); let last = t0; let painted = -1;
-      const step = () => {
-        const now = performance.now();
-        frames.push(now - last); last = now;
-        if (painted < 0 && Number(status.getAttribute('data-draws')) > draws0) painted = frames.length - 1;
-        if (painted >= 0 && frames.length >= painted + 4) return resolve(JSON.stringify({ frames, painted }));
-        if (frames.length >= 60 || now - t0 > 2000) return resolve(JSON.stringify({ frames, painted }));
-        requestAnimationFrame(step);
-      };
-      stage.dispatchEvent(new PointerEvent('pointermove', {
-        bubbles: true, cancelable: true, clientX: ${Math.round(x)}, clientY: ${Math.round(y)},
-        pointerId: 1, buttons: 0,
-      }));
-      requestAnimationFrame(step);
-    })`;
-    const m = JSON.parse(await page.evaluate(HOVER_FRAME(node.x, node.y)));
+    const HOVER_FRAME = hoverFrame(node.x, node.y);
+    const m = JSON.parse(await page.evaluate(HOVER_FRAME));
     assert.ok(m.painted >= 0, 'S: the hover never painted (vacuous)');
     // The blocking raster lands in the interval AFTER `data-draws` becomes
     // visible on this build (measured: draws increments, then the next rAF is
@@ -2316,6 +2393,439 @@ async function caseT(base) {
   }
 }
 
+// U: the hover repaint budget with the cache in place — case S's prologue and
+// sampler at a 40 ms ceiling. The 91 ms HEAD raster (case S, same session) is the
+// measured pair; a cache miss or a rebuilt layer lands back in that band.
+async function caseU(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    page.state.big = true;
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${BIG}'`, 'U: big node count 6000');
+    await pinStage(page, 1292, 896);
+    const cam = await readCam(page);
+    let prev = -1;
+    let stable = false;
+    for (let i = 0; i < 20; i += 1) {
+      const now = (await readStatus(page)).draws;
+      if (now > 0 && now === prev) { stable = true; break; }
+      prev = now;
+      await settle(150);
+    }
+    assert.ok(stable, 'U: the mount paint never settled (vacuous timing)');
+    let node = null;
+    for (let i = 0; i < bigFlat.length; i += 1) {
+      const p = flatPixel(cam, bigFlat, i);
+      if (!p) continue;
+      if (p.x <= cam.rect.left + 40 || p.x >= cam.rect.left + cam.rect.width - 40) continue;
+      if (p.y <= cam.rect.top + 40 || p.y >= cam.rect.top + cam.rect.height - 40) continue;
+      node = { index: i, x: p.x, y: p.y };
+      break;
+    }
+    assert.ok(node, 'U: the fixture needs an on-stage node with a 40 px margin');
+    const m = JSON.parse(await page.evaluate(hoverFrame(node.x, node.y)));
+    assert.ok(m.painted >= 0, 'U: the hover never painted (vacuous)');
+    const ms = Math.max(...m.frames.slice(m.painted));
+    assert.ok(ms <= 40, `U: hover repaint ${ms.toFixed(1)} ms > 40`);
+    // The per-paint theme read, RECORDED, not given a second threshold: the frame
+    // budget above already contains it. 200 iterations of the exact statements
+    // theme_colours() runs.
+    const themeCost = await page.evaluate(`(() => {
+      const t0 = performance.now();
+      for (let i = 0; i < 200; i += 1) {
+        const s = getComputedStyle(document.querySelector('.app-shell'));
+        s.getPropertyValue('--text'); s.getPropertyValue('--accent');
+      }
+      return (performance.now() - t0) / 200;
+    })()`);
+    assert.deepEqual(page.failures, [], 'U: no failed fulfilments');
+    console.log('PASS U', JSON.stringify({
+      node: node.index, ms: Number(ms.toFixed(1)), theme: Number(themeCost.toFixed(3)), dpr: 2,
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
+// V: the invalidation matrix. Every row names its trigger: hover via a pointer
+// transition, filter/layer/zoom/selection via a real control, a stage change via
+// `pinStage`'s ResizeObserver, the pan via the drag release. `sized` is evaluated
+// before `needs_rebuild`, so w/h/dpr are guard-only and their discriminators are
+// the wasm rows; V8's mutant is the resize guard, V9's is `paint_dpr`, V10's is
+// the tx/ty key fields, V11's is `sized`.
+async function caseV(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    page.state.big = true;
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${BIG}'`, 'V: big node count 6000');
+    await pinStage(page, 1292, 896);
+    let prev = -1;
+    let stable = false;
+    for (let i = 0; i < 20; i += 1) {
+      const now = (await readStatus(page)).draws;
+      if (now > 0 && now === prev) { stable = true; break; }
+      prev = now;
+      await settle(150);
+    }
+    assert.ok(stable, 'V: the mount paint never settled (vacuous timing)');
+    const cam = await readCam(page);
+    let node = null;
+    for (let i = 0; i < bigFlat.length; i += 1) {
+      const p = flatPixel(cam, bigFlat, i);
+      if (!p) continue;
+      if (p.x <= cam.rect.left + 40 || p.x >= cam.rect.left + cam.rect.width - 40) continue;
+      if (p.y <= cam.rect.top + 40 || p.y >= cam.rect.top + cam.rect.height - 40) continue;
+      node = { index: i, x: p.x, y: p.y };
+      break;
+    }
+    assert.ok(node, 'V: the fixture needs an on-stage node with a 40 px margin');
+    const counters = async () => ({ r: await readRebuilds(page), d: (await readStatus(page)).draws });
+    const rows = {};
+
+    const v0 = await counters();
+    assert.ok(v0.r >= 1, `V0: the mount build must have run, rebuilds ${v0.r}`);
+    assert.ok(v0.d >= 1, `V0: the mount paint must have run, draws ${v0.d}`);
+
+    // V1: a node hover is a paint, not a rebuild.
+    let a = v0;
+    await mouse(page, 'mouseMoved', node.x, node.y);
+    await settle(300);
+    let b = await counters();
+    assert.equal(b.r, a.r, `V1: a hover must not rebuild (${a.r} -> ${b.r}); needs_rebuild-always-true reads +1`);
+    assert.equal(b.d, a.d + 1, `V1: a hover paints exactly one frame (${a.d} -> ${b.d})`);
+    rows.V1 = [b.r - a.r, b.d - a.d];
+
+    // V1b: hover -> empty is a paint too, and it leaves hover None for V2.
+    a = b;
+    await moveToEmpty(page);
+    await settle(300);
+    b = await counters();
+    assert.equal(b.r, a.r, 'V1b: hover -> empty must not rebuild');
+    assert.equal(b.d, a.d + 1, 'V1b: hover -> empty paints exactly one frame');
+    rows.V1b = [b.r - a.r, b.d - a.d];
+
+    // V2: with hover already None, a project-root hover changes only
+    // `hovered_root`, which the draw effect does not read.
+    a = b;
+    const projectRoot = flatPixel(await readCam(page), bigRoots, 1);
+    await mouse(page, 'mouseMoved', projectRoot.x, projectRoot.y);
+    await settle(300);
+    b = await counters();
+    assert.equal(b.r, a.r, 'V2: a root hover must not rebuild');
+    assert.equal(b.d, a.d, 'V2: a root hover must not paint; an effect that reads hovered_root paints +1');
+    rows.V2 = [b.r - a.r, b.d - a.d];
+
+    // V3: root -> empty, same.
+    a = b;
+    await moveToEmpty(page);
+    await settle(300);
+    b = await counters();
+    assert.equal(b.r, a.r, 'V3: empty hover must not rebuild');
+    assert.equal(b.d, a.d, 'V3: empty hover must not paint');
+    rows.V3 = [b.r - a.r, b.d - a.d];
+
+    // V4: the project filter both ways.
+    a = b;
+    await selectFilter(page, '1');
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V4: filtering to project 1 must rebuild (${a.r} -> ${b.r})`);
+    assert.ok(b.d >= a.d + 1, 'V4: filtering must paint');
+    a = b;
+    await selectFilter(page, '');
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V4: clearing the filter must rebuild (${a.r} -> ${b.r})`);
+    assert.ok(b.d >= a.d + 1, 'V4: clearing the filter must paint');
+    rows.V4 = [b.r - a.r, b.d - a.d];
+
+    // V5: the layer toggle, twice.
+    a = b;
+    await clickButton(page, '[data-testid="graph-layer-toggle"]');
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V5: the layer toggle must rebuild (${a.r} -> ${b.r})`);
+    a = b;
+    await clickButton(page, '[data-testid="graph-layer-toggle"]');
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V5: the second toggle must rebuild (${a.r} -> ${b.r})`);
+    rows.V5 = [b.r - a.r, b.d - a.d];
+
+    // V6: selecting a node (and its drawer) rebuilds; V6b: closing it clears the
+    // selection and rebuilds. The close also keeps V10/V11 off the overlay.
+    a = b;
+    await mouse(page, 'mousePressed', node.x, node.y);
+    await settle(60);
+    await mouse(page, 'mouseReleased', node.x, node.y);
+    await waitFor(page, `document.querySelector('[data-testid="graph-detail"]')`, 'V6: drawer detail');
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V6: selecting a node must rebuild (${a.r} -> ${b.r})`);
+    a = b;
+    await clickButton(page, '[data-testid="graph-drawer-close"]');
+    await waitClosed(page, 'V6b: drawer closed');
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V6b: clearing the selection must rebuild (${a.r} -> ${b.r})`);
+    rows.V6 = [b.r - a.r, b.d - a.d];
+
+    // V7: zoom in, then out.
+    a = b;
+    await clickZoom(page, 'in');
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V7: zoom in must rebuild (${a.r} -> ${b.r})`);
+    a = b;
+    await clickZoom(page, 'out');
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V7: zoom out must rebuild (${a.r} -> ${b.r})`);
+    rows.V7 = [b.r - a.r, b.d - a.d];
+
+    // V8: a stage resize resizes the visible backing too (the rebuild branch's
+    // `canvas.width() != frame.w` guard).
+    a = b;
+    await pinStage(page, 1000, 700);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V8: a stage resize must rebuild (${a.r} -> ${b.r})`);
+    assert.equal(await canvasWidth(page), 2000, 'V8: a 1000 px stage at dpr 2 backs 2000 px; the dropped resize guard stays 2584');
+    rows.V8 = [b.r - a.r, b.d - a.d];
+
+    // V9: dpr 1 then dpr 2 at stage 1000x700, each forced by a hover transition
+    // (an `override` alone repaints nothing).
+    a = b;
+    await moveToEmpty(page);
+    await settle(300);
+    await override(page, 1600, 1000, 1);
+    const n1 = await flatScreen(page, bigFlat, node.index);
+    a = await counters();
+    await mouse(page, 'mouseMoved', n1.x, n1.y);
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V9: the dpr-1 paint must rebuild (${a.r} -> ${b.r})`);
+    assert.equal(await canvasWidth(page), 1000, 'V9: dpr 1 backs 1000 px; a paint_dpr that always returns 2 keeps 2000');
+    a = b;
+    await moveToEmpty(page);
+    await settle(300);
+    await override(page, 1600, 1000, 2);
+    const n2 = await flatScreen(page, bigFlat, node.index);
+    a = await counters();
+    await mouse(page, 'mouseMoved', n2.x, n2.y);
+    await settle(300);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V9: the dpr-2 paint must rebuild (${a.r} -> ${b.r})`);
+    assert.equal(await canvasWidth(page), 2000, 'V9: the restore backs 2000 px; a paint_dpr that ignores the ratio leaves 1000');
+    rows.V9 = [b.r - a.r, b.d - a.d];
+
+    // V9b: back to the pinned stage.
+    a = b;
+    await pinStage(page, 1292, 896);
+    b = await counters();
+    assert.ok(b.r >= a.r + 1, `V9b: the stage change must rebuild (${a.r} -> ${b.r})`);
+    assert.equal(await canvasWidth(page), 2584, 'V9b: 1292 CSS px at dpr 2 backs 2584');
+    rows.V9b = [b.r - a.r, b.d - a.d];
+
+    // V10: dpr 1 with a warmed key, then a travelled drag released at dpr 1. On
+    // release `frame.w = 1292 = canvas.width`, so `sized` holds and only tx/ty
+    // differ: correct +1, a tx/ty-less key +0.
+    await override(page, 1600, 1000, 1);
+    await moveToEmpty(page);
+    await settle(300);
+    const n3 = await flatScreen(page, bigFlat, node.index);
+    await mouse(page, 'mouseMoved', n3.x, n3.y);
+    await settle(300);
+    assert.equal(await canvasWidth(page), 1292, 'V10: the warm paint backs 1292 px at dpr 1');
+    a = await counters();
+    const origin = await stageRect(page);
+    const x0 = origin.left + 200;
+    const y0 = origin.top + 200;
+    await mouse(page, 'mousePressed', x0, y0);
+    await settle(120);
+    await mouse(page, 'mouseMoved', x0 + 60, y0);
+    await settle(120);
+    await mouse(page, 'mouseReleased', x0 + 60, y0);
+    await settle(300);
+    b = await counters();
+    assert.equal(await canvasWidth(page), 1292, 'V10: the release stays at dpr 1, so `sized` was satisfied');
+    assert.ok(b.r >= a.r + 1, `V10: a drag that moved tx must rebuild (${a.r} -> ${b.r}); a tx/ty-less key reads +0`);
+    rows.V10 = [b.r - a.r, b.d - a.d];
+
+    // V11: dpr 2 with a warmed key, then a drag that returns to the press pixel
+    // and releases there. tx/ty return bit-exactly and dpr is 2 on both sides, so
+    // only `sized` can force the rebuild: correct +1, a `sized`-less build blits
+    // the 2584-wide cache into a 1292-wide backing and reads +0.
+    await override(page, 1600, 1000, 2);
+    await moveToEmpty(page);
+    await settle(300);
+    const n4 = await flatScreen(page, bigFlat, node.index);
+    await mouse(page, 'mouseMoved', n4.x, n4.y);
+    await settle(300);
+    assert.equal(await canvasWidth(page), 2584, 'V11: the warm paint backs 2584 px at dpr 2');
+    a = await counters();
+    await mouse(page, 'mousePressed', x0, y0);
+    await settle(120);
+    await mouse(page, 'mouseMoved', x0 + 60, y0);
+    await settle(120);
+    await mouse(page, 'mouseMoved', x0, y0);
+    await settle(120);
+    await mouse(page, 'mouseReleased', x0, y0);
+    await settle(300);
+    b = await counters();
+    assert.equal(await canvasWidth(page), 2584, 'V11: the release restores the dpr-2 backing');
+    assert.ok(b.r >= a.r + 1, `V11: the returned-to-origin release must rebuild through sized (${a.r} -> ${b.r}); dropping sized reads +0`);
+    rows.V11 = [b.r - a.r, b.d - a.d];
+
+    assert.deepEqual(page.failures, [], 'V: no failed fulfilments');
+    console.log('PASS V', JSON.stringify(rows));
+  } finally {
+    await page.close();
+  }
+}
+
+// W: the correctness case. A `getContext` stub that fails only for a detached
+// canvas makes the first paint take the production fallback (a direct draw), so
+// P0 is a genuine `draw_canvas2d` reference; every later cache blit is compared
+// to it. Snapshots live in page globals and diff in page JS.
+async function caseW(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await page.call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+      const real = HTMLCanvasElement.prototype.getContext;
+      window.__realGetContext = real;
+      HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+        if (kind === '2d' && !this.isConnected) return null;
+        return real.call(this, kind, ...rest);
+      };
+    })()` });
+    await override(page, 1600, 1000, 2);
+    page.state.big = true;
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${BIG}'`, 'W: big node count 6000');
+    await pinStage(page, 1292, 896);
+    let prev = -1;
+    let stable = false;
+    for (let i = 0; i < 20; i += 1) {
+      const now = (await readStatus(page)).draws;
+      if (now > 0 && now === prev) { stable = true; break; }
+      prev = now;
+      await settle(150);
+    }
+    assert.ok(stable, 'W: the mount paint never settled (vacuous timing)');
+    const cam = await readCam(page);
+    let node = null;
+    for (let i = 0; i < bigFlat.length; i += 1) {
+      const p = flatPixel(cam, bigFlat, i);
+      if (!p) continue;
+      if (p.x <= cam.rect.left + 40 || p.x >= cam.rect.left + cam.rect.width - 40) continue;
+      if (p.y <= cam.rect.top + 40 || p.y >= cam.rect.top + cam.rect.height - 40) continue;
+      node = { index: i, x: p.x, y: p.y };
+      break;
+    }
+    assert.ok(node, 'W: the fixture needs an on-stage node with a 40 px margin');
+    const degree = bigNodes()[node.index][6];
+    const annulus = {
+      cx: (node.x - cam.rect.left) * 2,
+      cy: (node.y - cam.rect.top) * 2,
+      dpr: 2,
+      r: ringRadius(degree, 1),
+    };
+
+    // W1: the reference really is a non-cache paint.
+    await snapshotStore(page, 'p0');
+    assert.equal(await readRebuilds(page), 0, 'W1: the reference paint takes the fallback, rebuilds 0; a fallback that counts reads >= 1');
+
+    // W2: hover differs from the direct draw only inside the ring annulus.
+    await mouse(page, 'mouseMoved', node.x, node.y);
+    await settle(300);
+    await snapshotStore(page, 'p1');
+    const hoverDiff = await diffStore(page, 'p0', 'p1', annulus);
+    assert.ok(hoverDiff.count >= 40, `W2: the hover ring must paint (${hoverDiff.count} device px changed)`);
+    assert.equal(hoverDiff.outside, 0, `W2: a hover changes only the ring annulus (${JSON.stringify(hoverDiff)} outside, annulus ${JSON.stringify(annulus)})`);
+
+    // W3: hover away restores exactly.
+    await moveToEmpty(page);
+    await settle(300);
+    await snapshotStore(page, 'p2');
+    assert.equal((await diffStore(page, 'p0', 'p2')).count, 0, 'W3: hover away restores the direct reference');
+
+    // W4: the cached blit equals the direct draw. The filter round trip forces
+    // the first real cache build once the stub is gone.
+    await page.evaluate('(() => { HTMLCanvasElement.prototype.getContext = window.__realGetContext; return true; })()');
+    await selectFilter(page, '1');
+    await selectFilter(page, '');
+    await settle(300);
+    assert.ok(await readRebuilds(page) >= 1, 'W4: the filter round trip builds the cache');
+    await snapshotStore(page, 'p3');
+    assert.equal((await diffStore(page, 'p0', 'p3')).count, 0, 'W4: the cached blit equals the direct draw (a wrong colour, dpr, scale or blit scale differs)');
+
+    // W5: the cached hover paints the same ring.
+    await mouse(page, 'mouseMoved', node.x, node.y);
+    await settle(300);
+    await snapshotStore(page, 'p4');
+    const cachedHover = await diffStore(page, 'p0', 'p4', annulus);
+    assert.ok(cachedHover.count >= 40, `W5: the cached hover paints the ring (${cachedHover.count} device px changed)`);
+    assert.equal(cachedHover.outside, 0, `W5: the cached ring stays in the annulus (${cachedHover.outside} outside)`);
+
+    // W6: a rebuild while hovered must not bake the ring into the cache.
+    await clickButton(page, '[data-testid="graph-layer-toggle"]');
+    await settle(300);
+    await clickButton(page, '[data-testid="graph-layer-toggle"]');
+    await settle(300);
+    await moveToEmpty(page);
+    await settle(300);
+    await snapshotStore(page, 'p5');
+    assert.equal((await diffStore(page, 'p0', 'p5')).count, 0, 'W6: a rebuild while hovered must not bake the ring');
+
+    assert.deepEqual(page.failures, [], 'W: no failed fulfilments');
+    await page.evaluate('delete window.__graphSnap; true');
+    console.log('PASS W', JSON.stringify({
+      degree, ring: Number(annulus.r.toFixed(3)),
+      w2: hoverDiff.count, w3: 0, w4: 0, w5: cachedHover.count, w6: 0,
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
+// X: the theme is a cache input. The shell's runtime toggle re-aliases
+// --text/--accent; because `theme_colours()` is read on every paint and
+// fill/accent are key fields, the first paint after a toggle rebuilds once
+// instead of blitting the old palette. The toggle is restored (localStorage).
+async function caseX(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 2);
+    await load(page, base);
+    await waitFor(page, `document.querySelector('[data-testid="graph-status"]').getAttribute('data-node-count') === '${N}'`, 'X: 60-node fixture');
+    await pinStage(page, 1292, 896);
+    await settle(300);
+    const NODE = 35;
+
+    const before = await themeColours(page);
+    assert.ok(nearColour(await pixelAt(page, await nodeScreen(page, NODE)), parseColour(before.fill)), `X1: node ${NODE} paints the shell fill, got ${JSON.stringify(await pixelAt(page, await nodeScreen(page, NODE)))}`);
+
+    const r0 = await readRebuilds(page);
+    await clickButton(page, 'button.theme-toggle');
+    await settle(300);
+    const after = await themeColours(page);
+    assert.notEqual(after.fill, before.fill, 'X2: the toggle must move the watched --text value');
+
+    await mouse(page, 'mouseMoved', (await nodeScreen(page, NODE)).x, (await nodeScreen(page, NODE)).y);
+    await settle(300);
+    assert.ok(await readRebuilds(page) >= r0 + 1, `X3: the first paint after a toggle must rebuild (${r0} -> ${await readRebuilds(page)}); a key reusing the stored colours reads +0`);
+    assert.ok(nearColour(await pixelAt(page, await nodeScreen(page, NODE)), parseColour(after.fill)), `X3: the node repaints the new fill; a stored-colours key keeps ${before.fill}`);
+
+    await clickButton(page, 'button.theme-toggle');
+    await settle(300);
+    assert.deepEqual(page.failures, [], 'X: no failed fulfilments');
+    console.log('PASS X', JSON.stringify({ before: before.fill, after: after.fill, node: NODE }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -2334,6 +2844,10 @@ const CASES = [
   ['R', caseR],
   ['S', caseS],
   ['T', caseT],
+  ['U', caseU],
+  ['V', caseV],
+  ['W', caseW],
+  ['X', caseX],
 ];
 
 const selectCases = () => {

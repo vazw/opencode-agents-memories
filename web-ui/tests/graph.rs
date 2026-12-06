@@ -5,7 +5,8 @@
 
 use wasm_bindgen_test::wasm_bindgen_test;
 use web_ui::graph::{
-    DragState, GraphMap, clamp_scale, detail_request, keeps_node, neighbours, visible,
+    CacheKey, DragState, GraphMap, Layer, clamp_scale, detail_request, keeps_node, needs_rebuild,
+    neighbours, visible,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -134,4 +135,164 @@ fn test_drag_state_reports_the_client_delta() {
         !state.delta((300.0, 300.0)).0.is_nan(),
         "a disarmed delta is still a number"
     );
+}
+
+// The fourteen `CacheKey` base values are pairwise distinct, so no invalidation
+// row can pass or red for the wrong reason: a comparator that ignores one field
+// cannot be masked by two fields sharing a value.
+fn base() -> CacheKey {
+    CacheKey {
+        map_version: "v".into(),
+        map_nodes: 1,
+        w: 2.0,
+        h: 3.0,
+        dpr: 4.0,
+        scale: 5.0,
+        tx: 6.0,
+        ty: 7.0,
+        filter: Some(8),
+        layer: Layer::Tags,
+        selected: Some(9),
+        pinned: Some(10),
+        fill: "f".into(),
+        accent: "a".into(),
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_needs_rebuild_on_the_first_build() {
+    assert!(
+        needs_rebuild(None, &base()),
+        "nothing built yet must rebuild; a previous.map_or(false, ...) mutant leaves the canvas blank"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_needs_rebuild_is_false_for_an_identical_key() {
+    assert!(
+        !needs_rebuild(Some(&base()), &base()),
+        "an identical key must blit; the always-true mutant pays the 111 ms raster on every hover"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_cache_key_changes_for_every_static_input() {
+    let b = base();
+    let values = [
+        format!("{:?}", b.map_version),
+        format!("{:?}", b.map_nodes),
+        format!("{:?}", b.w),
+        format!("{:?}", b.h),
+        format!("{:?}", b.dpr),
+        format!("{:?}", b.scale),
+        format!("{:?}", b.tx),
+        format!("{:?}", b.ty),
+        format!("{:?}", b.filter),
+        format!("{:?}", b.layer),
+        format!("{:?}", b.selected),
+        format!("{:?}", b.pinned),
+        format!("{:?}", b.fill),
+        format!("{:?}", b.accent),
+    ];
+    let unique: std::collections::HashSet<&String> = values.iter().collect();
+    assert_eq!(
+        unique.len(),
+        values.len(),
+        "the fourteen base values must be pairwise distinct: {values:?}"
+    );
+
+    // One row per field, each changing exactly that field to a value absent from
+    // `base()`. The mutant for a row is that field's removal from `CacheKey`.
+    let rows: [(&str, CacheKey); 14] = [
+        (
+            "map_version",
+            CacheKey {
+                map_version: "w".into(),
+                ..base()
+            },
+        ),
+        (
+            "map_nodes",
+            CacheKey {
+                map_nodes: 2,
+                ..base()
+            },
+        ),
+        ("w", CacheKey { w: 20.0, ..base() }),
+        ("h", CacheKey { h: 30.0, ..base() }),
+        (
+            "dpr",
+            CacheKey {
+                dpr: 40.0,
+                ..base()
+            },
+        ),
+        (
+            "scale",
+            CacheKey {
+                scale: 50.0,
+                ..base()
+            },
+        ),
+        ("tx", CacheKey { tx: 60.0, ..base() }),
+        ("ty", CacheKey { ty: 70.0, ..base() }),
+        (
+            "filter",
+            CacheKey {
+                filter: Some(80),
+                ..base()
+            },
+        ),
+        (
+            "layer",
+            CacheKey {
+                layer: Layer::Knn,
+                ..base()
+            },
+        ),
+        (
+            "selected",
+            CacheKey {
+                selected: Some(90),
+                ..base()
+            },
+        ),
+        (
+            "pinned",
+            CacheKey {
+                pinned: Some(100),
+                ..base()
+            },
+        ),
+        (
+            "fill",
+            CacheKey {
+                fill: "g".into(),
+                ..base()
+            },
+        ),
+        (
+            "accent",
+            CacheKey {
+                accent: "b".into(),
+                ..base()
+            },
+        ),
+    ];
+    assert_eq!(rows.len(), 14, "one row per CacheKey field");
+    for (field, changed) in rows {
+        assert_ne!(
+            changed,
+            base(),
+            "row {field} must change its field, but the key equals base()"
+        );
+        assert!(
+            needs_rebuild(Some(&base()), &changed),
+            "a change to `{field}` must rebuild; dropping `{field}` from CacheKey reads false"
+        );
+        assert!(
+            !needs_rebuild(Some(&base()), &base()),
+            "row {field}: an unchanged key must not rebuild"
+        );
+    }
 }

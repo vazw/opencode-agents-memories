@@ -28,8 +28,8 @@ use crate::core_screens::{ProfileView, get_user_profile_spec};
 use crate::dialog_focus::trap_tab;
 use crate::graph_scene::{
     FlatMap, Frame, Hit, Mark, PaintGate, View, ZOOM_STEP, drag_exceeded, draw_canvas2d, hit_test,
-    hover_for, label_for, project, project_root, root_hover_text, suppress_for_interaction,
-    zoom_button,
+    hover_for, hover_ring, label_for, project, project_root, root_hover_text,
+    suppress_for_interaction, zoom_button,
 };
 use crate::paths::{self, EndpointId};
 
@@ -231,12 +231,79 @@ fn paint_dpr(device: f32, dragging: bool) -> f32 {
     }
 }
 
+/// The inputs that change a static layer. Two equal keys mean the cache canvas
+/// still paints exactly what a fresh build would.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheKey {
+    pub map_version: String,
+    pub map_nodes: usize,
+    pub w: f32,
+    pub h: f32,
+    pub dpr: f32,
+    pub scale: f32,
+    pub tx: f32,
+    pub ty: f32,
+    pub filter: Option<usize>,
+    pub layer: Layer,
+    pub selected: Option<usize>,
+    pub pinned: Option<usize>,
+    pub fill: String,
+    pub accent: String,
+}
+
+/// Whether the cache must be rebuilt: nothing built yet, or any key field differs.
+pub fn needs_rebuild(previous: Option<&CacheKey>, next: &CacheKey) -> bool {
+    previous != Some(next)
+}
+
 fn canvas_2d(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
     canvas
         .get_context("2d")
         .ok()
         .flatten()
         .and_then(|context| context.dyn_into::<CanvasRenderingContext2d>().ok())
+}
+
+/// The detached stage-sized cache canvas. `None` degrades to the direct draw.
+fn cache_element() -> Option<HtmlCanvasElement> {
+    web_sys::window()?
+        .document()?
+        .create_element("canvas")
+        .ok()?
+        .dyn_into::<HtmlCanvasElement>()
+        .ok()
+}
+
+/// Copy the cache 1:1 into the visible canvas, at identity transform, after
+/// clearing it: a source-over blit leaves stale pixels where the cache is
+/// transparent. `global_alpha` is reset because an edge stroke leaves it at 0.06.
+fn blit_cache(ctx: &CanvasRenderingContext2d, cache: &HtmlCanvasElement, frame: &Frame) {
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.set_global_alpha(1.0);
+    ctx.clear_rect(0.0, 0.0, frame.w as f64, frame.h as f64);
+    let _ = ctx.draw_image_with_html_canvas_element(cache, 0.0, 0.0);
+}
+
+/// Stroke the hover ring in CSS px under the dpr transform, on top of the frame.
+/// Called on BOTH paths: the direct draw no longer carries the ring, because
+/// `mark_of` is hover-free.
+fn draw_hover_ring(
+    ctx: &CanvasRenderingContext2d,
+    frame: &Frame,
+    hovered: Option<usize>,
+    accent: &str,
+) {
+    let dpr = if frame.dpr > 0.0 { frame.dpr } else { 1.0 } as f64;
+    let _ = ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+    if let Some((x, y, r)) = hovered.and_then(|index| hover_ring(frame, index as u32)) {
+        ctx.set_global_alpha(1.0);
+        ctx.set_stroke_style_str(accent);
+        ctx.set_line_width(1.5);
+        ctx.begin_path();
+        let _ = ctx.arc(x as f64, y as f64, r as f64, 0.0, std::f64::consts::TAU);
+        ctx.stroke();
+    }
+    let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
 }
 
 /// The fill and ring colours, read from the document once per draw. The panel
@@ -303,6 +370,11 @@ pub fn GraphPanel() -> impl IntoView {
     let stage_w = RwSignal::new(0.0f32);
     let stage_h = RwSignal::new(0.0f32);
     let draws = RwSignal::new(0u32);
+    // The static-layer cache: one detached stage-sized canvas, the key of the
+    // frame it holds, and a counter of real builds (never an empty-frame no-op).
+    let cache_rebuilds = RwSignal::new(0u32);
+    let cache_canvas = StoredValue::new(None::<HtmlCanvasElement>);
+    let cache_key = StoredValue::new(None::<CacheKey>);
     // Every drag paint's effective dpr, for the CDP F proof that the one-time
     // 12 MP -> 3 MP resize never repaints the 12 MP store: the proof asserts
     // this list is all 1s. Accumulated non-reactively (a `StoredValue`, no
@@ -527,9 +599,7 @@ pub fn GraphPanel() -> impl IntoView {
             .unwrap_or_default();
         let mark_of = move |index: u32| {
             let index = index as usize;
-            if hovered == Some(index) {
-                Mark::Hovered
-            } else if chosen == Some(index) {
+            if chosen == Some(index) {
                 Mark::Selected
             } else if pinned_now == Some(index) {
                 Mark::Pinned
@@ -550,7 +620,51 @@ pub fn GraphPanel() -> impl IntoView {
             h,
             dpr: paint_dpr(device_dpr(), interacting),
         };
+        // Colours are read on every paint, in exactly today's position. The shell
+        // has a runtime theme toggle (shell.rs) that re-aliases --text/--accent;
+        // the pair is two key fields, so the first paint after a toggle misses the
+        // cache and rebuilds once instead of blitting the old palette.
         let (fill, accent) = theme_colours();
+        let key = CacheKey {
+            map_version: map_ref.version.clone(),
+            map_nodes: map_ref.nodes.len(),
+            w,
+            h,
+            dpr: view.dpr,
+            scale: t.scale,
+            tx: t.tx,
+            ty: t.ty,
+            filter: filter_now,
+            layer: layer_now,
+            selected: chosen,
+            pinned: pinned_now,
+            fill: fill.clone(),
+            accent: accent.clone(),
+        };
+        // `sized` is evaluated BEFORE `needs_rebuild`: a dpr-1 visible canvas must
+        // never be blitted by a dpr-2 key, so w/h/dpr are guard-only in practice.
+        let sized = canvas.width() == (view.w * view.dpr).round() as u32
+            && canvas.height() == (view.h * view.dpr).round() as u32;
+
+        if !interacting
+            && sized
+            && !needs_rebuild(cache_key.get_value().as_ref(), &key)
+            && let Some(cache) = cache_canvas.get_value()
+        {
+            frame.with_value(|frame| {
+                blit_cache(&ctx2d, &cache, frame);
+                draw_hover_ring(&ctx2d, frame, hovered, &accent);
+            });
+            draws.update(|count| *count += 1);
+            return;
+        }
+
+        // Lazily create the cache; a failed create degrades to the direct draw.
+        if cache_canvas.get_value().is_none()
+            && let Some(created) = cache_element()
+        {
+            cache_canvas.set_value(Some(created));
+        }
         frame.update_value(|frame| {
             frame.build(map_ref, scene_ref, &view, filter_now, layer_now, mark_of);
             // A drag drops the two memory-edge layers; a hover keeps every layer.
@@ -559,13 +673,42 @@ pub fn GraphPanel() -> impl IntoView {
             if interacting {
                 suppress_for_interaction(frame);
             }
+            let usable = frame.w > 0 && frame.h > 0;
             // Only resize the backing store when the effective dpr or the stage
             // changed: assigning width resets the context.
             if canvas.width() != frame.w || canvas.height() != frame.h {
                 canvas.set_width(frame.w);
                 canvas.set_height(frame.h);
             }
-            draw_canvas2d(&ctx2d, frame, &fill, &accent);
+            let cache_ctx = if interacting || !usable {
+                None
+            } else {
+                cache_canvas.get_value().and_then(|cache| {
+                    if cache.width() != frame.w || cache.height() != frame.h {
+                        cache.set_width(frame.w);
+                        cache.set_height(frame.h);
+                    }
+                    canvas_2d(&cache).map(|ctx| (cache, ctx))
+                })
+            };
+            match cache_ctx {
+                Some((cache, ctx)) => {
+                    draw_canvas2d(&ctx, frame, &fill, &accent);
+                    blit_cache(&ctx2d, &cache, frame);
+                    draw_hover_ring(&ctx2d, frame, hovered, &accent);
+                    cache_key.set_value(Some(key.clone()));
+                    cache_rebuilds.update(|count| *count += 1);
+                }
+                None => {
+                    draw_canvas2d(&ctx2d, frame, &fill, &accent);
+                    draw_hover_ring(&ctx2d, frame, hovered, &accent);
+                    // An empty frame (and a failed cache) is not a build: the next
+                    // paint retries, and no 0x0 no-op counts as one.
+                    if !interacting && usable {
+                        cache_key.set_value(None);
+                    }
+                }
+            }
         });
         draws.update(|count| *count += 1);
         // The F proof: log every drag paint's effective dpr. A dpr-2 entry here
@@ -864,6 +1007,8 @@ pub fn GraphPanel() -> impl IntoView {
     // ratio otherwise. The CDP F/F2/F3 probes assert this returns to 2.
     let dpr = move || format!("{}", paint_dpr(device_dpr(), panning.get()));
     let draw_count = move || draws.get().to_string();
+    // The real cache builds; `draws - cache_rebuilds` is the blit count.
+    let cache_rebuild_count = move || cache_rebuilds.get().to_string();
     // The CDP F proof reads the drag paints' effective dprs. Empty until a drag
     // paints; all `1` on correct code (a `2` here would be a 12 MP repaint).
     let paint_dpr_log = move || {
@@ -1153,6 +1298,7 @@ pub fn GraphPanel() -> impl IntoView {
                 data-stage-w=move || stage_width().to_string()
                 data-stage-h=move || stage_height().to_string()
                 data-draws=draw_count
+                data-cache-rebuilds=cache_rebuild_count
                 data-paint-dprs=paint_dpr_log
                 data-drawer-open=move || drawer_open.get().to_string()
             >

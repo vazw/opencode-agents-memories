@@ -9,9 +9,9 @@ use web_ui::graph::{GraphMap, Layer};
 use web_ui::graph_scene::{
     BANDS, CAP, DRAG_THRESHOLD, EdgeVertex, FlatMap, FlatPoint, Frame, Hit, HoverState, MIN_WEDGE,
     Mark, NodeVertex, PICK_RADIUS, PROFILE_R, PROJECT_R, PaintGate, R_IN, R_OUT, R_P, RootVertex,
-    View, ZOOM_STEP, drag_exceeded, edge_line_width, hit_test, hover_for, label_for, pick_frame,
-    pick_root, project, project_root, ring_radius, root_hover_text, suppress_for_interaction,
-    zoom_about, zoom_button,
+    View, ZOOM_STEP, drag_exceeded, edge_line_width, hit_test, hover_for, hover_ring, label_for,
+    pick_frame, pick_root, project, project_root, ring_radius, root_hover_text,
+    suppress_for_interaction, zoom_about, zoom_button,
 };
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -1065,6 +1065,50 @@ fn test_frame_marks_the_state_for_the_ring() {
 fn test_ring_radius_is_fill_plus_gap() {
     assert!(close(ring_radius(8.0), 8.7, 1e-5));
     assert!(close(ring_radius(6.0), 6.9, 1e-5));
+}
+
+#[wasm_bindgen_test]
+fn test_hover_ring_is_the_ring_radius_at_the_node_centre() {
+    let mut frame = Frame::default();
+    frame.nodes.push(NodeVertex {
+        x: 40.0,
+        y: 50.0,
+        r: 2.5,
+        index: 7,
+        mark: Mark::Normal,
+    });
+    let (x, y, r) = hover_ring(&frame, 7).expect("node 7 is in the frame");
+    assert!(
+        close(x, 40.0, 1e-5) && close(y, 50.0, 1e-5),
+        "the ring sits on the node centre: ({x}, {y})"
+    );
+    assert!(
+        close(r, ring_radius(2.5), 1e-5) && !close(r, 2.5, 1e-5),
+        "the ring radius is ring_radius(r), not the fill radius: {r} \
+         (the `node.r` mutant reads 2.5)"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_hover_ring_absent_for_an_unpainted_node() {
+    let mut frame = Frame::default();
+    frame.nodes.push(NodeVertex {
+        x: 1.0,
+        y: 2.0,
+        r: 3.0,
+        index: 0,
+        mark: Mark::Normal,
+    });
+    assert_eq!(
+        hover_ring(&frame, 999),
+        None,
+        "an index the frame never painted is None; a `frame.nodes[index]` mutant panics"
+    );
+    assert_eq!(
+        hover_ring(&frame, 1),
+        None,
+        "a filtered-out node is None; a Some-for-a-missing-index mutant draws a ring on empty canvas"
+    );
 }
 
 #[wasm_bindgen_test]
