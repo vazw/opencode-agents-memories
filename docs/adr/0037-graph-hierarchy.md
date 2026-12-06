@@ -169,3 +169,44 @@ pans by the drift; 30 synchronous moves already coalesce to 1 paint).
   hovering and the batched single-path mark fill (the named next levers).
 - **Verification.** wasm 325 -> 330, `tests/graph_scene.rs` 29 -> 34 (5 new, none deleted);
   CDP `PASS A B C D E F G H I P Q R`; the class census pair unchanged.
+
+## Amendment - zoom buttons and a hover rest (2026-12-06, base 032dc1e)
+
+`.tmp/progress/graph-lag-round2.md` re-measured the interaction build (HEAD `032dc1e`, live
+6,519-6,522 nodes / 17,192-17,210 kNN pairs at dpr 2): a hover repaint cost ~694 ms, and the whole
+cost was Canvas2D rasterisation, not paint JS or `Frame::build`. The root cause was the edge stroke:
+`draw_canvas2d` set `line_width = 1.0` under the `(dpr,0,0,dpr,0,0)` transform, i.e. 2 device px at
+dpr 2, and a 2-px anti-aliased segment is ~12x a 1-px hairline (17,210 segments 355.4 ms vs 30.3 ms;
+full frame 871.4 vs 82.7 ms). This amendment supersedes "the wheel is a zoom input" and "a hover
+paints immediately".
+
+- **Hairline edges.** `edge_line_width(dpr) = 1.0/dpr` (guarded: a non-positive ratio returns 1.0),
+  used by the four edge strokes only. Edges are now one device pixel at any ratio; dpr 1 is unchanged.
+  The accent ring keeps `1.5` CSS px (0-2 rings, the intended visible weight). Measured: CDP case S
+  (6,000 nodes, dpr 2) hover repaint 737.6 -> 114.6 ms; the CDP ceiling is a 200 ms gross-regression
+  tripwire, not a target.
+- **Zoom buttons, no wheel.** `on:wheel` is gone, so the page scrolls and no handler calls
+  `prevent_default`; `wheel_factor` is deleted. Two `type="button"` siblings of the layer toggle
+  (`data-testid="graph-zoom-in"` / `graph-zoom-out`, `aria-label`led, no `class=`) call
+  `zoom_button(view, ZOOM_STEP)` / `zoom_button(view, 1.0 / ZOOM_STEP)`, which is `zoom_about` at the
+  stage centre. A press is independent of the pointer; zooming about a point now needs a pan
+  afterwards. `zoom_about` is untouched, so a future ctrl+wheel-at-cursor is one handler.
+- **Hover rest.** A non-drag move arms a 130 ms rest (`HOVER_REST_MS`) through `defer`, carrying a
+  `StoredValue<u32>` token that every move bumps; a stale timer no-ops, and the newest offer goes
+  through `PaintGate::offer_hover`, so `PaintGate` stays the only paint scheduler. A press, a pointer
+  cancel, a pointer exit and a project-filter change each invalidate the pending rest. The committed
+  hover lags 130 ms; a settled hover still paints exactly once (R2) and the drawer still opens on
+  release (R1, R2b). Every rest read/write is `try_get_value`/`try_update_value`, because the timer can
+  outlive the component and a disposed `StoredValue` aborts on `get_value`.
+- **Verification.** wasm 330 -> 332 (`tests/graph_scene.rs` 34 -> 36: `edge_line_width` at five ratios,
+  `zoom_button` anchor + clamp); `tests/graph.rs` stays 9 (the two `wheel_factor` assertions are gone
+  with the function, both clamp loops stay). CDP cases touched: A (button + inert wheel), G (G1-G4
+  centre law, symmetry, wheel inert), I/4 (centre law after a pan), P7 (five 1.25x clicks = 3.0518x),
+  R2/R2b/R2c (the rest, press cancel, hover-to-empty), R5 (300 ms settle). New case S. Full battery
+  `PASS A B C D E F G H I P Q R S`; the class census pair is unchanged (`sites=254 literal=227
+  const=22 brace=5 residue=0`, `emitted=205 hooks=205`).
+- **Not changed.** `zoom_about`, the drag dpr, the pick radius, the filter `root - 1` mapping, no
+  raster cache. Rejected: `1.5/dpr` on the accent ring (cosmetic); tracking `clear_timeout` (a stale
+  closure is cheaper and cannot write); disabling the buttons at the clamp (the clamp is a no-op).
+  Deferred: the base-raster cache - its earlier "169 ms" was the one-time base BUILD, not a per-frame
+  blit (5-17 ms), so it is a viable measured follow-up, not a rejection.
