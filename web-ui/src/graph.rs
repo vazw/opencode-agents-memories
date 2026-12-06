@@ -904,67 +904,75 @@ pub fn GraphPanel() -> impl IntoView {
         });
         let value = filter.get();
         view! {
-            <label class="graph-filter">
-                <span>"Project"</span>
-                <select
-                    data-testid="graph-project-filter"
-                    prop:value=move || value.map(|index| index.to_string()).unwrap_or_default()
-                    on:change=move |event: leptos::ev::Event| {
-                        let next = event_target_value(&event).parse::<usize>().ok();
-                        filter.set(next);
-                        // A rest armed before the filter change must not commit
-                        // a tooltip for a node the filter now hides.
-                        cancel_rest();
-                        hover.set(None);
-                        let kept = selected.get_untracked().is_some_and(|index| {
-                            map.with_untracked(|payload| {
-                                payload
-                                    .as_ref()
-                                    .is_some_and(|payload| keeps_node(payload, next, index))
-                            })
-                        });
-                        if !kept {
-                            clear_selection();
+            // ponytail: layout-only row. The inline style keeps the class census at
+            // 205 (a `.graph-toolbar` class would need a matching styles.css hook).
+            // `flex-wrap` is untested: no pinned viewport provably overflows this row.
+            <div
+                data-testid="graph-toolbar"
+                style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap"
+            >
+                <label class="graph-filter">
+                    <span>"Project"</span>
+                    <select
+                        data-testid="graph-project-filter"
+                        prop:value=move || value.map(|index| index.to_string()).unwrap_or_default()
+                        on:change=move |event: leptos::ev::Event| {
+                            let next = event_target_value(&event).parse::<usize>().ok();
+                            filter.set(next);
+                            // A rest armed before the filter change must not commit
+                            // a tooltip for a node the filter now hides.
+                            cancel_rest();
+                            hover.set(None);
+                            let kept = selected.get_untracked().is_some_and(|index| {
+                                map.with_untracked(|payload| {
+                                    payload
+                                        .as_ref()
+                                        .is_some_and(|payload| keeps_node(payload, next, index))
+                                })
+                            });
+                            if !kept {
+                                clear_selection();
+                            }
                         }
+                    >
+                        <option value="">"All projects"</option>
+                        {options
+                            .into_iter()
+                            .map(|(index, label)| {
+                                view! { <option value=index.to_string()>{label}</option> }
+                            })
+                            .collect_view()}
+                    </select>
+                </label>
+                <button
+                    type="button"
+                    data-testid="graph-layer-toggle"
+                    on:click=move |_event| {
+                        layer.update(|current| *current = current.toggled());
                     }
                 >
-                    <option value="">"All projects"</option>
-                    {options
-                        .into_iter()
-                        .map(|(index, label)| {
-                            view! { <option value=index.to_string()>{label}</option> }
-                        })
-                        .collect_view()}
-                </select>
-            </label>
-            <button
-                type="button"
-                data-testid="graph-layer-toggle"
-                on:click=move |_event| {
-                    layer.update(|current| *current = current.toggled());
-                }
-            >
-                {move || match layer.get() {
-                    Layer::Knn => "Edges: nearest neighbours",
-                    Layer::Tags => "Edges: shared tags",
-                }}
-            </button>
-            <button
-                type="button"
-                data-testid="graph-zoom-in"
-                aria-label="Zoom in"
-                on:click=move |_event| zoom(ZOOM_STEP)
-            >
-                "+"
-            </button>
-            <button
-                type="button"
-                data-testid="graph-zoom-out"
-                aria-label="Zoom out"
-                on:click=move |_event| zoom(1.0 / ZOOM_STEP)
-            >
-                "-"
-            </button>
+                    {move || match layer.get() {
+                        Layer::Knn => "Edges: nearest neighbours",
+                        Layer::Tags => "Edges: shared tags",
+                    }}
+                </button>
+                <button
+                    type="button"
+                    data-testid="graph-zoom-in"
+                    aria-label="Zoom in"
+                    on:click=move |_event| zoom(ZOOM_STEP)
+                >
+                    "+"
+                </button>
+                <button
+                    type="button"
+                    data-testid="graph-zoom-out"
+                    aria-label="Zoom out"
+                    on:click=move |_event| zoom(1.0 / ZOOM_STEP)
+                >
+                    "-"
+                </button>
+            </div>
         }
     };
 

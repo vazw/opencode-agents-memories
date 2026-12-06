@@ -4,7 +4,8 @@
 // single-canvas contract), E (filter repaint at 6,000 nodes), F (pan frames at
 // 6,000 nodes), G (zoom anchors, resize refits), H (the filter gates the pick),
 // I (unbounded pan, the pick follows, a wheel anchors after a pan) and P (the
-// painted flat disc, P1-P8).
+// painted flat disc, P1-P8); Q, R and S extend the battery, and T checks the
+// filter/zoom row (the four panel controls share one line).
 //
 // Harness: serves the built `web-ui/dist` with serve-dist.mjs and answers every
 // `/api/*` request through CDP `Fetch` interception. The lane is self-contained:
@@ -2256,6 +2257,58 @@ async function caseS(base) {
   }
 }
 
+// T: the four panel controls sit on ONE line. The law is the vertical CENTRE, not
+// the top: `align-items:center` centres a 37.38 px select against 33.19 px buttons,
+// so their tops legitimately differ by 2.09 px while their centres agree.
+// Measured before it asserts, so the RED run prints the stacked spread, never a
+// timeout, and a missing browser is a connection error rather than a pass.
+async function caseT(base) {
+  const page = await openPage(`${base}/graph`);
+  try {
+    await override(page, 1600, 1000, 1);
+    await load(page, base);
+    const row = await page.evaluate(`(() => {
+      const ids = ['graph-project-filter', 'graph-layer-toggle', 'graph-zoom-in', 'graph-zoom-out'];
+      const els = ids.map(id => document.querySelector('[data-testid="' + id + '"]'));
+      const missing = ids.filter((id, i) => !els[i]);
+      if (missing.length) return { missing };
+      const rects = els.map(el => el.getBoundingClientRect());
+      const toolbars = document.querySelectorAll('[data-testid="graph-toolbar"]');
+      const toolbar = toolbars[0] || null;
+      const panel = document.querySelector('[data-testid="graph-panel"]').getBoundingClientRect();
+      return {
+        missing: [],
+        toolbarCount: toolbars.length,
+        tops: rects.map(r => r.top),
+        heights: rects.map(r => r.height),
+        widths: rects.map(r => r.width),
+        inside: toolbar ? els.map(el => toolbar.contains(el)) : null,
+        toolbarRight: toolbar ? toolbar.getBoundingClientRect().right : null,
+        panelRight: panel.right,
+      };
+    })()`);
+    assert.deepEqual(row.missing, [], `T: every control keeps its testid, missing ${JSON.stringify(row.missing)}`);
+    const centres = row.tops.map((top, i) => top + row.heights[i] / 2);
+    const spread = Math.max(...centres) - Math.min(...centres);
+    assert.ok(spread <= 2, `T: the four controls share one line — centre spread ${spread.toFixed(1)} px must be <= 2`);
+    assert.equal(row.toolbarCount, 1, 'T: exactly one [data-testid="graph-toolbar"]');
+    assert.deepEqual(row.inside, [true, true, true, true], 'T: all four controls live inside the toolbar');
+    assert.ok(row.toolbarRight <= row.panelRight + 0.5, `T: the row never overflows the panel, right ${row.toolbarRight} vs ${row.panelRight}`);
+    assert.ok(Math.min(...row.heights) >= 24 && Math.min(...row.widths) >= 24, `T: hit targets stay >= 24x24, heights ${JSON.stringify(row.heights)} widths ${JSON.stringify(row.widths)}`);
+    assert.deepEqual(page.failures, [], 'T: no failed fulfilments');
+    console.log('PASS T', JSON.stringify({
+      spread: Number(spread.toFixed(2)),
+      centres: centres.map(v => Number(v.toFixed(1))),
+      tops: row.tops.map(v => Number(v.toFixed(1))),
+      sizes: row.heights.map((h, i) => [Number(h.toFixed(1)), Number(row.widths[i].toFixed(1))]),
+      toolbarRight: Number(row.toolbarRight.toFixed(1)),
+      panelRight: Number(row.panelRight.toFixed(1)),
+    }));
+  } finally {
+    await page.close();
+  }
+}
+
 // GRAPH_CDP_ONLY: a comma-separated list of case letters. An unrecognised or
 // empty entry exits non-zero, so a typo can neither run nor silently skip the
 // suite. Read once, as a prefix of `node` — never of `cd` (that does not export).
@@ -2273,6 +2326,7 @@ const CASES = [
   ['Q', caseQ],
   ['R', caseR],
   ['S', caseS],
+  ['T', caseT],
 ];
 
 const selectCases = () => {
