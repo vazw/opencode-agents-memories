@@ -26,12 +26,12 @@ use crate::paths::{self, EndpointId};
 use crate::screens::format_created_at;
 use crate::state_block::{BlockKind, StateBlock};
 
-/// The panel's own sentence for the encryption refusal.
+/// The panel's own sentence for the encryption refusal: a diagnosis, the exact
+/// remedy, and what the remedy costs.
 ///
 /// Deliberately not `ApiError`'s Display: the two arms must be tellable apart
 /// from the rendered text alone (`cannot be read` versus `server error 503`).
-pub const VAULT_DISABLED_COPY: &str =
-    "This vault cannot be read: encryption is disabled in this configuration.";
+pub const VAULT_DISABLED_COPY: &str = "This vault cannot be read: database encryption is disabled, so the vault is never created. Set databaseEncryptionEnabled to true in your config; it covers every store, not just the vault, and enabling it migrates existing data with .pre-encrypt backups and no way back.";
 
 /// The documented unwired-port (501) copy.
 pub const VAULT_UNAVAILABLE_COPY: &str = "The vault is not available in this build.";

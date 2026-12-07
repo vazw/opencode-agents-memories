@@ -400,6 +400,8 @@ const cases = {
     assert.ok(block.cls.split(' ').includes('state-error'), 'the 503 answers the panel failed arm: ' + block.cls);
     assert.ok(/cannot be read/i.test(block.text), 'the arm is EncryptionDisabled, not a generic failure: ' + block.text);
     assert.ok(!/server error 503/.test(block.text), 'the arm renders the panel copy, not ApiError Display: ' + block.text);
+    assert.ok(/databaseEncryptionEnabled/.test(block.text), 'the refusal names the config key the reader must set: ' + block.text);
+    assert.ok(/pre-encrypt/.test(block.text), 'the refusal warns about the one-way migration before advising the flip: ' + block.text);
     assert.equal(block.testid, 'vault-state', 'the block carries the panel testid');
     const link = await evaluate(`(()=>{const a=document.querySelector('a.thaw-nav-item[href="/vault"]');return a?{current:a.getAttribute('aria-current')}:null})()`);
     assert.ok(link && link.current === 'page', 'the nav entry exists and is selected: ' + JSON.stringify(link));
