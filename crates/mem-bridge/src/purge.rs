@@ -32,10 +32,10 @@
 //!
 //! # Order and convergence
 //!
-//! The facts leg runs FIRST and the episodic leg second, both under the same
-//! locks. A crash between the batches leaves the episodic objects intact and
-//! the facts gone; a re-run finishes. Per-database atomicity is the strongest
-//! promise across two files.
+//! The facts leg runs FIRST, the episodic leg second and the vault leg third,
+//! all under the same locks. A crash between the batches leaves the later
+//! objects intact and the earlier gone; a re-run finishes. Per-database
+//! atomicity is the strongest promise across three files.
 //!
 //! The episodic leg now SCRUBS the purged contributor's own summary text out
 //! of each milestone instead of deleting the milestone row, so the milestones
@@ -48,11 +48,14 @@
 //! # What is never erased
 //!
 //! The legacy tier-1 `memories` shard, the merged milestone recap with its
-//! embedding (the scrub is text-only), and the vault (W8b has not shipped its
-//! erasure leg). Every success line carries a mandatory, non-empty
-//! `not_erased` array naming all three tiers with `erased: Yes|No|Unknown` —
-//! only the vault answers `Unknown` — so `purge.completed` is never readable
-//! as a complete erasure.
+//! embedding (the scrub is text-only), and the vault's residuals (ADR-0012
+//! D-14: deleting rows is logical deletion, encrypted page images and the WAL
+//! may retain ciphertext, and key-holder recovery is W8c's). Every success line
+//! carries a mandatory, non-empty `not_erased` array naming all three tiers
+//! with `erased: Yes|No` — no tier answers `Unknown` since W8b — so
+//! `purge.completed` is never readable as a complete erasure. The per-run vault
+//! facts (addressed scopes, counts, unaddressed scopes) live in
+//! [`VaultPurgeReport`].
 //!
 //! # Exit codes
 //!
@@ -67,8 +70,11 @@ use mem_facts::purge::FactsPurgeReport;
 use mem_facts::store::FactsStore;
 use mem_store::config::StoreConfig;
 use mem_store::platform::{ProcessProbe, SystemProcessProbe};
+use mem_vault::{VaultEraseOutcome, VaultStore};
 
 use crate::engine::structured_stderr;
+use crate::scope_resolver::ProjectScopeResolver;
+use crate::vault_source_ref::{VaultSourceKind, purge_source_ref};
 
 /// The operation-lock label the purge uses.
 pub const PURGE_OPERATION: &str = "episodic-purge";
@@ -82,6 +88,10 @@ pub struct PurgeRequest {
     pub session_id: String,
     /// Agent scope (required: the triple is the key).
     pub agent_id: String,
+    /// Additional vault scopes (16 lowercase hex) to erase in addition to the
+    /// derived default. Empty for a plain purge; the derived scope is always
+    /// addressed (ADR-0012 D-15).
+    pub vault_scopes: Vec<String>,
 }
 
 impl PurgeRequest {
@@ -113,15 +123,18 @@ impl FactsLeg {
 
 /// Whether a purge erased a named tier's content.
 ///
-/// ADR-0019 D-19-9: `Unknown` is scoped to the vault tier; no other tier ever
-/// answers it — `Unknown` where the answer is a known `No` would be a new lie.
+/// ADR-0019 D-19-9 scoped `Unknown` to the vault tier; W8b removed its
+/// producer, and no other tier ever answers it — `Unknown` where the answer is
+/// a known `No` would be a new lie. The variant stays because it is public wire
+/// vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Erased {
     /// The tier's content for this request is gone.
     Yes,
     /// The tier's content survives (a named residual).
     No,
-    /// The tool cannot establish the answer. Vault only, until W8b.
+    /// The tool cannot establish the answer. No producer since W8b; a future
+    /// genuinely-unestablishable case must not reuse it for a known answer.
     Unknown,
 }
 
@@ -136,12 +149,71 @@ impl Erased {
     }
 }
 
+/// Whether the vault leg ran, or was skipped because no store was supplied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VaultLeg {
+    /// The vault store was supplied and the leg addressed at least the derived
+    /// scope.
+    Ran,
+    /// No vault store was supplied (and no addressed scope is present).
+    #[default]
+    SkippedNoStore,
+}
+
+impl VaultLeg {
+    /// The CLI/JSON string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::SkippedNoStore => "skipped_no_store",
+        }
+    }
+}
+
+/// What one addressed vault scope erased (ADR-0012 D-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultScopeCounts {
+    /// The 16-hex scope hash.
+    pub scope: String,
+    /// Rows matching the session ref before the delete.
+    pub matched: i64,
+    /// Rows the delete removed.
+    pub erased: i64,
+    /// Rows still matching after the delete (always `0` on a successful run).
+    pub remaining: i64,
+}
+
+/// The per-run vault facts (ADR-0012 D-13, D-15, D-16).
+///
+/// Scopes and counts only: never a `source_ref`, never a path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultPurgeReport {
+    /// The scopes this run addressed and erased (derived first, then overrides).
+    pub addressed: Vec<VaultScopeCounts>,
+    /// Every scope present under `{root}/vault/` at leg time.
+    pub enumerated: Vec<String>,
+    /// Present scopes the run did not address; reported, never erased or
+    /// opened.
+    pub unaddressed: Vec<String>,
+    /// Addressed scopes whose database was absent (only the derived default
+    /// can appear here; an override that does not resolve is a refusal).
+    pub skipped_no_database: Vec<String>,
+}
+
+impl VaultPurgeReport {
+    /// Whether this leg erased zero rows.
+    pub fn is_empty(&self) -> bool {
+        self.addressed.iter().all(|counts| counts.erased == 0)
+    }
+}
+
 /// One tier a purge deliberately did NOT erase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotErasedTier {
     /// The tier name.
     pub tier: &'static str,
-    /// Whether that tier's content was erased by this report's run.
+    /// The tier class this report declares; per-run counts live in
+    /// [`VaultPurgeReport`], never here (the fields are `&'static str`).
     pub erased: Erased,
     /// Why it survives, and when it is in scope.
     pub reason: &'static str,
@@ -151,9 +223,11 @@ pub struct NotErasedTier {
 ///
 /// A survivor the report does not name is the same lie one level up: the
 /// contributor scrub keeps the milestone row, its merged summary and its
-/// embedding, and W8a's feeder writes the vault while W8b owns its erasure
-/// leg, so all three tiers are named — the vault answering `Unknown` rather
-/// than being left out.
+/// embedding, and the vault's residuals survive a successful purge, so all
+/// three tiers are named. Since W8b the vault row answers `No`: the class is
+/// "not wholly erased", because `manual:` rows have no referent (D-16),
+/// unaddressed scopes are visible but not this run's to judge (D-15), and
+/// D-14's ciphertext-page/WAL and key-holder residuals survive by decision.
 pub const NOT_ERASED: [NotErasedTier; 3] = [
     NotErasedTier {
         tier: "memories-shard",
@@ -167,13 +241,13 @@ pub const NOT_ERASED: [NotErasedTier; 3] = [
     },
     NotErasedTier {
         tier: "vault",
-        erased: Erased::Unknown,
-        reason: "W8a writes vault rows; the W8b purge leg is not shipped, so a purge leaves this tier's rows in place",
+        erased: Erased::No,
+        reason: "a purge erases rows only (logical deletion): encrypted page images and the WAL may retain ciphertext until the engine checkpoints, and a key holder can recover them until W8c destroys a key generation; manual: rows and scopes this run did not address survive",
     },
 ];
 
 /// What one purge did, plus what it deliberately left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PurgeReport {
     /// The episodic leg's counts.
     pub episodic: EpisodicPurgeReport,
@@ -181,18 +255,22 @@ pub struct PurgeReport {
     pub facts: FactsPurgeReport,
     /// Whether the facts leg ran.
     pub facts_leg: FactsLeg,
+    /// The vault leg's per-run facts.
+    pub vault: VaultPurgeReport,
+    /// Whether the vault leg ran.
+    pub vault_leg: VaultLeg,
 }
 
 impl PurgeReport {
     /// Whether every leg erased zero rows.
     pub fn is_empty(&self) -> bool {
-        self.episodic.is_empty() && self.facts.is_empty()
+        self.episodic.is_empty() && self.facts.is_empty() && self.vault.is_empty()
     }
 
-    /// The tiers this purge did NOT erase (always the three named entries —
-    /// the shard, the merged milestone recap and the vault, the last answering
-    /// [`Erased::Unknown`] until W8b — so a success is never a
-    /// complete-erasure claim).
+    /// The tiers this purge did NOT wholly erase (always the three named
+    /// entries — the shard, the merged milestone recap and the vault, the last
+    /// answering [`Erased::No`] for D-14's residuals; per-run vault counts live
+    /// in [`Self::vault`] — so a success is never a complete-erasure claim).
     pub fn not_erased(&self) -> &'static [NotErasedTier] {
         &NOT_ERASED
     }
@@ -203,6 +281,9 @@ impl PurgeReport {
 pub enum PurgeError {
     /// The scope failed validation (exit 64).
     InvalidScope(EpisodicError),
+    /// A vault scope failed validation: not exactly 16 lowercase hex
+    /// (exit 64). Fixed message; the rejected string is never echoed.
+    InvalidVaultScope,
     /// Another consolidation/purge holds the locks (exit 75).
     Busy,
     /// A store, IO or same-root-contract failure (exit 74).
@@ -213,6 +294,8 @@ impl std::fmt::Display for PurgeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidScope(error) => write!(formatter, "{error}"),
+            Self::InvalidVaultScope => formatter
+                .write_str("invalid vault scope: expected exactly 16 lowercase hex characters"),
             Self::Busy => formatter.write_str(
                 "another consolidation or purge, or a live engine, holds this storage root",
             ),
@@ -222,6 +305,21 @@ impl std::fmt::Display for PurgeError {
 }
 
 impl std::error::Error for PurgeError {}
+
+/// Validates every named vault scope (ADR-0012 D-15).
+///
+/// Pure and synchronous on purpose: the CLI calls it before any config load,
+/// runtime or store, and the orchestrator reuses it pre-lock. No I/O, no async.
+pub fn validate_vault_scopes(scopes: &[String]) -> Result<(), PurgeError> {
+    if scopes
+        .iter()
+        .all(|scope| mem_vault::scopes::is_valid_scope(scope))
+    {
+        Ok(())
+    } else {
+        Err(PurgeError::InvalidVaultScope)
+    }
+}
 
 /// Erases one scope under the consolidator's locks.
 ///
@@ -238,17 +336,21 @@ impl std::error::Error for PurgeError {}
 pub async fn purge_session(
     store: &EpisodicStore,
     facts: Option<&FactsStore>,
+    vault: Option<&VaultStore>,
+    resolver: &dyn ProjectScopeResolver,
     request: &PurgeRequest,
 ) -> Result<PurgeReport, PurgeError> {
-    purge_session_observed(store, facts, request, &|_| {}).await
+    purge_session_observed(store, facts, vault, resolver, request, &|_| {}).await
 }
 
 /// The test/diagnostic seam: records each executed leg in order
-/// (`"facts"`, then `"episodic"`).
+/// (`"facts"`, then `"episodic"`, then `"vault"`).
 #[doc(hidden)]
 pub async fn purge_session_observed(
     store: &EpisodicStore,
     facts: Option<&FactsStore>,
+    vault: Option<&VaultStore>,
+    resolver: &dyn ProjectScopeResolver,
     request: &PurgeRequest,
     on_leg: &dyn Fn(&'static str),
 ) -> Result<PurgeReport, PurgeError> {
@@ -271,6 +373,60 @@ pub async fn purge_session_observed(
         )));
     }
 
+    // 1c. The vault block, PRE-LOCK and pre-delete (ADR-0012 D-13, D-15).
+    // Every refusal here returns before a lock is taken and before any row is
+    // deleted, so a refused purge erases nothing.
+    if let Some(vault) = vault
+        && vault.storage_path() != store.storage_path()
+    {
+        return Err(PurgeError::Failed(format!(
+            "purge_session requires vault.storage_path() == store.storage_path() \
+             (the same storage root): vault={} store={}",
+            vault.storage_path().display(),
+            store.storage_path().display()
+        )));
+    }
+    validate_vault_scopes(&request.vault_scopes)?;
+    let derived_scope = match resolver.resolve(&request.project_id) {
+        Ok(resolved) => resolved.scope_hash,
+        Err(error) => return Err(PurgeError::Failed(error.to_string())),
+    };
+    // The override list is additive (Decision 3): the derived scope is always
+    // addressed. A named scope that does not resolve, or has no key material,
+    // is a refusal — never a report field.
+    for scope in &request.vault_scopes {
+        let present = mem_vault::scopes::scope_present(store.storage_path(), scope)
+            .map_err(|error| PurgeError::Failed(error.to_string()))?;
+        if !present {
+            return Err(PurgeError::Failed(format!(
+                "vault scope override {scope} does not resolve"
+            )));
+        }
+        let key_present = mem_vault::scopes::scope_key_present(store.storage_path(), scope)
+            .map_err(|error| PurgeError::Failed(error.to_string()))?;
+        if !key_present {
+            return Err(PurgeError::Failed(format!(
+                "vault scope override {scope} has no key material"
+            )));
+        }
+    }
+    // A caller who supplies no store while an addressed scope is present would
+    // report an erasure that skips the vault tier: refuse.
+    if vault.is_none() {
+        let mut addressed = vec![derived_scope.clone()];
+        addressed.extend(request.vault_scopes.iter().cloned());
+        for scope in &addressed {
+            let present = mem_vault::scopes::scope_present(store.storage_path(), scope)
+                .map_err(|error| PurgeError::Failed(error.to_string()))?;
+            if present {
+                return Err(PurgeError::Failed(format!(
+                    "purge_session was given no VaultStore while the same storage root holds \
+                     vault scope {scope}: refusing to report an erasure that skips the vault tier"
+                )));
+            }
+        }
+    }
+
     // 2. Both locks, in the consolidator's order, before the pre-scan.
     let Some(_gate) = mem_episodic::gate::try_acquire(store.storage_path()) else {
         return Err(PurgeError::Busy);
@@ -290,7 +446,7 @@ pub async fn purge_session_observed(
         Err(error) => return Err(PurgeError::Failed(error.to_string())),
     };
 
-    let result = erase_locked(store, facts, &scope, on_leg).await;
+    let result = erase_locked(store, facts, vault, &scope, &derived_scope, request, on_leg).await;
     lock.release();
     result
 }
@@ -298,10 +454,13 @@ pub async fn purge_session_observed(
 async fn erase_locked(
     store: &EpisodicStore,
     facts: Option<&FactsStore>,
+    vault: Option<&VaultStore>,
     scope: &SessionScope,
+    derived_scope: &str,
+    request: &PurgeRequest,
     on_leg: &dyn Fn(&'static str),
 ) -> Result<PurgeReport, PurgeError> {
-    // 3. Facts FIRST, then episodic (both under both locks).
+    // 3. Facts FIRST, then episodic, then the vault (all under both locks).
     //
     // M22 decides the facts leg HERE, under both locks: a database that a
     // consolidation created after the caller asked for the purge is still
@@ -345,10 +504,94 @@ async fn erase_locked(
         .await
         .map_err(|error| PurgeError::Failed(error.to_string()))?;
 
+    // 4. The vault leg (ADR-0012 D-13, D-16). The predicate comes from
+    // `purge_source_ref` ONLY, built from the RAW request fields — the feeder
+    // writes the untrimmed `session:{project}:{session}:{agent}` string.
+    on_leg("vault");
+    let (vault_report, vault_leg) = match vault {
+        Some(vault) => {
+            let reference = match purge_source_ref(
+                VaultSourceKind::Session,
+                &format!(
+                    "{}:{}:{}",
+                    request.project_id, request.session_id, request.agent_id
+                ),
+            ) {
+                Some(reference) => reference,
+                None => {
+                    return Err(PurgeError::Failed(
+                        "the session ref kind is not erasable".to_string(),
+                    ));
+                }
+            };
+            let enumerated = mem_vault::scopes::enumerate_scopes(store.storage_path())
+                .map_err(|error| PurgeError::Failed(error.to_string()))?;
+            let mut addressed_scopes = vec![derived_scope.to_string()];
+            for scope in &request.vault_scopes {
+                if !addressed_scopes.iter().any(|addressed| addressed == scope) {
+                    addressed_scopes.push(scope.clone());
+                }
+            }
+            let mut addressed = Vec::new();
+            let mut skipped_no_database = Vec::new();
+            for scope in &addressed_scopes {
+                let outcome = vault
+                    .erase(scope, &reference)
+                    .await
+                    .map_err(|error| PurgeError::Failed(error.to_string()))?;
+                match outcome {
+                    VaultEraseOutcome::SkippedNoDatabase => {
+                        if scope == derived_scope {
+                            skipped_no_database.push(scope.clone());
+                        } else {
+                            // Defence in depth: the override was present
+                            // pre-lock, so an absent database now is a failure,
+                            // never a silent report field.
+                            return Err(PurgeError::Failed(format!(
+                                "vault scope override {scope} does not resolve"
+                            )));
+                        }
+                    }
+                    VaultEraseOutcome::Ran(counts) => {
+                        if counts.remaining > 0 {
+                            return Err(PurgeError::Failed(format!(
+                                "vault scope {scope} still holds {} row(s) after the purge",
+                                counts.remaining
+                            )));
+                        }
+                        addressed.push(VaultScopeCounts {
+                            scope: scope.clone(),
+                            matched: counts.matched,
+                            erased: counts.erased,
+                            remaining: counts.remaining,
+                        });
+                    }
+                }
+            }
+            let unaddressed: Vec<String> = enumerated
+                .iter()
+                .filter(|scope| !addressed_scopes.iter().any(|addressed| &addressed == scope))
+                .cloned()
+                .collect();
+            (
+                VaultPurgeReport {
+                    addressed,
+                    enumerated,
+                    unaddressed,
+                    skipped_no_database,
+                },
+                VaultLeg::Ran,
+            )
+        }
+        None => (VaultPurgeReport::default(), VaultLeg::SkippedNoStore),
+    };
+
     Ok(PurgeReport {
         episodic,
         facts: facts_report,
         facts_leg,
+        vault: vault_report,
+        vault_leg,
     })
 }
 
@@ -379,6 +622,12 @@ pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &Pur
         );
         return 64;
     }
+    // The vault scopes are validated again inside `purge_session` (pre-lock),
+    // and `src/main.rs` validates them even earlier — synchronously, before
+    // this `run` is reached — so a CLI invocation never opens the episodic
+    // store on an invalid override. A caller that reaches `run` directly still
+    // gets exit 64 from the match arm below; that arm runs after the episodic
+    // store is opened, which is why the sync call lives in `main.rs`.
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -417,8 +666,24 @@ pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &Pur
         // constructed (it touches no disk until `ready`) and the existence
         // probe decides the leg INSIDE the locked region, where no
         // consolidation can create the file behind the purge's back.
-        let facts_store = FactsStore::new(store_config);
-        purge_session(&store, Some(&facts_store), request).await
+        let facts_store = FactsStore::new(store_config.clone());
+        // The vault store is constructed from the same config; it touches no
+        // disk until a scope is erased, and the scopes a request addresses are
+        // decided pre-lock in `purge_session`.
+        let vault_store = VaultStore::new(store_config);
+        let resolver = crate::composition::EnvResolver {
+            container_tag_prefix: config.container_tag_prefix.clone(),
+            user_email_override: config.user_email_override.clone(),
+            user_name_override: config.user_name_override.clone(),
+        };
+        purge_session(
+            &store,
+            Some(&facts_store),
+            Some(&vault_store),
+            &resolver,
+            request,
+        )
+        .await
     });
 
     match outcome {
@@ -426,7 +691,7 @@ pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &Pur
             print_completed(request, &report);
             0
         }
-        Err(PurgeError::InvalidScope(_)) => {
+        Err(PurgeError::InvalidScope(_)) | Err(PurgeError::InvalidVaultScope) => {
             structured_stderr(
                 "purge.invalid_scope",
                 "error",
@@ -460,7 +725,8 @@ pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &Pur
 }
 
 /// Prints EXACTLY one stdout line on success: counts plus `not_erased`,
-/// never content and never paths.
+/// never content and never paths. The vault block carries scope hashes and
+/// counts only — never a `source_ref`, never a path.
 fn print_completed(request: &PurgeRequest, report: &PurgeReport) {
     let not_erased: Vec<serde_json::Value> = report
         .not_erased()
@@ -472,6 +738,12 @@ fn print_completed(request: &PurgeRequest, report: &PurgeReport) {
                 "reason": entry.reason,
             })
         })
+        .collect();
+    let vault_addressed: Vec<serde_json::Value> = report
+        .vault
+        .addressed
+        .iter()
+        .map(|counts| serde_json::json!([counts.scope, counts.matched, counts.erased]))
         .collect();
     let line = serde_json::json!({
         "event": "purge.completed",
@@ -489,6 +761,13 @@ fn print_completed(request: &PurgeRequest, report: &PurgeReport) {
             "fact_sources": report.facts.fact_sources,
         },
         "facts_leg": report.facts_leg.as_str(),
+        "vault_leg": report.vault_leg.as_str(),
+        "vault": {
+            "addressed": vault_addressed,
+            "enumerated": report.vault.enumerated,
+            "unaddressed": report.vault.unaddressed,
+            "skipped_no_database": report.vault.skipped_no_database,
+        },
         "not_erased": not_erased,
     });
     println!("{line}");

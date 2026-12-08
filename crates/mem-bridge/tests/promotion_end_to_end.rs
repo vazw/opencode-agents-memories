@@ -16,6 +16,11 @@ use mem_episodic::record::AgentSession;
 use mem_facts::store::FactsStore;
 use mem_store::db::query_one;
 
+/// The deterministic project-scope resolver these e2e tests use.
+fn resolver() -> common::FixedScopeResolver {
+    common::FixedScopeResolver::default()
+}
+
 fn facts_store(dir: &TestDir) -> Arc<FactsStore> {
     Arc::new(FactsStore::new(dir.store_config()))
 }
@@ -534,6 +539,7 @@ impl E2e {
             project_id: E2E_PROJECT.to_string(),
             session_id: session.to_string(),
             agent_id: agent.to_string(),
+            vault_scopes: Vec::new(),
         }
     }
 }
@@ -825,6 +831,8 @@ async fn test_purge_after_the_full_pipeline_erases_the_session_and_its_facts() {
     let report = mem_bridge::purge::purge_session(
         &e2e.store,
         Some(&e2e.facts),
+        None,
+        &resolver(),
         &e2e.purge_request("session-e2e", E2E_AGENT),
     )
     .await
@@ -914,6 +922,8 @@ async fn test_purged_milestone_summary_is_only_restorable_by_explicit_recapture(
     mem_bridge::purge::purge_session(
         &e2e.store,
         Some(&e2e.facts),
+        None,
+        &resolver(),
         &e2e.purge_request("session-a", E2E_AGENT),
     )
     .await
@@ -996,6 +1006,8 @@ async fn test_capture_after_a_purge_resurrects_and_a_second_purge_erases_again()
     let first = mem_bridge::purge::purge_session(
         &e2e.store,
         Some(&e2e.facts),
+        None,
+        &resolver(),
         &e2e.purge_request("session-r", E2E_AGENT),
     )
     .await
@@ -1026,6 +1038,8 @@ async fn test_capture_after_a_purge_resurrects_and_a_second_purge_erases_again()
     let second = mem_bridge::purge::purge_session(
         &e2e.store,
         Some(&e2e.facts),
+        None,
+        &resolver(),
         &e2e.purge_request("session-r", E2E_AGENT),
     )
     .await

@@ -62,13 +62,23 @@
 //! # Deferred machine-checkable detectors
 //!
 //! Code fences, config patterns, secret-reference lines, embedded-secret
-//! tokens in prose, and whole-candidate secret-shape detection are deferred
-//! until the vault has an erasure path. Trigger: landing of the purge erasure
-//! leg (`PurgeRequest.vault_scopes` / `VaultLeg` / `VaultPurgeReport`) in
-//! W8b — until then a false-positive promotion into an immutable tier cannot
-//! be undone. Additional reason: `mem-ai` has no free-text secret detector
-//! (`validate_secret_shape` validates a value already asserted to be a
+//! tokens in prose, and whole-candidate secret-shape detection were deferred
+//! until the vault had an erasure path. That trigger landed in W8b
+//! (`PurgeRequest.vault_scopes` / `VaultLeg` / `VaultPurgeReport` and
+//! `VaultStore::erase`): the detectors above may now be wired, but they remain
+//! out of scope here — a false-positive promotion into an immutable tier is no
+//! longer permanent. Additional reason: `mem-ai` has no free-text secret
+//! detector (`validate_secret_shape` validates a value already asserted to be a
 //! secret; it never scans prose).
+//!
+//! # D-18 residual: a late feeder `put` can resurrect an erased ref
+//!
+//! No feeder lock exists until W8c. A `put` that lands after the purge's
+//! read-back can therefore resurrect a `source_ref` the purge already
+//! reported erased: the erase leg proves the delete in the database it
+//! opened, not that a later writer cannot undo it (ADR-0012 D-18). W8c's
+//! per-scope lock makes the purge and the feeder mutually exclusive, and the
+//! feeder's lock check lands with it.
 //!
 //! # Error handling
 //!

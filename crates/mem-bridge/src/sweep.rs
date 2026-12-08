@@ -19,9 +19,9 @@
 //!
 //! The vault, the host transcript, logs, exports, media, `facts.db` and the
 //! memories shards are outside the sweep by construction; `not_erased` names
-//! the three tiers that survive a purge — each with `erased: Yes|No|Unknown`,
-//! the vault answering `Unknown` until W8b — so the report is never readable
-//! as a complete erasure.
+//! the three tiers that survive a purge — each with `erased: Yes|No`, the vault
+//! answering `No` since W8b (rows are deleted, D-14's residuals survive) — so
+//! the report is never readable as a complete erasure.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -466,11 +466,23 @@ mod tests {
         assert_eq!(rows[0]["erased"], "No");
         assert_eq!(rows[1]["erased"], "No");
         assert_eq!(rows[2]["tier"], "vault");
-        assert_eq!(rows[2]["erased"], "Unknown");
+        assert_eq!(
+            rows[2]["erased"], "No",
+            "W8b: the leg exists, so the answer is known"
+        );
+        let reason = rows[2]["reason"]
+            .as_str()
+            .expect("the vault reason is a string");
+        for token in ["WAL", "key holder", "W8c", "manual:"] {
+            assert!(
+                reason.contains(token),
+                "the vault reason names {token}: {reason}"
+            );
+        }
         assert_eq!(
             rows.iter().filter(|row| row["erased"] == "Unknown").count(),
-            1,
-            "no other tier answers Unknown"
+            0,
+            "W8b leaves no tier answering Unknown"
         );
     }
 }

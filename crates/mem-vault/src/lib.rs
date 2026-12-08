@@ -9,7 +9,7 @@
 //! `VaultEntry` carries no `content_hash` field — the store derives the
 //! identity from its own cached `KeyHex` (ADR-0012 D-6) — so a caller can
 //! never name, forge or pre-compute an id. Rekey and `recover_rekey` are
-//! **W8c**; the purge erasure leg and `VaultStore::erase` stay in **W8b**.
+//! **W8c**; the purge erasure leg and `VaultStore::erase` shipped in **W8b**.
 //! The structural invariant is enforced by the compile-fail doctest on
 //! `VaultEntry` (AC-1)
 //! and the lexical tripwire in `tests/no_write_path.rs` (AC-7).
@@ -36,20 +36,21 @@
 //!   heading, `docs/adr/0012-vault-key-custody.md:388`); this crate ships no
 //!   rotation API and nothing here may be read as a second rotation design.
 //! - **D-11** — the purge erasure path ships in **W8b** (D-13 … D-16). W8a
-//!   shipped the writer without it, so the obligation is no longer "the wave
-//!   that adds the writer" — that wave has passed — and the gap is live.
+//!   shipped the writer without it; W8b ships the leg (`VaultStore::erase`,
+//!   the scope plan and the catalogue), so the gap is closed and only W8c's
+//!   key-generation destruction remains.
 //!
 //! # Purge
 //!
 //! W8a's feeder writes vault content, so `purge.completed`'s `not_erased` names
-//! this tier explicitly and answers `erased: "Unknown"` (ADR-0019 D-19-9): the
-//! report says the vault was not established erased, rather than leaving the
-//! tier out or claiming `No`. `Unknown` stays until W8b ships the leg (D-11,
-//! D-13 … D-16, D-18); only then do `Yes` and `No` become reachable, and what
-//! `Yes` is worth changes at W8c (key-generation destruction). No erasure path
-//! exists yet, so a purge today leaves this tier's bytes in place and says so;
-//! `mem-bridge`'s purge is proved unable to touch these directories only
-//! because that path does not exist — the residual, not a guarantee.
+//! this tier explicitly, and since W8b it answers `erased: "No"`. `Yes` is not
+//! reachable: a purge erases rows only (logical deletion), so D-14's residuals
+//! survive — encrypted page images and the WAL may retain ciphertext until the
+//! engine checkpoints, a key holder can recover them until W8c destroys a key
+//! generation, and `manual:` rows plus scopes a run did not address are left in
+//! place. Per-run facts (addressed scopes, counts, unaddressed scopes) ride in
+//! `VaultPurgeReport`; the standing row declares only the class. `Yes` becomes
+//! reachable only when W8c ships key destruction.
 //!
 //! # Identity drift (accepted, documented, not mitigated)
 //!
@@ -71,7 +72,7 @@
 //! `content_hash` field — the store derives the identity from its own cached
 //! `KeyHex` (ADR-0012 D-6) — so a caller can never name, forge or
 //! pre-compute an id. Rekey and `recover_rekey` are **W8c**; the purge
-//! erasure leg and `VaultStore::erase` stay in **W8b**.
+//! erasure leg and `VaultStore::erase` shipped in **W8b**.
 
 use std::path::PathBuf;
 
@@ -81,13 +82,14 @@ pub const CRATE_NAME: &str = "mem-vault";
 pub mod entry;
 pub mod hmac;
 pub mod schema;
+pub mod scopes;
 pub mod store;
 
 pub(crate) mod ids;
 pub(crate) mod key;
 
 pub use entry::{VaultCursor, VaultEntry, VaultListRow, VaultPage, VaultRecord};
-pub use store::VaultStore;
+pub use store::{VaultEraseOutcome, VaultEraseReport, VaultStore};
 
 /// The vault-tier error surface.
 ///

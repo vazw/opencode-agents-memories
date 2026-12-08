@@ -172,7 +172,14 @@ fn request() -> mem_bridge::purge::PurgeRequest {
         project_id: PROJECT.to_string(),
         session_id: SESSION.to_string(),
         agent_id: AGENT.to_string(),
+        vault_scopes: Vec::new(),
     }
+}
+
+/// The deterministic project-scope resolver these orchestration tests use:
+/// any project id resolves to the fixed 16-hex scope `0123456789abcdef`.
+fn resolver() -> common::FixedScopeResolver {
+    common::FixedScopeResolver::default()
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +193,8 @@ async fn test_purge_report_merges_the_two_stores() {
     let report = mem_bridge::purge::purge_session_observed(
         &seeded.store,
         seeded.facts.as_deref(),
+        None,
+        &resolver(),
         &request(),
         &|leg| events.lock().expect("events").push(leg),
     )
@@ -201,9 +210,13 @@ async fn test_purge_report_merges_the_two_stores() {
     assert_eq!(report.facts.fact_sources, 1);
     assert_eq!(report.facts_leg, mem_bridge::purge::FactsLeg::Ran);
     assert_eq!(
+        report.vault_leg,
+        mem_bridge::purge::VaultLeg::SkippedNoStore
+    );
+    assert_eq!(
         events.lock().expect("events").clone(),
-        vec!["facts", "episodic"],
-        "the facts leg runs before the episodic leg"
+        vec!["facts", "episodic", "vault"],
+        "facts, then episodic, then the vault leg"
     );
 
     // The stores are really empty.
@@ -257,9 +270,15 @@ async fn test_purge_keeps_a_fact_sourced_only_by_a_surviving_milestone() {
         .await
         .expect("insert milestone-sourced fact");
 
-    let report = mem_bridge::purge::purge_session(&seeded.store, Some(&facts), &request())
-        .await
-        .expect("purge");
+    let report = mem_bridge::purge::purge_session(
+        &seeded.store,
+        Some(&facts),
+        None,
+        &resolver(),
+        &request(),
+    )
+    .await
+    .expect("purge");
     assert_eq!(
         report.facts.facts, 0,
         "a fact sourced only through the surviving milestone is kept"
@@ -314,9 +333,16 @@ async fn test_purge_report_always_names_the_surviving_tier() {
     assert_eq!(not_erased[2].tier, "vault");
     assert_eq!(
         not_erased[2].erased,
-        Erased::Unknown,
-        "D-19-9: named, pending W8b"
+        Erased::No,
+        "W8b: the leg exists, so the answer is known; D-14's residuals are named"
     );
+    let vault_reason = not_erased[2].reason;
+    for token in ["WAL", "key holder", "W8c", "manual:"] {
+        assert!(
+            vault_reason.contains(token),
+            "the vault reason names {token}: {vault_reason}"
+        );
+    }
     assert!(
         not_erased.iter().all(|entry| !entry.reason.is_empty()),
         "every reason is non-empty"
@@ -326,12 +352,12 @@ async fn test_purge_report_always_names_the_surviving_tier() {
             .iter()
             .filter(|entry| entry.erased == Erased::Unknown)
             .count(),
-        1,
-        "D-19-9 last clause: no other tier answers Unknown"
+        0,
+        "W8b leaves no tier answering Unknown"
     );
     assert!(
         !not_erased.iter().any(|entry| entry.erased == Erased::Yes),
-        "nothing can establish Yes before W8b"
+        "nothing can establish Yes before W8c"
     );
     assert_eq!(
         NOT_ERASED.as_slice(),
@@ -341,9 +367,10 @@ async fn test_purge_report_always_names_the_surviving_tier() {
 
     // And a real purge's accessor reports the same thing.
     let seeded = seed(TestDir::new("w71-purge-not-erased"), false).await;
-    let report = mem_bridge::purge::purge_session(&seeded.store, None, &request())
-        .await
-        .expect("purge");
+    let report =
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+            .await
+            .expect("purge");
     assert_eq!(report.not_erased(), NOT_ERASED.as_slice());
 }
 
@@ -356,9 +383,15 @@ async fn test_purge_skips_the_facts_leg_when_there_is_no_facts_db() {
     // The store is passed unconditionally (the CLI always does): the leg is
     // decided by the locked existence probe, not by the caller.
     let unopened = FactsStore::new(store_config(&seeded.dir));
-    let report = mem_bridge::purge::purge_session(&seeded.store, Some(&unopened), &request())
-        .await
-        .expect("purge");
+    let report = mem_bridge::purge::purge_session(
+        &seeded.store,
+        Some(&unopened),
+        None,
+        &resolver(),
+        &request(),
+    )
+    .await
+    .expect("purge");
     assert_eq!(
         report.facts_leg,
         mem_bridge::purge::FactsLeg::SkippedNoDatabase
@@ -381,9 +414,10 @@ async fn test_purge_skips_the_facts_leg_when_there_is_no_facts_db() {
     facts.ready().await.expect("create an empty facts.db");
     assert!(dir.path().join("facts.db").exists());
     let store = episodic_store(&dir).await;
-    let report = mem_bridge::purge::purge_session(&store, Some(&facts), &request())
-        .await
-        .expect("purge");
+    let report =
+        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request())
+            .await
+            .expect("purge");
     assert_eq!(report.facts_leg, mem_bridge::purge::FactsLeg::Ran);
     assert!(report.facts.is_empty());
 }
@@ -407,17 +441,19 @@ async fn test_interrupted_purge_converges_on_retry() {
     assert_eq!(first_facts.facts, 1);
 
     // The full orchestrator finishes: episodic counts, facts zeros.
-    let report = mem_bridge::purge::purge_session(&seeded.store, Some(facts), &request())
-        .await
-        .expect("full purge");
+    let report =
+        mem_bridge::purge::purge_session(&seeded.store, Some(facts), None, &resolver(), &request())
+            .await
+            .expect("full purge");
     assert_eq!(report.episodic.raw_context, 1);
     assert_eq!(report.episodic.milestones_scrubbed, 1);
     assert!(report.facts.is_empty(), "the facts were already gone");
 
     // A third call is a total no-op.
-    let third = mem_bridge::purge::purge_session(&seeded.store, Some(facts), &request())
-        .await
-        .expect("third purge");
+    let third =
+        mem_bridge::purge::purge_session(&seeded.store, Some(facts), None, &resolver(), &request())
+            .await
+            .expect("third purge");
     assert!(third.is_empty(), "{third:?}");
     assert_eq!(third.facts_leg, mem_bridge::purge::FactsLeg::Ran);
 }
@@ -430,9 +466,10 @@ async fn test_purge_takes_the_consolidation_locks_before_the_pre_scan() {
         acquire_turso_operation_lock(seeded.store.storage_path(), probe, "episodic-consolidation")
             .expect("hold the consolidation lock");
 
-    let error = mem_bridge::purge::purge_session(&seeded.store, None, &request())
-        .await
-        .expect_err("busy");
+    let error =
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+            .await
+            .expect_err("busy");
     assert!(
         matches!(error, mem_bridge::purge::PurgeError::Busy),
         "{error:?}"
@@ -448,9 +485,10 @@ async fn test_purge_takes_the_consolidation_locks_before_the_pre_scan() {
     );
 
     held.release();
-    let report = mem_bridge::purge::purge_session(&seeded.store, None, &request())
-        .await
-        .expect("after release the same call erases");
+    let report =
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+            .await
+            .expect("after release the same call erases");
     assert_eq!(report.episodic.raw_context, 1);
 }
 
@@ -461,9 +499,15 @@ async fn test_purge_refuses_a_facts_store_rooted_elsewhere() {
     // Constructed, never readied: no facts.db exists in the other root.
     let foreign = FactsStore::new(store_config(&foreign_dir));
 
-    let error = mem_bridge::purge::purge_session(&seeded.store, Some(&foreign), &request())
-        .await
-        .expect_err("a facts store rooted outside the episodic root must be refused");
+    let error = mem_bridge::purge::purge_session(
+        &seeded.store,
+        Some(&foreign),
+        None,
+        &resolver(),
+        &request(),
+    )
+    .await
+    .expect_err("a facts store rooted outside the episodic root must be refused");
 
     assert!(
         matches!(error, mem_bridge::purge::PurgeError::Failed(_)),
@@ -512,9 +556,10 @@ async fn test_purge_refuses_a_missing_facts_store_when_the_database_exists() {
     let seeded = seed(TestDir::new("w7-follow-f8-none"), true).await;
     let scope = SessionScope::new(PROJECT, SESSION, AGENT).expect("scope");
 
-    let error = mem_bridge::purge::purge_session(&seeded.store, None, &request())
-        .await
-        .expect_err("an existing facts.db with no FactsStore must be refused");
+    let error =
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+            .await
+            .expect_err("an existing facts.db with no FactsStore must be refused");
 
     assert!(
         matches!(error, mem_bridge::purge::PurgeError::Failed(_)),
@@ -845,9 +890,10 @@ async fn test_purge_raced_against_a_consolidator_leaves_nothing_behind() {
              or failed before the summarization phase, so the busy outcome is unreachable"
         )
     });
-    let busy = mem_bridge::purge::purge_session(&store, Some(&facts), &request())
-        .await
-        .expect_err("the consolidator holds the gate");
+    let busy =
+        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request())
+            .await
+            .expect_err("the consolidator holds the gate");
     assert!(
         matches!(busy, mem_bridge::purge::PurgeError::Busy),
         "{busy:?}"
@@ -903,14 +949,20 @@ async fn test_purge_raced_against_a_consolidator_leaves_nothing_behind() {
             consolidator.run(PROJECT, &scope).await
         })
     };
-    let report =
-        mem_bridge::purge::purge_session_observed(&store, Some(&facts), &request(), &|leg| {
+    let report = mem_bridge::purge::purge_session_observed(
+        &store,
+        Some(&facts),
+        None,
+        &resolver(),
+        &request(),
+        &|leg| {
             if leg == "facts" {
                 racer_start.notify_one();
             }
-        })
-        .await
-        .expect("the purge wins the gate");
+        },
+    )
+    .await
+    .expect("the purge wins the gate");
 
     // A success must cover BOTH tiers: the fact row and its provenance are
     // gone, and the episodic counts are the exact expected values.
@@ -939,9 +991,10 @@ async fn test_purge_raced_against_a_consolidator_leaves_nothing_behind() {
 
     // A settling purge after both racers finished is a no-op that still
     // satisfies the invariant.
-    let settling = mem_bridge::purge::purge_session(&store, Some(&facts), &request())
-        .await
-        .expect("the settling purge");
+    let settling =
+        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request())
+            .await
+            .expect("the settling purge");
     assert!(settling.is_empty(), "{settling:?}");
     assert_nothing_left(&store, Some(&facts)).await;
 }
@@ -1422,6 +1475,37 @@ fn purge_args(root: &Path, project: &str, session: &str, agent: &str) -> Vec<Str
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_purge_vault_scope_flag_is_validated_before_any_store() {
+    // A fresh root: no episodic.db exists before the child runs. The helper's
+    // `--confirm=p:s:a` is present and satisfied, so with the sync validation
+    // removed the only thing that would stop the run is nothing — the child
+    // opens the episodic store and leaves `episodic.db` behind.
+    let dir = TestDir::new("w8b-purge-vault-scope-flag");
+    let home = scratch_home("vault-scope-flag");
+    let mut args = purge_args(dir.path(), "p", "s", "a");
+    args.push("--vault-scope=zz".to_string());
+    let output = run_child(&home, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(64), "stderr: {stderr}");
+    assert!(
+        stderr.contains("purge.invalid_scope"),
+        "the refusal names the event: {stderr}"
+    );
+    assert!(
+        !dir.path().join("episodic.db").exists(),
+        "the sync validation refuses before the episodic store is opened"
+    );
+    assert!(
+        !dir.path().join("vault").exists(),
+        "no vault directory is created"
+    );
+    assert!(
+        !dir.path().join("vault-keys").exists(),
+        "no vault-keys directory is created"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
 async fn test_purge_session_process_exits_zero_and_reports_counts() {
     let seeded = seed(TestDir::new("w71-purge-cli-zero"), true).await;
     // Post-drop (issue 43 W6a) every open is legacy, so the seeding process owns
@@ -1460,8 +1544,8 @@ async fn test_purge_session_process_exits_zero_and_reports_counts() {
     assert_eq!(not_erased[1]["erased"], "No");
     assert_eq!(not_erased[2]["tier"], "vault");
     assert_eq!(
-        not_erased[2]["erased"], "Unknown",
-        "D-19-9: the vault is named, not omitted"
+        not_erased[2]["erased"], "No",
+        "W8b: the leg exists, so the answer is known"
     );
     for tier in not_erased {
         assert!(
@@ -1482,8 +1566,34 @@ async fn test_purge_session_process_exits_zero_and_reports_counts() {
             .iter()
             .filter(|tier| tier["erased"] == "Unknown")
             .count(),
+        0,
+        "W8b leaves no tier answering Unknown"
+    );
+    // The per-run vault facts: a store was supplied, so the leg ran; the
+    // derived scope had no database, so its shape is one 16-hex skip.
+    assert_eq!(event["vault_leg"], "ran");
+    let skipped = event["vault"]["skipped_no_database"]
+        .as_array()
+        .expect("skipped_no_database is an array");
+    assert_eq!(
+        skipped.len(),
         1,
-        "no other tier answers Unknown"
+        "the derived scope has no database in this fixture"
+    );
+    let skipped_scope = skipped[0].as_str().expect("a scope string");
+    assert_eq!(skipped_scope.len(), 16, "a 16-hex scope hash");
+    assert!(
+        skipped_scope
+            .chars()
+            .all(|character| matches!(character, '0'..='9' | 'a'..='f')),
+        "the skipped scope is 16 lowercase hex: {skipped_scope}"
+    );
+    assert!(
+        event["vault"]["unaddressed"]
+            .as_array()
+            .expect("unaddressed is an array")
+            .is_empty(),
+        "no vault scope exists in this fixture"
     );
 
     // Rows really gone.
@@ -1693,17 +1803,19 @@ async fn test_purge_busy_names_the_engine_holding_the_storage_root() {
     );
 }
 
-/// ADR-0012 D-11: the purge erasure leg is not shipped yet — W8b owns it — so
-/// the purge must be proved unable to reach the vault's directories. The fixture
-/// is synthetic opaque bytes on purpose: the property under test is that purge
-/// reaches no path under `{storage_root}/vault/`, which must hold for any
-/// content there. `mem-bridge` does declare a `mem-vault` edge (`Cargo.toml:14`,
-/// used by `vault_feeder.rs`), so a real store could be constructed; a real
-/// vault is not used because it would couple this purge oracle to key custody
-/// without widening the purge path it proves. When W8b lands the erasure leg,
-/// this oracle must be re-scoped: erasure is then supposed to delete the scopes
-/// named in `PurgeRequest.vault_scopes`, and this claim must narrow to the
-/// scopes the request does not name.
+/// ADR-0012 D-13/D-15: the erasure leg now erases the scopes a request
+/// addresses (the derived default plus any `--vault-scope` override), so this
+/// oracle narrows to the scopes the request does NOT name — an unaddressed
+/// present scope must be reported and left untouched. The fixture is a
+/// non-derived `vault/<16hex>/vault.db` with a marker and **no key file**,
+/// synthetic opaque bytes on purpose: the property under test is that the purge
+/// reaches no path under an unaddressed scope, and a missing key makes any
+/// accidental open fail with `KeyMissingForExistingData`
+/// (`crates/mem-vault/src/key.rs:207`), so the exit-0 assertion is the
+/// do-not-open observable and the listing equality catches a `-wal`/`-shm` an
+/// open would create. A real vault is not needed here; `mem-bridge` declares
+/// the `mem-vault` edge, but this oracle proves the absence of an open, not the
+/// erasure the sibling tests already cover.
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
 async fn test_purge_does_not_touch_the_vault_directories() {
     let seeded = seed(TestDir::new("w72-purge-vault"), true).await;
@@ -1764,8 +1876,36 @@ async fn test_purge_does_not_touch_the_vault_directories() {
     assert_eq!(not_erased[1]["erased"], "No");
     assert_eq!(not_erased[2]["tier"], "vault");
     assert_eq!(
-        not_erased[2]["erased"], "Unknown",
-        "capitalised as ADR-0019 spells it, not \"unknown\""
+        not_erased[2]["erased"], "No",
+        "W8b: the leg exists, so the answer is known"
+    );
+    assert_eq!(
+        not_erased
+            .iter()
+            .filter(|tier| tier["erased"] == "Unknown")
+            .count(),
+        0,
+        "W8b leaves no tier answering Unknown"
+    );
+
+    // The unaddressed scope is reported by its 16-hex name, never a path.
+    assert_eq!(event["vault_leg"], "ran");
+    let unaddressed = event["vault"]["unaddressed"]
+        .as_array()
+        .expect("unaddressed is an array");
+    assert_eq!(unaddressed.len(), 1, "the fixture's one present scope");
+    assert_eq!(
+        unaddressed[0].as_str(),
+        Some(scope),
+        "the unaddressed scope is the 16-hex directory name, not a path"
+    );
+    assert_eq!(
+        event["vault"]["skipped_no_database"]
+            .as_array()
+            .expect("skipped_no_database is an array")
+            .len(),
+        1,
+        "the derived default has no database in this fixture"
     );
 
     assert_eq!(
@@ -1777,5 +1917,12 @@ async fn test_purge_does_not_touch_the_vault_directories() {
         listing(&vault_dir),
         before,
         "the purge leaves the vault's directory listing unchanged"
+    );
+    assert!(
+        !dir.path()
+            .join("vault-keys")
+            .join(format!("{scope}.key"))
+            .exists(),
+        "an unaddressed scope is never opened, so no key file is minted"
     );
 }

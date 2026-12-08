@@ -1,12 +1,13 @@
 //! `VaultStore` — the owner of one per-scope encrypted `vault.db`.
 //!
 //! W8a opens the content surface on top of the W7.2 open path: the fail-closed
-//! open, per-scope key custody and v1 schema remain, and the crate now also
-//! ships the content write/read path — `VaultStore::put` and
-//! `VaultStore::get` — with a cached `KeyHex` per scope, content-addressed ids
-//! derived from that key, and `VaultEntry`/`VaultRecord`. Rekey and
-//! `recover_rekey` are **W8c**; the purge erasure leg and `VaultStore::erase`
-//! stay in **W8b**.
+//! open, per-scope key custody and v1 schema remain, and the crate ships the
+//! content write/read path — `VaultStore::put` and `VaultStore::get` — with a
+//! cached `KeyHex` per scope, content-addressed ids derived from that key, and
+//! `VaultEntry`/`VaultRecord`. W8b adds `VaultStore::erase`, the purge
+//! erasure leg's only writer: it deletes rows by `source_ref` and re-counts
+//! the same predicate on the same open handle. Rekey and `recover_rekey` are
+//! **W8c**.
 //!
 //! The store takes **one** [`StoreConfig`] and every derived path descends
 //! from its `storage_path`; there is no second root that could disagree
@@ -44,6 +45,26 @@ SELECT content_hash, source_ref, mime_type, created_at, created_by, length(conte
  WHERE (?1 IS NULL OR created_at < ?1 OR (created_at = ?1 AND content_hash < ?2)) \
   ORDER BY created_at DESC, content_hash DESC \
   LIMIT ?3";
+
+/// One scope's erase outcome (ADR-0012 D-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultEraseOutcome {
+    /// The scope holds no database: nothing was opened, created or deleted.
+    SkippedNoDatabase,
+    /// The scope's database was opened and the predicate was deleted.
+    Ran(VaultEraseReport),
+}
+
+/// The counts one `erase` observed, all from the same open handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultEraseReport {
+    /// Rows matching the predicate before the delete.
+    pub matched: i64,
+    /// `matched - remaining`: the rows the delete actually removed.
+    pub erased: i64,
+    /// Rows still matching the predicate after the delete.
+    pub remaining: i64,
+}
 
 /// One scope's lazy state: one manager (hence one key) and one open handle.
 ///
@@ -361,6 +382,67 @@ impl VaultStore {
             rows: page,
             has_more,
         })
+    }
+
+    /// Deletes every row whose `source_ref` equals `source_ref` in one scope,
+    /// then re-counts the same predicate on the same open handle (ADR-0012
+    /// D-13).
+    ///
+    /// # Order: existence, then open
+    ///
+    /// Unlike `get`/`list`, the existence check precedes `ready`: an absent
+    /// scope has nothing to erase, answers [`VaultEraseOutcome::SkippedNoDatabase`],
+    /// and must never be created (calling `ready` first would mint the key,
+    /// marker and database — a purge that creates a vault is a new defect).
+    ///
+    /// # No duplicated encryption guard
+    ///
+    /// `erase` adds no encryption check of its own: `ready` already refuses
+    /// with [`VaultError::EncryptionRequired`] before any key read or
+    /// connection, and a second identical guard here could not be
+    /// distinguished from it.
+    ///
+    /// # The read-back is the contract
+    ///
+    /// `matched` is a bound `COUNT(*)` before the `DELETE`, `remaining` the
+    /// same count after it, and `erased = matched - remaining`. A delete that
+    /// does nothing therefore moves `erased` and `remaining`, not only a
+    /// separate boolean. The count and the delete share one open handle; the
+    /// bridge holds its two locks around this call.
+    pub async fn erase(
+        &self,
+        scope: &str,
+        source_ref: &str,
+    ) -> Result<VaultEraseOutcome, VaultError> {
+        let db_path = self.db_path(scope)?;
+        if !db_path.is_file() {
+            return Ok(VaultEraseOutcome::SkippedNoDatabase);
+        }
+        let db = self.ready(scope).await?;
+        let matched = Self::count_source_ref(&db, source_ref).await?;
+        db.execute(
+            "DELETE FROM vault_entries WHERE source_ref = ?",
+            vec![mem_store::db::Value::Text(source_ref.to_string())],
+        )
+        .await?;
+        let remaining = Self::count_source_ref(&db, source_ref).await?;
+        Ok(VaultEraseOutcome::Ran(VaultEraseReport {
+            matched,
+            erased: matched.saturating_sub(remaining),
+            remaining,
+        }))
+    }
+
+    /// The bound row count for one `source_ref`, `0` when the projection is
+    /// absent (never on a real delete path).
+    async fn count_source_ref(db: &DbHandle, source_ref: &str) -> Result<i64, VaultError> {
+        let row = query_one(
+            db.as_ref(),
+            "SELECT COUNT(*) AS matched FROM vault_entries WHERE source_ref = ?",
+            vec![mem_store::db::Value::Text(source_ref.to_string())],
+        )
+        .await?;
+        Ok(row.and_then(|row| row.i64("matched")).unwrap_or(0))
     }
 
     /// Builds the per-scope manager.

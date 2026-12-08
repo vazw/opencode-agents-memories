@@ -115,6 +115,8 @@ Options:
   --session <id>          purge-session: session id
   --agent <id>            purge-session: agent id
   --confirm <token>       purge-session: the printed confirmation token
+  --vault-scope <16hex>   purge-session: additional vault scope (repeatable);
+                          ignored by other modes
   --scope <tag>           reembed-scope: container tag to re-embed
   --apply                 reap-shards: perform the reap (dry run otherwise);
                           sweep: required (the sweep mutates)
@@ -337,6 +339,10 @@ struct ParsedArgs {
     session: Option<String>,
     agent: Option<String>,
     confirm: Option<String>,
+    /// Additional vault scopes to erase (`purge-session --vault-scope`,
+    /// repeatable). Empty unless supplied; the derived default is always
+    /// addressed.
+    vault_scopes: Vec<String>,
     scope: Option<String>,
     /// The private consolidation plan path (`consolidate-shards`).
     plan: Option<String>,
@@ -382,6 +388,11 @@ fn parse_args<I: Iterator<Item = (String, Option<String>)>>(args: I) -> ParsedAr
             "--session" | "session" => parsed.session = inline,
             "--agent" | "agent" => parsed.agent = inline,
             "--confirm" | "confirm" => parsed.confirm = inline,
+            "--vault-scope" | "vault-scope" => {
+                if let Some(scope) = inline {
+                    parsed.vault_scopes.push(scope);
+                }
+            }
             "--scope" | "scope" => parsed.scope = inline,
             "--plan" | "plan" => parsed.plan = inline,
             "--custody" | "custody" => parsed.custody = inline,
@@ -466,6 +477,7 @@ fn main() {
                 || arg == "--session"
                 || arg == "--agent"
                 || arg == "--confirm"
+                || arg == "--vault-scope"
                 || arg == "--scope"
                 || arg == "--plan"
                 || arg == "--custody"
@@ -511,6 +523,8 @@ fn main() {
                 | "agent"
                 | "--confirm"
                 | "confirm"
+                | "--vault-scope"
+                | "vault-scope"
         )
     });
 
@@ -657,12 +671,26 @@ fn main() {
         } else if mode == "consolidate-release" {
             consolidation_release = true;
         } else if mode == "purge-session" {
+            // W8b: the vault scopes are validated synchronously and FIRST —
+            // before `--confirm` is examined and before any store is opened
+            // (exit 64). An invalid `--vault-scope` is refused regardless of
+            // the confirmation state.
+            if mem_bridge::purge::validate_vault_scopes(&args.vault_scopes).is_err() {
+                structured_stderr(
+                    "purge.invalid_scope",
+                    "error",
+                    "purge",
+                    mem_store::serde_json::json!({ "detail_short": true }),
+                );
+                std::process::exit(64);
+            }
             // W7.1/M19: the confirmation is validated HERE, before
             // `Config::load_default` and before any store is opened.
             let request = mem_bridge::purge::PurgeRequest {
                 project_id: args.project.clone().unwrap_or_default(),
                 session_id: args.session.clone().unwrap_or_default(),
                 agent_id: args.agent.clone().unwrap_or_default(),
+                vault_scopes: args.vault_scopes.clone(),
             };
             let expected = request.confirmation();
             match args.confirm.as_deref() {

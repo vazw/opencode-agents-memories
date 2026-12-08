@@ -85,23 +85,22 @@ not injectable). Vault tests assert the store sets it, not a specific value.
 
 Rotation is decided in ADR-0012 D-7/D-8 and implemented by **W8c**: the rekey,
 `recover_rekey`, and the shared rekey/purge lock (D-18) ship in one change. W8b,
-between W8a and W8c, is the purge erasure leg (D-9, D-11). A rekey rewrites every
+between W8a and W8c, shipped the purge erasure leg (D-9, D-11). A rekey rewrites every
 `content_hash`, so ids are not stable across a rekey, and no reference outside
 the vault may persist one. This crate ships no rotation API and nothing here may
 be read as a second rotation design.
 
 ## Purge stance
 
-The purge erasure leg is **not shipped yet** — W8b owns it (D-11, D-13 … D-16,
-D-18). W8a's feeder writes vault content, so `purge.completed`'s `not_erased`
-names this tier explicitly and answers `erased: "Unknown"` (ADR-0019 D-19-9):
-the report says the vault was not established erased, rather than leaving the
-tier out or claiming `No`. `Unknown` stays until W8b ships the leg; only then do
-`Yes` and `No` become reachable, and what `Yes` is worth changes at W8c
-(key-generation destruction). No erasure path exists yet, so a purge today
-leaves this tier's bytes in place and says so; `mem-bridge`'s purge is proved
-unable to touch these directories only because that path does not exist — the
-residual, not a guarantee.
+The purge erasure leg shipped in **W8b** (D-11, D-13 … D-16). W8a's feeder writes
+vault content, so `purge.completed`'s `not_erased` names this tier explicitly, and
+since W8b it answers `erased: "No"`. `Yes` is not reachable: a purge erases rows
+only (logical deletion), so D-14's residuals survive — encrypted page images and
+the WAL may retain ciphertext until the engine checkpoints, a key holder can
+recover them until W8c destroys a key generation, and `manual:` rows plus scopes a
+run did not address are left in place. Per-run facts (addressed scopes, counts,
+unaddressed scopes) ride in `VaultPurgeReport`; the standing row declares only the
+class. `Yes` becomes reachable only when W8c ships key destruction.
 
 ## Accepted, documented, not mitigated
 
