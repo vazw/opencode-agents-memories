@@ -1,6 +1,6 @@
 # mem-web
 
-**Purpose:** axum web explorer backend: upstream REST contract + the new session-history, milestone and roster endpoints (47 pinned `api::ROUTE_TABLE` rows).
+**Purpose:** axum web explorer backend: upstream REST contract + the new session-history, milestone and roster endpoints (49 pinned `api::ROUTE_TABLE` rows).
 
 **Ubiquitous language:**
 - **Gate** — the ordered request middleware in front of every route and of the SPA fallback. Its order is fixed: (0) the Host allowlist, (1) the Origin gate, (2) the `OPTIONS` preflight short-circuit, (3) Basic auth, (4) the API-token / local-token gate for `/api/*`, (5) the route. The gate is the only place where a request is admitted or refused; a route never re-implements a gate rule.
@@ -23,3 +23,4 @@
 - **Near-scan budget** — a pass's global allowance of candidate comparisons (default `MAX_NEAR_SCAN_PAIRS`), consumed across shards in walk order and never re-granted. Exhausting it truncates the *reported* near-duplicate scan (`truncated: true`) but still deletes every exact duplicate in every shard. A comparison is counted whether or not a cosine runs.
 - **Unreadable shard** — a shard whose rows could not be read (open failure or a failed `SELECT *`). Counted in `nearDuplicateScan.unreadableShards`, forces `truncated: true`, never reported as an empty shard; both its near scan and its exact-delete half go unexamined (the latter is a read that never happened, not budget truncation); the pass continues with the remaining shards because earlier shards' exact deletions are already committed.
 - **Run guard** — the process-local `AtomicUsize` run counter that refuses a second concurrent pass with the upstream message `Deduplication already running`. A pass is running while the count is non-zero: the counter is held until the last holder releases, so a detached scan keeps a concurrent pass refused even after the request that queued it is gone. Released by `Drop` on every exit path.
+- **Markdown backend routes** — `GET /api/markdown/status` and `POST /api/markdown/reindex` (upstream `web-server.ts:608,613`), both `?tag=`-scoped through the traversal guard. The status read answers `enabled:false` (never a 404) when the backend is composed but off; reindex without a `confirm` is a **report-only success** carrying `deleted:0`, the `missingOnDisk` list and the confirmation token. A mismatched token and a held pass are fixed `409`s (`ConfirmationMismatch`, `BusyMarkdown`), the token is never echoed, and only the no-deps degrade answers `501`.

@@ -209,6 +209,38 @@ impl<'de> Deserialize<'de> for MemoryDefaultScope {
     }
 }
 
+/// `memoryBackend`: where the authoritative copy of a memory row lives.
+///
+/// Phase 1 understands exactly two values; `markdown` makes the folder's notes
+/// authoritative for the rows they own, `database` is the shipped behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryBackend {
+    Database,
+    Markdown,
+}
+
+impl MemoryBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryBackend {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "database" => Ok(Self::Database),
+            "markdown" => Ok(Self::Markdown),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown memoryBackend: {other} (expected \"database\" or \"markdown\")"
+            ))),
+        }
+    }
+}
+
 /// When chat memory injection happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectOn {
@@ -424,6 +456,8 @@ macro_rules! define_file_config {
 
 define_file_config! {
     pub storage_path: Option<String>,
+    pub memory_backend: Option<MemoryBackend>,
+    pub markdown_path: Option<String>,
     pub user_email_override: Option<String>,
     pub user_name_override: Option<String>,
     pub memory: Option<FileMemoryConfig>,
@@ -619,6 +653,7 @@ pub struct FilePromotion {
 /// is a cross-check only; this table wins.
 pub struct Defaults {
     pub storage_path: &'static str,
+    pub memory_backend: MemoryBackend,
     pub embedding_model: &'static str,
     pub embedding_dimensions: u32,
     pub embedding_use_task_prefixes: bool,
@@ -698,6 +733,7 @@ pub struct Defaults {
 
 pub static DEFAULTS: Defaults = Defaults {
     storage_path: "~/.opencode-mem/data",
+    memory_backend: MemoryBackend::Database,
     embedding_model: "Xenova/nomic-embed-text-v1",
     embedding_dimensions: 768,
     embedding_use_task_prefixes: false,
@@ -781,6 +817,11 @@ pub static DEFAULTS: Defaults = Defaults {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub storage_path: std::path::PathBuf,
+    pub memory_backend: MemoryBackend,
+    /// The resolved `markdownPath` (`None` unless configured). Expanded like
+    /// `storage_path`; existence is not validated (a typo is an enumeration
+    /// error on every pass, never a silent no-op).
+    pub markdown_path: Option<std::path::PathBuf>,
     pub user_email_override: Option<String>,
     pub user_name_override: Option<String>,
 

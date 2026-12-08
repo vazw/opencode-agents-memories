@@ -1,11 +1,11 @@
-//! The nine port seams behind the REST surface.
+//! The ten port seams behind the REST surface.
 //!
 //! Upstream `api-handlers.ts` reaches the process-wide singletons
 //! (`tursoShardManager`, `tursoConnectionManager`, `tursoVectorSearch`,
 //! `embeddingService`, `userPromptManager`, `userProfileManager`,
 //! `skillsManager`, the cleanup/deduplication/migration services). The port
 //! keeps the same boundaries but makes them injectable: every handler talks to
-//! one of the nine object-safe traits below, never to a store type. The
+//! one of the ten object-safe traits below, never to a store type. The
 //! production adapters live in [`super::store_adapter`]; the tests inject
 //! in-memory fakes.
 //!
@@ -25,8 +25,10 @@ use mem_store::error::ShardModelMismatch;
 use serde_json::Value;
 
 use super::dto::{
-    MilestoneItemDto, ProjectRowDto, VaultCursorDto, VaultEntryDetailDto, VaultListDto,
+    MarkdownReconcileDto, MarkdownStatusDto, MilestoneItemDto, ProjectRowDto, VaultCursorDto,
+    VaultEntryDetailDto, VaultListDto,
 };
+use mem_portability::markdown::MarkdownError;
 
 /// A resolved shard (upstream `ShardInfo`, minus the registry bookkeeping the
 /// handlers do not read).
@@ -501,7 +503,27 @@ pub enum PortError {
     /// fixed body; the size itself is not echoed.
     #[error("{}", VAULT_ENTRY_TOO_LARGE)]
     VaultEntryTooLarge,
+    /// A markdown confirmation token that does not match the current missing
+    /// set (root, scope or paths). Answered `409` with a fixed body; the string
+    /// is not echoed, so a stale token cannot leak into a response.
+    #[error("{}", CONFIRMATION_MISMATCH)]
+    ConfirmationMismatch,
+    /// A markdown reconcile already holds the single-flight flag. Answered
+    /// `409` with a fixed body, distinct from [`PortError::Busy`]'s
+    /// consolidation/purge message.
+    #[error("{}", MARKDOWN_BUSY)]
+    BusyMarkdown,
 }
+
+/// The markdown mismatch's `409` body (fixed; never echoes the token).
+pub const CONFIRMATION_MISMATCH: &str = "confirmation does not match the current missing set";
+
+/// The markdown single-flight refusal's `409` body (fixed; distinct from the
+/// consolidation/purge message).
+pub const MARKDOWN_BUSY: &str = "a markdown reconcile is already running";
+
+/// The reindex-while-disabled `200` business body.
+pub const MARKDOWN_NOT_ENABLED: &str = "markdown backend is not enabled";
 
 /// The vault read lane's `503` body (D-3: an encryption-off configuration).
 pub const VAULT_ENCRYPTION_DISABLED: &str =
@@ -880,7 +902,44 @@ pub trait VaultPort: Send + Sync {
     -> Result<Option<VaultEntryDetailDto>, PortError>;
 }
 
-/// The nine ports bundled into the shared state.
+/// The markdown backend's read + reconcile seam.
+///
+/// The trait speaks the reconciler's own [`MarkdownError`] so the handler can
+/// answer each refusal as the spec requires: a mismatch and a held pass are
+/// `409`, a disabled backend is the `200` business error, and every other
+/// failure is the D-9 `500`. [`MarkdownPortError::Unavailable`] is the
+/// build-level degrade (the no-deps `ApiServices::unavailable()`), which keeps
+/// its documented `501`. The production adapter lives in the root crate
+/// (`src/markdown_port.rs`), like the vault read seam.
+#[async_trait]
+pub trait MarkdownPort: Send + Sync {
+    /// The read-only status for `container_tag`. A composed-but-disabled
+    /// backend answers `enabled: false`; only the no-deps degrade answers the
+    /// `501`.
+    async fn status(&self, container_tag: &str) -> Result<MarkdownStatusDto, MarkdownPortError>;
+
+    /// One reconcile pass. `confirm: None` reports only; `Some(token)` deletes
+    /// exactly the vanished rows, and only on an exact match.
+    async fn reindex(
+        &self,
+        container_tag: &str,
+        confirm: Option<&str>,
+    ) -> Result<MarkdownReconcileDto, MarkdownPortError>;
+}
+
+/// The markdown seam's failure surface: the reconciler's own error, or the
+/// build-level "not wired here" degrade that answers the documented `501`.
+#[derive(Debug, thiserror::Error)]
+pub enum MarkdownPortError {
+    /// The reconciler refused (a mismatch, a held pass, a store/embed fault).
+    #[error(transparent)]
+    Markdown(#[from] MarkdownError),
+    /// The endpoint's service is not wired in this build.
+    #[error("the endpoint is not available in this build")]
+    Unavailable,
+}
+
+/// The ten ports bundled into the shared state.
 #[derive(Clone)]
 pub struct ApiServices {
     pub memory: Arc<dyn MemoryPort>,
@@ -892,6 +951,7 @@ pub struct ApiServices {
     pub sessions: Arc<dyn SessionPort>,
     pub milestones: Arc<dyn MilestonePort>,
     pub vault: Arc<dyn VaultPort>,
+    pub markdown: Arc<dyn MarkdownPort>,
 }
 
 impl ApiServices {
@@ -907,7 +967,8 @@ impl ApiServices {
             maintenance: unavailable.clone(),
             sessions: unavailable.clone(),
             milestones: unavailable.clone(),
-            vault: unavailable,
+            vault: unavailable.clone(),
+            markdown: unavailable,
         }
     }
 
@@ -936,6 +997,7 @@ impl ApiServices {
             sessions: Arc::new(UnavailablePort),
             milestones: Arc::new(UnavailablePort),
             vault: Arc::new(UnavailablePort),
+            markdown: Arc::new(UnavailablePort),
         }
     }
 
@@ -960,6 +1022,12 @@ impl ApiServices {
     /// W8d injects the vault read adapter (the root crate's `vault_port`).
     pub fn with_vault(mut self, vault: Arc<dyn VaultPort>) -> Self {
         self.vault = vault;
+        self
+    }
+
+    /// The markdown backend adapter (the root crate's `markdown_port`).
+    pub fn with_markdown(mut self, markdown: Arc<dyn MarkdownPort>) -> Self {
+        self.markdown = markdown;
         self
     }
 
@@ -1303,5 +1371,20 @@ impl VaultPort for UnavailablePort {
         _hash: &str,
     ) -> Result<Option<VaultEntryDetailDto>, PortError> {
         Err(PortError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl MarkdownPort for UnavailablePort {
+    async fn status(&self, _container_tag: &str) -> Result<MarkdownStatusDto, MarkdownPortError> {
+        Err(MarkdownPortError::Unavailable)
+    }
+
+    async fn reindex(
+        &self,
+        _container_tag: &str,
+        _confirm: Option<&str>,
+    ) -> Result<MarkdownReconcileDto, MarkdownPortError> {
+        Err(MarkdownPortError::Unavailable)
     }
 }

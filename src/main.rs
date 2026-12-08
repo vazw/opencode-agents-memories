@@ -33,6 +33,7 @@ use mem_bridge::engine::WebLauncher;
 use mem_bridge::engine::structured_stderr;
 use mem_bridge::engine::{HostConfig, run as engine_run};
 use mem_core::CRATE_NAME as MEM_CORE;
+use mem_core::config::MemoryBackend;
 use mem_embed::CRATE_NAME as MEM_EMBED;
 use mem_embed::{EmbeddingService, EmbeddingServiceOptions};
 use mem_episodic::CRATE_NAME as MEM_EPISODIC;
@@ -47,11 +48,13 @@ use mem_web::CRATE_NAME as MEM_WEB;
 use mem_web::api::cleanup_sweep;
 use mem_web::api::deduplication::{CleanupSweepConfig, production_deduplication_port_with_cleanup};
 use mem_web::api::ports::ApiServices;
+use mem_web::api::ports::MarkdownPort;
 use mem_web::api::store_adapter::{
     ProductionDeps, ProductionEmbed, episodic_milestone_port, episodic_session_port,
     production_skill_port,
 };
 use opencode_agents_memory::cleanup_tick::CleanupTrigger;
+use opencode_agents_memory::markdown_port;
 use opencode_agents_memory::portability_backend::ProductionPortabilityFactory;
 #[cfg(feature = "shard-consolidation")]
 use opencode_agents_memory::shard_consolidation;
@@ -101,7 +104,10 @@ const USAGE: &str = "\
 usage: opencode-agents-memory [--mode=<mode>] [--storage-root <path>] [options]
 
 Modes (--mode=<mode>): stdio (default), standalone, print-crates,
-  purge-session, reembed-scope, reap-shards, sweep, consolidate-shards.
+  purge-session, reconcile-markdown, reembed-scope, reap-shards, sweep,
+  consolidate-shards.
+  reconcile-markdown indexes the configured markdownPath for the current
+  directory's project scope (report-only unless --confirm is given).
   hang-on-shutdown is accepted
   only when OPENCODE_MEM_HANG_ON_SHUTDOWN is set; mcp-stdio and mcp-http are
   recognised and refused with exit 78.
@@ -114,7 +120,8 @@ Options:
   --project <id>          purge-session: project scope
   --session <id>          purge-session: session id
   --agent <id>            purge-session: agent id
-  --confirm <token>       purge-session: the printed confirmation token
+  --confirm <token>       purge-session: the printed confirmation token;
+                          reconcile-markdown: the token from a report-only pass
   --verbatim-scope <16hex>
                           purge-session: additional verbatim-tier scope
                           (repeatable); --vault-scope is a permanent alias;
@@ -243,12 +250,28 @@ impl WebLauncher for RootWebLauncher {
                     store_config,
                 )))
             };
+            let markdown_enabled = core_config.memory_backend == MemoryBackend::Markdown
+                && core_config.markdown_path.is_some();
+            // The port is kept beside its `ApiServices` slot so the poll runs
+            // through the SAME single-flight reconciler the REST route uses.
+            let mut markdown_poll_port: Option<Arc<dyn MarkdownPort>> = None;
             let api = match deps {
                 Some(deps) => {
                     let service = EmbeddingService::new(
                         EmbeddingServiceOptions::from_config(&core_config),
                         deps.embedder.clone(),
                     );
+                    // Phase 1 markdown backend: composed-but-disabled answers
+                    // `enabled: false` (never the no-deps 501).
+                    let markdown = markdown_port::markdown_port(
+                        Arc::new(deps.shards.clone()),
+                        deps.embedder.clone(),
+                        core_config.markdown_path.clone().unwrap_or_default(),
+                        markdown_enabled,
+                    );
+                    if markdown_enabled {
+                        markdown_poll_port = Some(markdown.clone());
+                    }
                     let builder = ApiServices::production(ProductionDeps {
                         shards: deps.shards.clone(),
                         prompts: deps.prompts.clone(),
@@ -266,7 +289,8 @@ impl WebLauncher for RootWebLauncher {
                     ))
                     // W8d: the vault read surface serves the SAME store the
                     // capture feeder writes through.
-                    .with_vault(vault_port::vault_port(deps.vault.clone()));
+                    .with_vault(vault_port::vault_port(deps.vault.clone()))
+                    .with_markdown(markdown);
                     Arc::new(match maintenance.as_ref() {
                         Some(port) => builder.with_maintenance(Arc::clone(port)),
                         None => builder,
@@ -301,6 +325,22 @@ impl WebLauncher for RootWebLauncher {
             let stop_signal = capture_signal.clone();
             match mem_web::server::start(&settings, state).await {
                 Ok(Some(handle)) => {
+                    // Phase 1 markdown poll: one pass immediately, then per
+                    // interval, until the stop closure below wakes it.
+                    let markdown_cancelled = Arc::new(AtomicBool::new(false));
+                    let markdown_wake = Arc::new(tokio::sync::Notify::new());
+                    if let Some(port) = markdown_poll_port
+                        && let Some(container_tag) =
+                            markdown_port::container_tag_for(&core_config, &cwd)
+                    {
+                        // `spawn` spawns; dropping the handle detaches the task.
+                        let _poll = markdown_port::spawn_poll(
+                            port,
+                            container_tag,
+                            Arc::clone(&markdown_cancelled),
+                            Arc::clone(&markdown_wake),
+                        );
+                    }
                     // `WebServerHandle::stop` is
                     // `pub async fn stop(self) -> Result<(), WebError>`
                     // (crates/mem-web/src/server.rs:156); the launcher's
@@ -308,6 +348,11 @@ impl WebLauncher for RootWebLauncher {
                     let stop: Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send> =
                         Box::new(move || {
                             Box::pin(async move {
+                                // FIRST, before the server is stopped: the poll
+                                // reads this flag at its next wake and exits
+                                // without a further pass.
+                                markdown_cancelled.store(true, Ordering::SeqCst);
+                                markdown_wake.notify_one();
                                 // FIRST, before the server is stopped: a near
                                 // scan running or queued on the blocking pool
                                 // returns at its next check, and the cleanup
@@ -640,6 +685,7 @@ fn main() {
     let mut staged_verify_request: Option<(PathBuf, PathBuf)> = None;
     let mut consolidation_acquire = false;
     let mut consolidation_release = false;
+    let mut reconcile_markdown = false;
     let args_dry_run = args.dry_run;
     let args_rehearsal = args.rehearsal.clone();
     if let Some(mode) = args.mode.clone() {
@@ -707,6 +753,10 @@ fn main() {
                 Some(_) => {}
             }
             purge_request = Some(request);
+        } else if mode == "reconcile-markdown" {
+            // Phase 1: the folder's route to an index when no web server
+            // runs. The pass itself is dispatched after the config load.
+            reconcile_markdown = true;
         } else if mode == "reembed-scope" {
             // W3: the scope tag travels as-is; an absent flag is the empty
             // tag, which the runner rejects with 64 (invalid scope).
@@ -1007,6 +1057,17 @@ fn main() {
             &core_config,
             &config.storage_root,
             &request,
+        ));
+    }
+
+    // Phase 1 markdown pass: like every writer mode it sits BEFORE the engine
+    // runtime, so no stdio loop, web server or engine lock starts here.
+    if reconcile_markdown {
+        refuse_if_reservation_held("reconcile-markdown", &config.storage_root);
+        std::process::exit(markdown_port::run_cli(
+            &core_config,
+            &config.storage_root,
+            args.confirm.as_deref(),
         ));
     }
 

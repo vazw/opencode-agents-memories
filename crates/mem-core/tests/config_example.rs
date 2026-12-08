@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use mem_core::config::{
-    Config, ConfigPaths, DatabaseEncryptionCipher, EmbeddingPooling, InjectOn, MemoryDefaultScope,
-    MemoryProvider, parse_jsonc,
+    Config, ConfigPaths, DatabaseEncryptionCipher, EmbeddingPooling, InjectOn, MemoryBackend,
+    MemoryDefaultScope, MemoryProvider, parse_jsonc,
 };
 use mem_core::error::ConfigError;
 use serde::Deserialize;
@@ -35,6 +35,7 @@ type Env = BTreeMap<String, String>;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExampleFile {
     storage_path: Option<String>,
+    memory_backend: Option<MemoryBackend>,
     user_email_override: Option<String>,
     user_name_override: Option<String>,
     memory: Option<ExampleMemory>,
@@ -286,6 +287,41 @@ fn test_example_ships_the_two_keys_at_defaults() {
 }
 
 #[test]
+fn test_shipped_example_carries_memory_backend_at_its_default() {
+    // The example ships `"memoryBackend": "database"`, the built-in default, so
+    // copying it verbatim changes nothing (guard 1: the mirror rejects a
+    // misspelling; guard 2 below rejects the key if production never sees it).
+    let after = load_in(
+        &common::unique_temp_dir("markdown-backend-default"),
+        &example_text(),
+    )
+    .expect("the shipped example must load");
+    assert_eq!(
+        after.memory_backend,
+        MemoryBackend::Database,
+        "the example must ship memoryBackend at its default"
+    );
+
+    // An object value is not a backend: production must reject it as a shape
+    // error, not silently accept the key.
+    let mutated = example_text().replace(
+        "\"memoryBackend\": \"database\"",
+        "\"memoryBackend\": {\"__bogus__\": true}",
+    );
+    assert_ne!(
+        mutated,
+        example_text(),
+        "the example no longer contains `\"memoryBackend\": \"database\"` — update this mutation"
+    );
+    let result = load_text("markdown-backend-object", &mutated);
+    assert!(
+        matches!(result, Err(ConfigError::InvalidShape { .. })),
+        "an object-valued memoryBackend must answer InvalidShape, got: {:?}",
+        result.err()
+    );
+}
+
+#[test]
 fn test_guard_rejects_a_misspelled_key() {
     let text = example_text();
     let mutated = text.replace("\"maxMemories\":", "\"maxMemores\":");
@@ -355,8 +391,8 @@ fn test_every_shipped_key_exists_in_the_production_schema() {
     leaf_paths(&parsed, &mut Vec::new(), &mut paths);
     assert_eq!(
         paths.len(),
-        38,
-        "the example's leaf-key count changed (27 flat + 11 nested = 38) — update the census and the README table"
+        39,
+        "the example's leaf-key count changed (28 flat + 11 nested = 39) — update the census and the README table"
     );
 
     let home = common::unique_temp_dir("key-existence");

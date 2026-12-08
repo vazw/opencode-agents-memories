@@ -25,8 +25,8 @@ pub use schema::{
     Compaction, Config, DEFAULTS, DatabaseEncryptionCipher, Defaults, EmbeddingModelPreset,
     EmbeddingPooling, Episodic, FeatureFlags, FileChatMessageConfig, FileCompactionConfig,
     FileConfig, FileEpisodicConfig, FileFeatureFlags, FileMemoryConfig, FilePromotion,
-    FileSoundMemory, InjectOn, LOCAL_ONNX_DTYPES, LocalOnnxDtype, MemoryDefaultScope,
-    MemoryProvider, MemoryScope, MemoryTemperature, Promotion, SoundMemory,
+    FileSoundMemory, InjectOn, LOCAL_ONNX_DTYPES, LocalOnnxDtype, MemoryBackend,
+    MemoryDefaultScope, MemoryProvider, MemoryScope, MemoryTemperature, Promotion, SoundMemory,
 };
 
 use std::fs;
@@ -349,6 +349,18 @@ impl Config {
             None => expand_path(DEFAULTS.storage_path, home),
         };
 
+        let memory_backend = file.memory_backend.unwrap_or(DEFAULTS.memory_backend);
+        let markdown_path = file
+            .markdown_path
+            .as_deref()
+            .map(|path| expand_path(path, home));
+        if memory_backend == schema::MemoryBackend::Markdown && markdown_path.is_none() {
+            return Err(ConfigError::InvalidValue {
+                key: "markdownPath",
+                value: "required when memoryBackend is \"markdown\"".to_owned(),
+            });
+        }
+
         let web_server_auth_password =
             resolve_secret_value(file.web_server_auth_password.as_deref(), env)?;
         let web_server_api_token = match file.web_server_api_token.as_deref() {
@@ -432,6 +444,8 @@ impl Config {
 
         Ok(Self {
             storage_path,
+            memory_backend,
+            markdown_path,
             user_email_override: file.user_email_override,
             user_name_override: file.user_name_override,
             embedding_model,

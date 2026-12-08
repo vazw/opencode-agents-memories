@@ -1,11 +1,11 @@
 //! The REST surface: the pinned route table and the router that registers it.
 //!
 //! Upstream `web-server.ts` dispatches 33 API method+path entries; the pinned
-//! table holds **47 rows** (45 of them `/api/*`, 2 OpenCode catalog paths).
+//! table holds **49 rows** (47 of them `/api/*`, 2 OpenCode catalog paths).
 //! `/api/health` is row 1 and is registered by
 //! [`crate::server::build_router`] (W6.1 shipped it); [`api_router`] makes
-//! 38 `.route(…)` calls in this file (`grep -c '^\s*\.route('
-//! crates/mem-web/src/api/mod.rs` = 38), plus the two route-layer `DELETE`
+//! 40 `.route(…)` calls in this file (`grep -c '^\s*\.route('
+//! crates/mem-web/src/api/mod.rs` = 40), plus the two route-layer `DELETE`
 //! branches on the static `bulk-delete` paths (upstream's `"Invalid ID"`
 //! branch — see the static-shadowing note below).
 //!
@@ -36,6 +36,7 @@ pub mod graph_knn;
 pub mod graph_layout;
 pub mod guard;
 pub mod maintenance;
+pub mod markdown;
 pub mod memories;
 pub mod milestones;
 pub mod ports;
@@ -93,11 +94,11 @@ pub struct RouteSpec {
     pub expectation: RouteExpectation,
 }
 
-/// The pinned REST surface (47 rows): upstream's rows plus the port's own
+/// The pinned REST surface (49 rows): upstream's rows plus the port's own
 /// additions.
 ///
 /// Both the contract test and the auth walk iterate this constant.
-pub const ROUTE_TABLE: [RouteSpec; 47] = [
+pub const ROUTE_TABLE: [RouteSpec; 49] = [
     RouteSpec {
         method: "GET",
         path: "/api/health",
@@ -424,6 +425,22 @@ pub const ROUTE_TABLE: [RouteSpec; 47] = [
         module: "api/vault.rs",
         expectation: RouteExpectation::Success,
     },
+    // Markdown backend (phase 1): upstream `web-server.ts:608,613`. Report-only
+    // reindex is a success; a mismatch or a held pass is a 409.
+    RouteSpec {
+        method: "GET",
+        path: "/api/markdown/status",
+        upstream_line: ":608",
+        module: "api/markdown.rs",
+        expectation: RouteExpectation::Success,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/markdown/reindex",
+        upstream_line: ":613",
+        module: "api/markdown.rs",
+        expectation: RouteExpectation::Success,
+    },
     // Memory Explorer Graph (this wave) — port-only, whole-store read.
     RouteSpec {
         method: "GET",
@@ -557,6 +574,9 @@ pub fn api_router() -> Router<Arc<AppState>> {
         // W8d: the read-only vault surface (port-only; no upstream counterpart).
         .route("/api/verbatim", get(vault::list_vault_entries))
         .route("/api/verbatim/{id}", get(vault::get_vault_entry))
+        // Markdown backend (phase 1): upstream `web-server.ts:608,613`.
+        .route("/api/markdown/status", get(markdown::markdown_status))
+        .route("/api/markdown/reindex", post(markdown::markdown_reindex))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
 }
 
@@ -738,6 +758,11 @@ pub fn port_failure(endpoint: &'static str, error: ports::PortError) -> Response
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             envelope::error(ports::VAULT_ENTRY_TOO_LARGE),
         ),
+        // Markdown backend (phase 1): both refusals are fixed 409 bodies. A
+        // stale confirmation and a held pass are retryable conflicts, not
+        // faults, and neither body echoes the token.
+        ports::PortError::ConfirmationMismatch => envelope::conflict(ports::CONFIRMATION_MISMATCH),
+        ports::PortError::BusyMarkdown => envelope::conflict(ports::MARKDOWN_BUSY),
     }
 }
 
@@ -760,6 +785,10 @@ fn response_status(error: &ports::PortError) -> u16 {
         // W8d: the vault read lane's two refusals.
         ports::PortError::VaultEncryptionDisabled => StatusCode::SERVICE_UNAVAILABLE.as_u16(),
         ports::PortError::VaultEntryTooLarge => StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+        // Markdown backend (phase 1): both refusals are `409` conflicts.
+        ports::PortError::ConfirmationMismatch | ports::PortError::BusyMarkdown => {
+            StatusCode::CONFLICT.as_u16()
+        }
     }
 }
 
@@ -777,6 +806,8 @@ fn error_variant_token(error: &ports::PortError) -> &'static str {
         ports::PortError::ShardFileMissing { .. } => "ShardFileMissing",
         ports::PortError::VaultEncryptionDisabled => "VaultEncryptionDisabled",
         ports::PortError::VaultEntryTooLarge => "VaultEntryTooLarge",
+        ports::PortError::ConfirmationMismatch => "ConfirmationMismatch",
+        ports::PortError::BusyMarkdown => "BusyMarkdown",
     }
 }
 

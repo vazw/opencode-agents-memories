@@ -25,18 +25,19 @@ use mem_embed::embedder::EmbedTask;
 use mem_episodic::milestone::{Contributor, Milestone};
 use serde_json::{Value, json};
 
+use mem_portability::markdown::MarkdownError;
 use mem_store::error::ShardModelMismatch;
 use mem_web::api::dto::{
-    MilestoneItemDto, ProjectRowDto, VaultCursorDto, VaultEntryDetailDto, VaultEntryDto,
-    VaultListDto,
+    MarkdownReconcileDto, MarkdownStatusDto, MilestoneItemDto, ProjectRowDto, VaultCursorDto,
+    VaultEntryDetailDto, VaultEntryDto, VaultListDto,
 };
 use mem_web::api::ports::{
     ApiServices, CatalogEntry, CleanupApplied, CleanupPreview, DedupReport, EmbedPort,
-    GraphNodeRow, MaintenancePort, MemoryPort, MemoryRow, MemoryStatsRow, MemoryUpdate,
-    MigrationReport, MigrationRunReport, MilestonePort, NewMemory, NewSkill, PortError,
-    ProfileChangelog, ProfileErasure, ProfilePort, ProfileRecord, PromptErasure, PromptPort,
-    PromptRow, SearchHit, SessionPort, ShardRef, Skill, SkillPatch, SkillPort, TagMigrationReport,
-    TagRow, VaultPort,
+    GraphNodeRow, MaintenancePort, MarkdownPort, MarkdownPortError, MemoryPort, MemoryRow,
+    MemoryStatsRow, MemoryUpdate, MigrationReport, MigrationRunReport, MilestonePort, NewMemory,
+    NewSkill, PortError, ProfileChangelog, ProfileErasure, ProfilePort, ProfileRecord,
+    PromptErasure, PromptPort, PromptRow, SearchHit, SessionPort, ShardRef, Skill, SkillPatch,
+    SkillPort, TagMigrationReport, TagRow, VaultPort,
 };
 
 /// The seeded project scope hash (16 lowercase hex).
@@ -141,6 +142,18 @@ struct FakeState {
     graph_missing_shards: Vec<(String, u32)>,
     /// `shards()` answers in reverse order (the shard-order independence case).
     reverse_shards: bool,
+    /// The fake markdown backend (blueprint 20261208-1103, Step 5): enabled with
+    /// zero missing by default so the pinned routes answer `success:true`.
+    markdown: FakeMarkdown,
+}
+
+/// The fake markdown backend's state.
+struct FakeMarkdown {
+    enabled: bool,
+    path: Option<String>,
+    missing: Vec<String>,
+    busy: bool,
+    deleted: usize,
 }
 
 /// The shared fake backend.
@@ -329,6 +342,13 @@ impl FakeBackend {
                 graph_vectors: HashMap::new(),
                 graph_missing_shards: Vec::new(),
                 reverse_shards: false,
+                markdown: FakeMarkdown {
+                    enabled: true,
+                    path: Some("/tmp/fake-markdown".to_string()),
+                    missing: Vec::new(),
+                    busy: false,
+                    deleted: 0,
+                },
             }),
             migrator: Arc::new(Mutex::new(TagMigrator::new())),
             calls: Mutex::new(Vec::new()),
@@ -382,6 +402,30 @@ impl FakeBackend {
             .find(|shard| shard.scope == Scope::User)
             .cloned()
             .expect("the user shard is seeded")
+    }
+
+    /// Seeds the fake markdown backend with `paths` as the notes it reports
+    /// missing, and returns the token it will accept (`"{n}:11111111"`).
+    pub fn set_markdown_missing(&self, paths: &[&str]) -> String {
+        let mut state = self.state.lock().expect("fake state lock");
+        state.markdown.missing = paths.iter().map(|path| (*path).to_string()).collect();
+        state.markdown.deleted = 0;
+        format!("{}:11111111", paths.len())
+    }
+
+    /// Turns the fake markdown backend on or off.
+    pub fn set_markdown_enabled(&self, enabled: bool) {
+        self.state.lock().expect("fake state lock").markdown.enabled = enabled;
+    }
+
+    /// Makes the next reindex answer `MarkdownError::Busy`.
+    pub fn set_markdown_busy(&self, busy: bool) {
+        self.state.lock().expect("fake state lock").markdown.busy = busy;
+    }
+
+    /// The number of rows the fake markdown backend has deleted.
+    pub fn markdown_deleted(&self) -> usize {
+        self.state.lock().expect("fake state lock").markdown.deleted
     }
 
     /// A snapshot of one memory row.
@@ -702,7 +746,7 @@ pub fn seeded_milestone() -> MilestoneItemDto {
     }
 }
 
-/// Wraps a fresh backend in the nine-port bundle.
+/// Wraps a fresh backend in the ten-port bundle.
 pub fn fake_services() -> (Arc<FakeBackend>, ApiServices) {
     let backend = Arc::new(FakeBackend::new());
     let services = ApiServices {
@@ -715,6 +759,7 @@ pub fn fake_services() -> (Arc<FakeBackend>, ApiServices) {
         sessions: backend.clone(),
         milestones: backend.clone(),
         vault: backend.clone(),
+        markdown: backend.clone(),
     };
     (backend, services)
 }
@@ -1750,6 +1795,72 @@ impl VaultPort for FakeBackend {
             entry,
             content_base64: FAKE_VAULT_CONTENT_BASE64.to_string(),
         }))
+    }
+}
+
+#[async_trait]
+impl MarkdownPort for FakeBackend {
+    async fn status(&self, container_tag: &str) -> Result<MarkdownStatusDto, MarkdownPortError> {
+        self.record(format!("markdown_status:{container_tag}"));
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| MarkdownError::Store("lock".into()))?;
+        let missing = state.markdown.missing.len();
+        Ok(MarkdownStatusDto {
+            enabled: state.markdown.enabled,
+            path: state.markdown.path.clone(),
+            file_count: missing,
+            indexed_count: missing,
+            missing_count: if state.markdown.enabled { missing } else { 0 },
+            last_reconcile_at: None,
+            watcher_active: false,
+        })
+    }
+
+    async fn reindex(
+        &self,
+        container_tag: &str,
+        confirm: Option<&str>,
+    ) -> Result<MarkdownReconcileDto, MarkdownPortError> {
+        self.record(format!("markdown_reindex:{container_tag}:{confirm:?}"));
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| MarkdownError::Store("lock".into()))?;
+        if !state.markdown.enabled {
+            return Err(MarkdownError::NotEnabled.into());
+        }
+        if state.markdown.busy {
+            return Err(MarkdownError::Busy.into());
+        }
+
+        let missing = state.markdown.missing.clone();
+        let expected = format!("{}:11111111", missing.len());
+        let mut deleted = 0;
+        if let Some(token) = confirm {
+            if token != expected {
+                return Err(MarkdownError::ConfirmationMismatch.into());
+            }
+            deleted = missing.len();
+            state.markdown.deleted += deleted;
+            state.markdown.missing.clear();
+        }
+        let applied = deleted > 0;
+        Ok(MarkdownReconcileDto {
+            scanned: missing.len(),
+            upserted: 0,
+            unchanged: 0,
+            deleted,
+            missing_on_disk: if applied { Vec::new() } else { missing.clone() },
+            errors: Vec::new(),
+            confirmation: if applied || missing.is_empty() {
+                None
+            } else {
+                Some(expected)
+            },
+            finished_at: NOW,
+        })
     }
 }
 

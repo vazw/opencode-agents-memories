@@ -31,8 +31,8 @@ fn router_with_fakes() -> (std::sync::Arc<common::fakes::FakeBackend>, axum::Rou
 async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
     assert_eq!(
         ROUTE_TABLE.len(),
-        47,
-        "the pinned table is 47 rows (Graph adds GET /api/graph; Step 5 adds GET /api/memories/{{id}})"
+        49,
+        "the pinned table is 49 rows (Graph adds GET /api/graph; Step 5 adds GET /api/memories/{{id}}; the markdown pair adds two more)"
     );
 
     let mut keys: Vec<(&str, &str)> = ROUTE_TABLE
@@ -52,8 +52,8 @@ async fn test_the_pinned_route_table_lists_every_upstream_endpoint() {
         .filter(|row| row.path.starts_with("/api/"))
         .count();
     assert_eq!(
-        api_rows, 45,
-        "43 upstream/port-only API rows + GET /api/graph + GET /api/memories/{{id}}"
+        api_rows, 47,
+        "45 upstream/port-only API rows + GET /api/graph + GET /api/memories/{{id}} + the markdown pair"
     );
 
     let catalog_rows = ROUTE_TABLE

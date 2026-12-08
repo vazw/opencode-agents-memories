@@ -834,6 +834,36 @@ pub struct VaultEntryDetailDto {
     pub content_base64: String,
 }
 
+/// `GET /api/markdown/status` data payload. `watcherActive` is `false`
+/// honestly: the backend polls, it does not watch.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownStatusDto {
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub file_count: usize,
+    pub indexed_count: usize,
+    pub missing_count: usize,
+    pub last_reconcile_at: Option<i64>,
+    pub watcher_active: bool,
+}
+
+/// `POST /api/markdown/reindex` data payload — one reconcile pass. A
+/// report-only pass carries `deleted: 0`, the full `missingOnDisk` list and a
+/// non-null `confirmation`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownReconcileDto {
+    pub scanned: usize,
+    pub upserted: usize,
+    pub unchanged: usize,
+    pub deleted: usize,
+    pub missing_on_disk: Vec<String>,
+    pub errors: Vec<String>,
+    pub confirmation: Option<String>,
+    pub finished_at: i64,
+}
+
 /// `GET /api/memories/{id}`: the full stored row, never the graph excerpt.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

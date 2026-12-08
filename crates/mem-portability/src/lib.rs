@@ -25,6 +25,7 @@ pub const CRATE_NAME: &str = "mem-portability";
 
 pub mod bundle;
 pub mod facts;
+pub mod markdown;
 pub mod service;
 
 pub use bundle::{
@@ -33,6 +34,7 @@ pub use bundle::{
     SchemaVersion, SourceInfo, StagingTier,
 };
 pub use facts::FactStore;
+pub use markdown::MarkdownError;
 pub use service::{
     ExportOptions, ImportReport, MAX_IMPORT_BYTES, MILESTONE_EXPORT_LIMIT, PortabilityService,
     RejectedEntry, ReplaceMode, ResolvedScope, SESSION_EXPORT_LIMIT, SkippedEntry, parse_bundle,

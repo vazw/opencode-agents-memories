@@ -24,7 +24,7 @@ The 6-key chat message surface controls chat-mode memory injection and capture b
 ## 2. Configuration Surface Census
 
 The table below itemizes every schema field:
-- `Config`: 89 fields (82 leaf fields + 7 composite structs)
+- `Config`: 91 fields (84 leaf fields + 7 composite structs)
 - `MemoryScope`: 1 leaf field
 - `Compaction`: 2 leaf fields
 - `ChatMessage`: 8 leaf fields
@@ -38,6 +38,8 @@ Row format: `| Struct | Field | Status | Reader / Disposition | Upstream Referen
 | Struct | Field | Status | Reader / Disposition | Upstream Reference |
 |---|---|---|---|---|
 | Config | storage_path | live | crates/mem-bridge/src/capture.rs:710 | example/opencode-mem/src/config.ts:321 |
+| Config | memory_backend | live | crates/mem-portability/src/markdown.rs | example/opencode-mem/src/config.ts:31 |
+| Config | markdown_path | live | crates/mem-portability/src/markdown.rs | example/opencode-mem/src/config.ts:32 |
 | Config | user_email_override | live | crates/mem-bridge/src/composition.rs:204 | example/opencode-mem/src/config.ts:322 |
 | Config | user_name_override | live | crates/mem-bridge/src/composition.rs:205 | example/opencode-mem/src/config.ts:323 |
 | Config | embedding_model | live | crates/mem-bridge/src/composition.rs:425 | example/opencode-mem/src/config.ts:324 |

@@ -19,6 +19,9 @@ extra tiers.
 | **extra** | the unknown top-level fields, preserved through the flattened map and re-emitted — the reason a bundle written by a newer version is never truncated. |
 | **prepare phase** | the import phase that computes every embedding, every tags embedding, every provenance metadata object and every milestone encoding **before the first insert**. A failure there is a **zero-write** failure. |
 | **compensating delete** | the write phase's rollback: the ids it CREATED are recorded, and a later failure deletes exactly those rows. A row that **replaced** a pre-existing row is never compensated (the replace mode is destructive by definition). |
+| **markdown reconcile** | one full scan of the configured `markdownPath`: every `.md` note is parsed, hashed and (only when changed) embedded into the `memories` index under `metadata.markdownRelPath`. Report-only by default; a vanished note is reported, never deleted without a confirmation token. |
+| **confirmation token** | the scope- and root-bound CAS over the missing set, wire form `"{n}:{first8}"`. It is injective over `(count, canonical root bytes, container tag, sorted paths)`; a stale or wrong token is `ConfirmationMismatch` with zero writes. |
+| **walk completeness** | the precondition of the missing set: `missing_on_disk` is non-empty only when every directory under the root enumerated successfully. Any `read_dir` open or iteration error aborts the missing set and its token for that pass. |
 
 ## Rules the crate owns
 
@@ -69,6 +72,15 @@ extra tiers.
   makes a larger single run implausible in practice). The `>10 000`
   compensation case is therefore bounded by the bundle cap, not by the
   listing limit.
+- The markdown reconciler (`markdown::Reconciler`) owns the folder's route into
+  the index and nothing else: it deletes a row only on an exact
+  `ConfirmationToken` match, is single-flight (`Busy` for a concurrent call),
+  and never deletes on an enumeration or read error. The folder walk, the
+  canonicalize and every note read run in `tokio::task::spawn_blocking` (never
+  inline on the async worker the poll shares with the web server). Its rows
+  carry `metadata.markdownRelPath`; the folder is plaintext and outside the
+  encrypted verbatim tier, and reconcile embeds note bodies with whatever
+  embedder the caller supplies.
 
 ## Boundaries
 

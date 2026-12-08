@@ -19,7 +19,8 @@
 // forceToolChoice, opencodeProvider, opencodeModel, opencodeVariant,
 // opencodeBaseUrl, embeddingApiUrl, embeddingApiKey, embeddingDimensions,
 // embeddingQueryPrefix, embeddingDocumentPrefix, embeddingMaxTokens,
-// chatMessage.injectionMarkers, userEmailOverride, userNameOverride — and every
+// chatMessage.injectionMarkers, userEmailOverride, userNameOverride,
+// markdownPath (only when memoryBackend is markdown) — and every
 // secret. Set those only when you mean to.
 //
 // Also not shown, because nothing in this build reads them (see the README's
@@ -29,6 +30,10 @@
   // move the store: the store root is the launch root (--storage-root /
   // OPENCODE_MEM_STORAGE_ROOT / $HOME/.opencode-mem/data).
   "storagePath": "~/.opencode-mem/data",
+  // Where a memory row's authoritative copy lives: "database" (the shipped
+  // behaviour) or "markdown" (the folder named by markdownPath; phase 1 is
+  // import-only).
+  "memoryBackend": "database",
   "embeddingModel": "Xenova/nomic-embed-text-v1",
 
   // Container-tag prefix for this project's memories.

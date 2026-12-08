@@ -1,28 +1,30 @@
 # 184 — A Markdown folder cannot be the source of truth; `memoryBackend` is silently tolerated
 
-Status: ready-for-agent — 2026-12-08 — phase 1 planned in blueprint `20261208-1015-markdown-vault-r1`
-(`.tmp/blueprints/blueprint-20261208-1015-markdown-vault-r1.md`, stamp `a8c718f92bf3`, AWAITING-APPROVAL):
+Status: ready-for-agent — 2026-12-08 — phase 1 planned in blueprint `20261208-1103-markdown-vault-r5`
+(`.tmp/blueprints/blueprint-20261208-1103-markdown-vault-r5.md`, stamp `0af409b664cc`, AWAITING-APPROVAL):
 validated `memoryBackend`/`markdownPath`, a folder walker/index in `mem-portability`, report-only reconcile
-with a state-bound confirmation, a `reconcile-markdown` CLI mode, `GET /api/markdown/status` +
-`POST /api/markdown/reindex`, and a 60 s poll.
-Filed: 2026-12-08 by the planning session (HEAD `24e4903`, tree clean, level with `origin/main`), from
+with a byte-exact, scope-bound confirmation token (`{n}:{first8}`), a `--mode=reconcile-markdown` CLI,
+`GET /api/markdown/status` + `POST /api/markdown/reindex` with typed 409 carriers, and a poll whose first
+pass is observable before shutdown.
+Filed: 2026-12-08 by the planning session, from
 `.tmp/drafts/draft-20261208T0701Z-vault-rename-and-markdown-vault.md` Part B and the measurement
-`.tmp/progress/measure-markdown-ab.md` — measured, not inferred.
+`.tmp/progress/measure-markdown-ab.md` — measured, not inferred. r5 incorporates plan gates 1–4
+(`.tmp/progress/20261208-1015-…gate-1.md`, `…-r2.gate-2.md`, `…-r3.gate-3.md`, `…-r4.gate-4.md`).
 
 ## The gap
 
 Upstream has a Markdown memory backend: `memoryBackend: "markdown"` plus `markdownPath` make a folder of
 `.md` files the source of truth, with the database as a rebuildable semantic-search index
-(`example/opencode-mem/src/config.ts:31-37`, walker `example/opencode-mem/src/services/markdown/`). This repo
-has neither key nor walker. `FileConfig` (`crates/mem-core/src/config/schema.rs:432-551`) is deliberately not
-`deny_unknown_fields`, so today
+(`example/opencode-mem/src/config.ts:31-36`, walker `example/opencode-mem/src/services/markdown/`). This repo
+has neither key nor walker. `FileConfig` (`crates/mem-core/src/config/schema.rs:425`, the
+`define_file_config!` macro) is deliberately not `deny_unknown_fields`, so today
 
 - a user who copies an upstream config writing `memoryBackend: "markdown"` gets a **clean config load**, and
 - their folder is **never read** — nothing scans it, nothing errors, nothing warns.
 
 That is the worst failure class of the feature: the user believes their notes are the store. The feature audit
-already ranks it **G2, "biggest gap"**, and `docs/agents/testing.md:246-250` records all five upstream markdown
-test files as `N-A` with exactly this note.
+ranks it **G2, "biggest gap"**; `docs/agents/testing.md:246-250` records all five upstream markdown test files
+as `N-A` with exactly this note.
 
 ## What the measurement settled
 
@@ -31,13 +33,12 @@ test files as `N-A` with exactly this note.
 - Design A (folder authoritative, reconcile deletes) turns a branch switch into `500 → 460 → 500` rows and
   handles a `git mv` as one delete + one insert (net 0 rows).
 - Design B (DB authoritative, never deletes) holds `500 → 500 → 500` but leaks **501 rows for 500 files after
-  one rename, permanently**, because it has no delete path at all.
-- 500 inserts alone cost 0.65–1.30 s before parsing or embedding, so "sub-second reconcile" is false: the
-  inserts, not the walk, dominate.
+  one rename, permanently**: it has no delete path at all.
+- 500 inserts alone cost 0.65–1.30 s before parsing or embedding, so "sub-second reconcile" is false.
 - Under A a debounced watcher can observe a **half-checked-out tree** and delete rows about to return.
 
 Owner ruling: **A with report-only deletion** — the folder is the source of truth, the DB is a rebuildable
-index, vanished notes are *reported*, and rows are deleted only on an explicit, state-bound confirmation.
+index, vanished notes are *reported*, rows are deleted only on an explicit, state-bound confirmation.
 
 ## The defect in one line
 
@@ -47,17 +48,32 @@ danger is the mirror image: a checkout, a stash or a mid-sync folder must never 
 ## Acceptance (phase 1)
 
 - An absent `memoryBackend` resolves to `"database"`, `markdown_path` is `None`, and nothing scans.
-- `memoryBackend: "markdown"` without `markdownPath` is a typed config error naming `markdownPath`.
-- Reconcile over a folder with missing notes reports them and leaves every row intact; a confirmation token
-  derived from the reported set is required to delete, and a stale token is refused.
-- A partial checkout reports its missing set, deletes nothing, and leaves the rows and their embeddings intact.
+- `memoryBackend: "markdown"` without `markdownPath` is a typed config error naming `markdownPath`; an
+  unknown backend value is a typed error naming the key and the accepted values.
+- Reconcile over a folder with missing notes reports them, deletes nothing, and returns a token in the wire
+  form `{n}:{first8}`.
+- The token is byte-exact and scope-bound: two equal-cardinality path sets whose sorted newline join is
+  identical produce different tokens; the same set under a different root (two real directories whose names
+  differ in one invalid byte) or a different tag produces a different token.
+- A pass whose walk could not enumerate a subtree produces **no missing set and no token**, with the
+  directory in `errors`; `status` computes `missingCount` under the same rule.
+- A filename that is not valid UTF-8 is a per-file error and is never indexed lossily.
+- A partial checkout reports its missing set and deletes nothing; once the tree settles, the earlier token no
+  longer matches and is refused with zero deletions.
+- An in-place content edit re-inserts the row with one upsert, one embed, and `deleted == 0` — the hash, not
+  the id or path, decides.
 - A note with a frontmatter `id` keeps one row across a rename; a bare note's rename is a *reported* pair that
   one confirmation heals.
-- The two new routes are in `ROUTE_TABLE` (auth-walled, pinned), and the encrypted verbatim tier is untouched:
-  a `<verbatim>` capture still lands in `mem-vault`, and a `.md` note never does.
+- `POST /api/markdown/reindex` with no body answers `200 success:true` with `deleted: 0` and the token; a
+  present-but-mismatched `confirm` is a `409` with a fixed body, and a concurrent reconcile is a distinct
+  `409` — neither is a 500.
+- Both routes are in `ROUTE_TABLE` (auth-walled, pinned at 49 rows), and the encrypted verbatim tier is
+  untouched: no `mem-portability` → `mem-vault` edge, so a `.md` note can never land in it.
+- A process launched with `memoryBackend: markdown` indexes the folder without waiting for an interval and
+  still shuts down cleanly; the first pass is observable before shutdown.
 
 ## Out of scope (phase 2/3)
 
 Write-through on capture and the resulting `not_erased` amendment; the `web-ui/` screen; `notify`/watch and
-mtime-incremental scanning; the `mem-vault` → `mem-verbatim` crate rename; anything under
-`example/opencode-mem/`.
+mtime-incremental scanning; an assertion that a running poll observes the cancel flag at its next tick;
+the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencode-mem/`.
