@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use mem_store::maintenance_reservation::{AcquiredReservation, ReservationError, acquire};
 
-/// Serialises the whole file: `/proc` is global, so one live nondumpable child
-/// makes every other expect-`Ok` fixture refuse.
+/// Serialises the whole file so parallel fixtures cannot race the same
+/// `.tmp/scratch` names. The file is no longer host-fragile — an unreadable
+/// `/proc/<pid>/fd` is skipped, not refused — so the lock no longer guards
+/// against some other test's nondumpable child changing an `Ok` verdict.
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
 /// How long any single handshake step may take.
@@ -321,73 +323,6 @@ fn process_state(pid: u32) -> Option<char> {
     after_comm.split_whitespace().next()?.chars().next()
 }
 
-/// Every same-uid process whose `/proc/<pid>/fd` is unreadable, as
-/// `(pid, comm, state)`. Time-varying by nature: a property, never a count.
-fn unreadable_same_uid_census() -> Vec<(u32, String, char)> {
-    let uid_text = effective_uid().to_string();
-    let mut census = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return census;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid_text) = name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = pid_text.parse::<u32>() else {
-            continue;
-        };
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-            continue;
-        };
-        let same_uid = status.lines().any(|line| {
-            let Some((key, value)) = line.split_once(':') else {
-                return false;
-            };
-            key == "Uid"
-                && value
-                    .split_whitespace()
-                    .nth(1)
-                    .is_some_and(|field| field == uid_text)
-        });
-        if !same_uid {
-            continue;
-        }
-        if std::fs::read_dir(format!("/proc/{pid}/fd")).is_err() {
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .unwrap_or_default()
-                .trim_end_matches('\n')
-                .to_string();
-            let state = process_state(pid).unwrap_or('?');
-            census.push((pid, comm, state));
-        }
-    }
-    census.sort();
-    census
-}
-
-/// The precondition both expect-`Ok` tests share: every same-uid process with
-/// an unreadable `fd/` is exempt — `comm=sshd-session` (the measured name
-/// heuristic) or state `Z` (the provably holder-free class the arm skips: a
-/// census zombie no longer confounds an expect-`Ok` verdict) — so the
-/// exemptions cover the whole host and an `Ok` is attributable to the code
-/// under test. On violation the full census is printed — a host artifact is
-/// never mistaken for a regression.
-fn assert_census_is_exempt_only() {
-    let census = unreadable_same_uid_census();
-    let foreign: Vec<&(u32, String, char)> = census
-        .iter()
-        .filter(|(_, comm, state)| comm != "sshd-session" && *state != 'Z')
-        .collect();
-    assert!(
-        foreign.is_empty(),
-        "every same-uid process with an unreadable /proc/<pid>/fd must be exempt \
-         (comm=sshd-session or state Z); census (pid, comm, state) = {census:?}, \
-         foreign = {foreign:?}"
-    );
-    println!("unreadable same-uid census (pid, comm, state) = {census:?}");
-}
-
 /// `Err(ActiveWriter)` exactly — variant equality, not `is_err()`.
 fn assert_active_writer(outcome: Result<AcquiredReservation, ReservationError>, context: &str) {
     match outcome {
@@ -407,9 +342,12 @@ fn assert_active_writer(outcome: Result<AcquiredReservation, ReservationError>, 
 // ---------------------------------------------------------------------------
 
 /// An unreadable `fd/` on a process whose `comm` is exactly `sshd-session` is
-/// skipped, and the acquire mints the reservation at the parent of the root.
+/// skipped. The name is no longer an input: an `sshd-session` holder neither
+/// refuses nor is special-cased — H3's outcome survives, its mechanism does
+/// not. T1 is the row that discriminates "skipped by unreadability" from "a
+/// name-only exemption".
 #[test]
-fn test_unreadable_fd_dir_of_sshd_session_process_is_exempt() {
+fn test_unreadable_fd_dir_of_sshd_session_process_is_skipped() {
     let _serial = fixture_lock();
     let base = fixture_base("t3");
     let root = base.join("data");
@@ -420,12 +358,11 @@ fn test_unreadable_fd_dir_of_sshd_session_process_is_exempt() {
         None,
         "the sshd-session fixture holds no descriptor"
     );
-    assert_census_is_exempt_only();
 
     let reservation = match acquire(&root, &root) {
         Ok(reservation) => reservation,
         Err(error) => {
-            panic!("an unreadable fd/ under comm=sshd-session must be exempt, got Err({error:?})")
+            panic!("an unreadable fd/ must be skipped, got Err({error:?})")
         }
     };
     let path = reservation.path().to_path_buf();
@@ -444,42 +381,38 @@ fn test_unreadable_fd_dir_of_sshd_session_process_is_exempt() {
 // T1/T2 — the posture, pinned (characterization: green on the shipped code)
 // ---------------------------------------------------------------------------
 
-/// An unreadable `fd/` on a non-`sshd-session` process still refuses, even
-/// though it holds nothing.
+/// An unreadable `fd/` on a non-`sshd-session` process that provably holds
+/// nothing is skipped, not refused: an unreadable directory cannot prove a
+/// holder, so the acquire mints the reservation. Mutant: restoring the
+/// fail-closed `return true` in the unreadable arm reds this row.
 #[test]
-fn test_unreadable_fd_dir_of_non_sshd_process_refuses() {
+fn test_unreadable_fd_dir_of_non_sshd_process_is_skipped() {
     let _serial = fixture_lock();
     let base = fixture_base("t1");
     let root = base.join("data");
     let fixture = FdFixture::spawn(&base, &root, "hold-nondumpable", None);
     assert_fixture_preconditions(fixture.pid, ExpectedComm::Not("sshd-session"), false);
     assert_eq!(fixture.holding_fd(), None);
-    // Bound-direction discriminator: while the live nondumpable child is up,
-    // the census must list it as a live, non-exempt entry — proving the
-    // exemption stays bounded to state `Z` and does not swallow this class.
-    let census = unreadable_same_uid_census();
-    assert!(
-        census
-            .iter()
-            .any(|(pid, _, state)| *pid == fixture.pid && *state != 'Z'),
-        "T1's live nondumpable child (pid {}) must be listed as a live, non-exempt \
-         census entry; census (pid, comm, state) = {census:?}",
-        fixture.pid
-    );
 
-    assert_active_writer(
-        acquire(&root, &root),
-        "an unreadable fd/ on a non-sshd-session process must refuse",
+    let reservation = acquire(&root, &root).unwrap_or_else(|e| {
+        panic!("an unreadable fd/ that provably holds nothing must not refuse, got Err({e:?})")
+    });
+    assert_eq!(
+        reservation.path(),
+        base.join(".opencode-mem-maintenance.lock")
     );
+    assert!(reservation.path().exists());
     fixture.release();
 }
 
-/// An unreadable `fd/` on a non-`sshd-session` process that DOES hold a
-/// descriptor under the root still refuses. The parent cannot read `fd/` under
-/// `dumpable=0`, so the child self-reads `readlink("/proc/self/fd/<n>")` and
-/// prints it; the parent asserts it resolves under the fixture root.
+/// The residual, pinned: a child that provably holds a descriptor under the
+/// root is skipped, because `dumpable=0` makes `fd/` unreadable to the parent —
+/// the parent can never verify that descriptor at acquire. The child
+/// self-reads `readlink("/proc/self/fd/<n>")` and prints it; the parent asserts
+/// it resolves under the fixture root, so this row is not vacuous. Pinned as
+/// `Ok`, not as safe.
 #[test]
-fn test_unreadable_fd_dir_of_non_sshd_process_holding_root_fd_refuses() {
+fn test_unreadable_fd_dir_of_non_sshd_process_holding_root_fd_is_skipped() {
     let _serial = fixture_lock();
     let base = fixture_base("t2");
     let root = base.join("data");
@@ -499,10 +432,18 @@ fn test_unreadable_fd_dir_of_non_sshd_process_holding_root_fd_refuses() {
         target.display()
     );
 
-    assert_active_writer(
-        acquire(&root, &root),
-        "an unreadable fd/ holding the root must refuse",
+    // ponytail: a descriptor hidden behind `dumpable=0` is undetectable at
+    // acquire; the operation lock, the snapshot rehash and the retained
+    // retired tree are the backstop. Upgrade when the fd scan can compare
+    // inodes rather than paths.
+    let reservation = acquire(&root, &root).unwrap_or_else(|e| {
+        panic!("an unreadable fd/ cannot be judged, so it must not refuse, got Err({e:?})")
+    });
+    assert_eq!(
+        reservation.path(),
+        base.join(".opencode-mem-maintenance.lock")
     );
+    assert!(reservation.path().exists());
     fixture.release();
 }
 
@@ -510,10 +451,11 @@ fn test_unreadable_fd_dir_of_non_sshd_process_holding_root_fd_refuses() {
 // T4 — the near-miss name
 // ---------------------------------------------------------------------------
 
-/// `comm=sshd` (the root-owned listener's name) is NOT the exempt class: only
-/// the exact `sshd-session` match may skip the refusal.
+/// `comm=sshd` (the root-owned listener's name) is not special-cased either:
+/// the class is "unreadable `fd/`", not a name. Mutant: refusing every
+/// unreadable `fd/` reds this row.
 #[test]
-fn test_unreadable_fd_dir_of_sshd_listener_process_refuses() {
+fn test_unreadable_fd_dir_of_sshd_listener_process_is_skipped() {
     let _serial = fixture_lock();
     let base = fixture_base("t4");
     let root = base.join("data");
@@ -521,7 +463,14 @@ fn test_unreadable_fd_dir_of_sshd_listener_process_refuses() {
     assert_fixture_preconditions(fixture.pid, ExpectedComm::Exact("sshd"), false);
     assert_eq!(fixture.holding_fd(), None);
 
-    assert_active_writer(acquire(&root, &root), "comm=sshd is not the exempt class");
+    let reservation = acquire(&root, &root).unwrap_or_else(|e| {
+        panic!("comm=sshd is not special-cased: an unreadable fd/ must be skipped, got Err({e:?})")
+    });
+    assert_eq!(
+        reservation.path(),
+        base.join(".opencode-mem-maintenance.lock")
+    );
+    assert!(reservation.path().exists());
     fixture.release();
 }
 
@@ -579,7 +528,6 @@ fn test_readable_fd_dir_of_non_holding_process_is_not_a_refusal() {
         None,
         "the idle fixture holds no descriptor"
     );
-    assert_census_is_exempt_only();
 
     let reservation = match acquire(&root, &root) {
         Ok(reservation) => reservation,
@@ -641,9 +589,6 @@ fn test_zombie_child_does_not_refuse_acquire() {
         effective_uid(),
         "the zombie must still run as this euid"
     );
-    // Exempt-direction discriminator: with the zombie unreaped, the census
-    // must list no non-exempt entry.
-    assert_census_is_exempt_only();
 
     let reservation = match acquire(&root, &root) {
         Ok(reservation) => reservation,

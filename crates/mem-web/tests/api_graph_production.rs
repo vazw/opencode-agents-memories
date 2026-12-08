@@ -42,6 +42,9 @@ struct RealStore {
     project_shards: Vec<ShardInfo>,
 }
 
+/// ponytail: `temp_dir_unique` returns a bare `PathBuf` with no `Drop`, so this
+/// still leaks its tree when a test panics before the call. Upgrade when a
+/// wave makes `temp_dir_unique` return a `TempDir`.
 fn cleanup(store: &RealStore) {
     let _ = std::fs::remove_dir_all(&store.config.storage_path);
 }
@@ -549,6 +552,7 @@ async fn measure_graph_budget() {
 #[tokio::test]
 async fn test_graph_reflects_a_pin_after_the_cache_is_warm() {
     let store = real_store("graph-prod-pin").await;
+    let storage_path = store.config.storage_path.clone();
     insert_row(
         &store.manager,
         &store.project_shards[0],
@@ -599,5 +603,11 @@ async fn test_graph_reflects_a_pin_after_the_cache_is_warm() {
         node[5],
         json!(1),
         "payload field 5 carries is_pinned: {node}"
+    );
+    cleanup(&store);
+    assert!(
+        !storage_path.exists(),
+        "the graph pin test must not leak its temp root: {}",
+        storage_path.display()
     );
 }

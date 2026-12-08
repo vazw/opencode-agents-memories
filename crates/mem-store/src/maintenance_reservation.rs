@@ -277,75 +277,11 @@ fn check_active_writer(storage_root: &Path) -> Result<(), ReservationError> {
     Ok(())
 }
 
-/// The `comm` value of OpenSSH's per-session leader — the one class exempted
-/// from the unreadable-`fd/` refusal (see [`comm_is_sshd_session`]).
-#[cfg(target_os = "linux")]
-const SSHD_SESSION_COMM: &str = "sshd-session";
-
-/// True when `/proc/<pid>/comm` is exactly `sshd-session`.
-///
-/// This is a **heuristic for one measured class, not an allowlist and not a
-/// trust signal**: any same-uid process can become "exempt" with one
-/// `prctl(PR_SET_NAME, "sshd-session")` call. An unreadable `comm` answers
-/// `false` (refuse), by construction.
-#[cfg(target_os = "linux")]
-fn comm_is_sshd_session(proc: &Path, pid_text: &str) -> bool {
-    std::fs::read_to_string(proc.join(pid_text).join("comm"))
-        .is_ok_and(|comm| comm.trim_end_matches('\n') == SSHD_SESSION_COMM)
-}
-
-/// True when the task state parsed from an ALREADY-read `/proc/<pid>/status`
-/// string is `Z` (zombie).
-///
-/// Task state is kernel-owned and not settable by any `prctl`, and a zombie's
-/// descriptor table was destroyed at exit, so this is evidence it holds no
-/// descriptor — unlike the [`comm_is_sshd_session`] name heuristic.
-///
-/// The parser anchors on the LAST `State:`-keyed line. That anchoring is
-/// structural, not a fix for an attack: the kernel emits `State:` in a fixed
-/// field order after `Name:`, and every field it renders after `State:` is
-/// kernel-formatted, so the kernel's own `State:` line is the last
-/// `State:`-keyed line in `status` whatever the `Name:` line renders as, and
-/// last-match selects the kernel's value under any rendering.
-///
-/// The forgery channel is narrower than it looks, and that is measured rather
-/// than argued: `comm` is the only user-controlled text in `status`, and
-/// `prctl(PR_SET_NAME)` does accept an embedded `\n` (any non-NUL byte,
-/// 15-byte cap), but on kernel 6.18.39_1 the kernel escapes newlines when
-/// rendering `Name:` (`seq_escape`): `PR_SET_NAME` of `"\nState:\tZ (forged)"`
-/// appears in `/proc/self/status` as one line in which the newline is the two
-/// characters backslash and `n`, and the only `State:`-keyed line is the
-/// kernel's own. No forged `State:` line is constructible there, so last-match
-/// is defence in depth, not a fix for a live hole. What would reopen it: a
-/// kernel or `/proc` renderer that emits `Name:` unescaped (`/proc/<pid>/stat`
-/// already renders `comm` raw, so escaping is per-file, not kernel-wide), or a
-/// `status` string from a non-`/proc` source. Keep the anchoring either way —
-/// it costs nothing, it is correct under any rendering, and dropping it would
-/// make this parser depend on that escaping instead, a worse dependency than
-/// the anchoring.
-///
-/// `test_status_is_zombie_parses_proc_status_state_line` pins the anchoring
-/// with a synthetic vector, so dropping it reds that test.
-#[cfg(target_os = "linux")]
-fn status_is_zombie(status: &str) -> bool {
-    status
-        .lines()
-        .rev()
-        .find_map(|line| {
-            line.split_once(':')
-                .filter(|(k, _)| *k == "State")
-                .map(|(_, v)| v)
-        })
-        .is_some_and(|v| v.trim_start().starts_with('Z'))
-}
-
 /// §E.2 S1a refusal 3 (open descriptors): walk `/proc/<pid>/fd` across
 /// same-uid live processes and refuse when one holds a descriptor resolving
-/// under the storage root. Fail closed on any unreadable directory, with two
-/// measured exceptions, both skipped: state-`Z` zombies (provably holder-free
-/// — MEASURED kernel 6.18.39_1 — a zombie's descriptor table is destroyed at
-/// exit) and processes whose `comm` is exactly `sshd-session` (OpenSSH's
-/// per-session leader; a heuristic, see [`comm_is_sshd_session`]).
+/// under the storage root. An unreadable `fd/` is skipped, not refused: it is
+/// the `dumpable=0` class by construction and cannot prove a holder. Unknown
+/// is not evidence.
 #[cfg(target_os = "linux")]
 fn live_process_holds_fd_under(storage_root: &Path, skip_pid: u32) -> bool {
     let canonical =
@@ -388,40 +324,27 @@ fn live_process_holds_fd_under(storage_root: &Path, skip_pid: u32) -> bool {
         let Ok(fds) = std::fs::read_dir(&fd_dir) else {
             // Invariant at this loop top: every not-yet-skipped same-uid pid
             // scanned so far either held no descriptor under the canonical
-            // root or was refused — `true` is returned only for a pid that is
-            // same-uid, non-exempt, and not provably holder-free. Each
-            // `/proc` entry is visited once and every branch returns or
-            // continues, so termination is unchanged.
+            // root or was skipped unjudged. Each `/proc` entry is visited
+            // once and every branch returns or continues, so termination is
+            // unchanged.
             //
-            // A state-`Z` zombie's descriptor table was destroyed at exit, so
-            // it cannot hold a descriptor under the root; skipped, not
-            // refused. State is kernel-owned (not settable by any prctl), and
-            // this parses the SAME `status` snapshot the uid check read — no
-            // second read, no new TOCTOU window.
-            //
-            // The live-nondumpable class is still refused: OpenSSH sets
-            // PR_SET_DUMPABLE=0 on its per-session leader, which makes that
-            // process's fd/ unreadable even to its own uid; the class was
-            // MEASURED holding no descriptor under the root, so it is skipped
-            // instead of refused. Every other unreadable process still fails
-            // closed.
+            // An unreadable `fd/` cannot prove a holder: it is the
+            // `dumpable=0` class by construction — file-capability binaries
+            // (`/bin/ping` carries `security.capability`), any
+            // `PR_SET_DUMPABLE(0)` daemon, and OpenSSH's per-session
+            // `sshd-session` leaders. MEASURED: the old fail-closed refusal
+            // made every acquire on the host answer `ActiveWriter` for as long
+            // as one such process lived, which is a production defect, not a
+            // transient. The operation/migration lock arm above and the
+            // readable-`fd` scan below stay the evidence; a descriptor hidden
+            // behind `dumpable=0` is undetectable here, which this module
+            // already disclaims.
             //
             // This is not a security boundary and must not be sold as one: a
             // same-uid process can write the storage root directly, with or
             // without a descriptor this function can see. The arm exists to
-            // catch *accidental* writers. The exemptions are also blind by
-            // construction (an sshd-session leader that DID hold a descriptor
-            // would be skipped too) and the name half self-assignable by any
-            // same-uid process via prctl(PR_SET_NAME, "sshd-session"): the
-            // name match is a heuristic for one measured class, not an
-            // allowlist and not a trust signal.
-            if status_is_zombie(&status) {
-                continue;
-            }
-            if comm_is_sshd_session(&proc, pid_text) {
-                continue;
-            }
-            return true;
+            // catch *accidental* writers.
+            continue;
         };
         for fd in fds.flatten() {
             let Ok(target) = std::fs::read_link(fd.path()) else {
@@ -725,32 +648,5 @@ mod tests {
         };
         assert!(body.start_time.is_some(), "live token readable");
         assert!(!holder_is_dead(&body), "a live holder is not dead");
-    }
-
-    /// Mutants separated by these vectors: key matched as `"state"` (case
-    /// miss) reds on vector 1; `trim_start` dropped reds on vector 1 (leading
-    /// `\t`); inverted comparator reds on vectors 2/4/5/6; first-match instead
-    /// of last-match reds on vector 3 (comm-injection via `Name:`, forged `Z`
-    /// before the kernel's real `State:` line — must stay false).
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_status_is_zombie_parses_proc_status_state_line() {
-        // Real-shaped zombie status: kernel State line, later keys follow.
-        assert!(status_is_zombie(
-            "Name:\tsh\nState:\tZ (zombie)\nTgid:\t42\n"
-        ));
-        // Sleeping live process.
-        assert!(!status_is_zombie("State:\tS (sleeping)\n"));
-        // comm-injection vector: forged `Z` line precedes the real State line;
-        // last-match must answer false.
-        assert!(!status_is_zombie(
-            "Name:\tx\nState:\tZ (forged)\nState:\tS (sleeping)\nTgid:\t1\n"
-        ));
-        // No State: line at all.
-        assert!(!status_is_zombie("Uid:\t1000\t1000\t1000\t1000\n"));
-        // Empty status.
-        assert!(!status_is_zombie(""));
-        // Empty State value (no tab, no state char).
-        assert!(!status_is_zombie("State:\n"));
     }
 }
