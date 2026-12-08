@@ -330,7 +330,7 @@ async fn test_purge_report_always_names_the_surviving_tier() {
         Erased::No,
         "D-19-8: retained, so the answer is known"
     );
-    assert_eq!(not_erased[2].tier, "vault");
+    assert_eq!(not_erased[2].tier, "mem-verbatim");
     assert_eq!(
         not_erased[2].erased,
         Erased::No,
@@ -1506,6 +1506,37 @@ async fn test_purge_vault_scope_flag_is_validated_before_any_store() {
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_purge_verbatim_scope_flag_is_validated_before_any_store() {
+    // The renamed spelling must reach the same sync validation as the alias:
+    // a fresh root, a satisfied `--confirm`, and only `--verbatim-scope` bad.
+    // Before the parse arm existed the token landed in `unknown` and the child
+    // exited 2 with "unknown argument"; after it, 64 with `purge.invalid_scope`.
+    let dir = TestDir::new("w8b-purge-verbatim-scope-flag");
+    let home = scratch_home("verbatim-scope-flag");
+    let mut args = purge_args(dir.path(), "p", "s", "a");
+    args.push("--verbatim-scope=zz".to_string());
+    let output = run_child(&home, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(64), "stderr: {stderr}");
+    assert!(
+        stderr.contains("purge.invalid_scope"),
+        "the refusal names the event: {stderr}"
+    );
+    assert!(
+        !dir.path().join("episodic.db").exists(),
+        "the sync validation refuses before the episodic store is opened"
+    );
+    assert!(
+        !dir.path().join("vault").exists(),
+        "no vault directory is created"
+    );
+    assert!(
+        !dir.path().join("vault-keys").exists(),
+        "no vault-keys directory is created"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
 async fn test_purge_session_process_exits_zero_and_reports_counts() {
     let seeded = seed(TestDir::new("w71-purge-cli-zero"), true).await;
     // Post-drop (issue 43 W6a) every open is legacy, so the seeding process owns
@@ -1542,7 +1573,7 @@ async fn test_purge_session_process_exits_zero_and_reports_counts() {
     assert_eq!(not_erased[0]["erased"], "No");
     assert_eq!(not_erased[1]["tier"], "milestones-recap");
     assert_eq!(not_erased[1]["erased"], "No");
-    assert_eq!(not_erased[2]["tier"], "vault");
+    assert_eq!(not_erased[2]["tier"], "mem-verbatim");
     assert_eq!(
         not_erased[2]["erased"], "No",
         "W8b: the leg exists, so the answer is known"
@@ -1571,8 +1602,12 @@ async fn test_purge_session_process_exits_zero_and_reports_counts() {
     );
     // The per-run vault facts: a store was supplied, so the leg ran; the
     // derived scope had no database, so its shape is one 16-hex skip.
-    assert_eq!(event["vault_leg"], "ran");
-    let skipped = event["vault"]["skipped_no_database"]
+    assert!(
+        event.get("vault_leg").is_none() && event.get("vault").is_none(),
+        "the rename is a documented break, not a duplicated key: {stdout}"
+    );
+    assert_eq!(event["verbatim_leg"], "ran");
+    let skipped = event["verbatim"]["skipped_no_database"]
         .as_array()
         .expect("skipped_no_database is an array");
     assert_eq!(
@@ -1589,7 +1624,7 @@ async fn test_purge_session_process_exits_zero_and_reports_counts() {
         "the skipped scope is 16 lowercase hex: {skipped_scope}"
     );
     assert!(
-        event["vault"]["unaddressed"]
+        event["verbatim"]["unaddressed"]
             .as_array()
             .expect("unaddressed is an array")
             .is_empty(),
@@ -1874,7 +1909,7 @@ async fn test_purge_does_not_touch_the_vault_directories() {
     assert_eq!(not_erased[0]["erased"], "No");
     assert_eq!(not_erased[1]["tier"], "milestones-recap");
     assert_eq!(not_erased[1]["erased"], "No");
-    assert_eq!(not_erased[2]["tier"], "vault");
+    assert_eq!(not_erased[2]["tier"], "mem-verbatim");
     assert_eq!(
         not_erased[2]["erased"], "No",
         "W8b: the leg exists, so the answer is known"
@@ -1889,8 +1924,12 @@ async fn test_purge_does_not_touch_the_vault_directories() {
     );
 
     // The unaddressed scope is reported by its 16-hex name, never a path.
-    assert_eq!(event["vault_leg"], "ran");
-    let unaddressed = event["vault"]["unaddressed"]
+    assert!(
+        event.get("vault_leg").is_none() && event.get("vault").is_none(),
+        "the rename is a documented break, not a duplicated key: {stdout}"
+    );
+    assert_eq!(event["verbatim_leg"], "ran");
+    let unaddressed = event["verbatim"]["unaddressed"]
         .as_array()
         .expect("unaddressed is an array");
     assert_eq!(unaddressed.len(), 1, "the fixture's one present scope");
@@ -1900,7 +1939,7 @@ async fn test_purge_does_not_touch_the_vault_directories() {
         "the unaddressed scope is the 16-hex directory name, not a path"
     );
     assert_eq!(
-        event["vault"]["skipped_no_database"]
+        event["verbatim"]["skipped_no_database"]
             .as_array()
             .expect("skipped_no_database is an array")
             .len(),

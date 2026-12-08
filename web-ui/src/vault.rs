@@ -31,10 +31,10 @@ use crate::state_block::{BlockKind, StateBlock};
 ///
 /// Deliberately not `ApiError`'s Display: the two arms must be tellable apart
 /// from the rendered text alone (`cannot be read` versus `server error 503`).
-pub const VAULT_DISABLED_COPY: &str = "This vault cannot be read: database encryption is disabled, so the vault is never created. Set databaseEncryptionEnabled to true in your config; it covers every store, not just the vault, and enabling it migrates existing data with .pre-encrypt backups and no way back.";
+pub const VAULT_DISABLED_COPY: &str = "This verbatim tier cannot be read: database encryption is disabled, so the verbatim tier is never created. Set databaseEncryptionEnabled to true in your config; it covers every store, not just the verbatim tier, and enabling it migrates existing data with .pre-encrypt backups and no way back.";
 
 /// The documented unwired-port (501) copy.
-pub const VAULT_UNAVAILABLE_COPY: &str = "The vault is not available in this build.";
+pub const VAULT_UNAVAILABLE_COPY: &str = "The verbatim tier is not available in this build.";
 
 /// One vault entry's metadata, exactly as the list route sends it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -327,10 +327,10 @@ pub fn VaultPanel() -> impl IntoView {
 
     view! {
         <section class="vault-screen" data-testid="vault-panel">
-            <h2>"Vault"</h2>
+            <h2>"Verbatim"</h2>
             <div class="vault-toolbar">
                 <span class="vault-hint">
-                    "Entries stored for the selected container tag. Content is read on demand."
+                    "Text you marked with <verbatim> or <vault>, encrypted at rest, for the selected container tag. Read-only: nothing here is edited."
                 </span>
                 <select
                     data-testid="vault-tag"
@@ -352,7 +352,7 @@ pub fn VaultPanel() -> impl IntoView {
                 None | Some(VaultOutcome::Loading) => view! {
                     <StateBlock
                         kind=BlockKind::Loading
-                        message="Loading vault…"
+                        message="Loading verbatim…"
                         class="state-loading"
                         testid="vault-state"
                     />
@@ -388,7 +388,7 @@ pub fn VaultPanel() -> impl IntoView {
                 Some(VaultOutcome::Ready(ready)) if ready.page.entries.is_empty() => view! {
                     <StateBlock
                         kind=BlockKind::Empty
-                        message="No vault entries for this tag."
+                        message="No verbatim entries for this tag."
                         class="state-empty"
                         testid="vault-state"
                     />

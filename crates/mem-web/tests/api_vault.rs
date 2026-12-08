@@ -20,13 +20,13 @@ use mem_web::web_auth::WebAuth;
 use common::fakes::{self, FAKE_MISSING_VAULT_HASH, FAKE_VAULT_HASH, FakeBackend, PROJECT_TAG};
 
 /// The exact `503` body of the encryption refusal.
-const VAULT_503_BODY: &str =
-    r#"{"success":false,"error":"vault unavailable: encryption disabled in this configuration"}"#;
+const VAULT_503_BODY: &str = r#"{"success":false,"error":"verbatim tier unavailable: encryption disabled in this configuration"}"#;
 /// The exact `413` body past the display cap.
-const VAULT_413_BODY: &str = r#"{"success":false,"error":"vault entry is too large to display"}"#;
+const VAULT_413_BODY: &str =
+    r#"{"success":false,"error":"verbatim entry is too large to display"}"#;
 
 async fn helper_response(error: PortError) -> common::RawResponse {
-    common::response_to_raw(port_failure("GET /api/vault", error)).await
+    common::response_to_raw(port_failure("GET /api/verbatim", error)).await
 }
 
 #[tokio::test]
@@ -132,7 +132,7 @@ async fn get(router: Router, path: &str) -> common::RawResponse {
 #[tokio::test]
 async fn test_vault_list_rejects_a_malformed_tag_without_echo() {
     let (backend, router) = fake_router();
-    let response = get(router, "/api/vault?tag=../../etc/passwd").await;
+    let response = get(router, "/api/verbatim?tag=../../etc/passwd").await;
 
     assert_eq!(
         response.status,
@@ -154,7 +154,7 @@ async fn test_vault_list_rejects_a_malformed_tag_without_echo() {
 #[tokio::test]
 async fn test_vault_detail_rejects_a_non_64_hex_id() {
     let (backend, router) = fake_router();
-    let response = get(router, &format!("/api/vault/ship-it?tag={PROJECT_TAG}")).await;
+    let response = get(router, &format!("/api/verbatim/ship-it?tag={PROJECT_TAG}")).await;
 
     assert_eq!(
         response.status,
@@ -175,7 +175,7 @@ async fn test_vault_detail_answers_404_for_a_missing_hash() {
     let (_backend, router) = fake_router();
     let response = get(
         router,
-        &format!("/api/vault/{FAKE_MISSING_VAULT_HASH}?tag={PROJECT_TAG}"),
+        &format!("/api/verbatim/{FAKE_MISSING_VAULT_HASH}?tag={PROJECT_TAG}"),
     )
     .await;
 
@@ -188,7 +188,7 @@ async fn test_vault_detail_answers_404_for_a_missing_hash() {
     );
     assert_eq!(
         response.body.as_slice(),
-        r#"{"success":false,"error":"Vault entry not found"}"#.as_bytes(),
+        r#"{"success":false,"error":"Verbatim entry not found"}"#.as_bytes(),
         "unexpected 404 body: {}",
         response.body_string()
     );
@@ -199,7 +199,7 @@ async fn test_vault_detail_answers_200_for_a_held_hash() {
     let (_backend, router) = fake_router();
     let response = get(
         router,
-        &format!("/api/vault/{FAKE_VAULT_HASH}?tag={PROJECT_TAG}"),
+        &format!("/api/verbatim/{FAKE_VAULT_HASH}?tag={PROJECT_TAG}"),
     )
     .await;
 
@@ -217,7 +217,7 @@ async fn test_vault_list_rejects_a_half_cursor() {
     let (_backend, router) = fake_router();
     let response = get(
         router,
-        &format!("/api/vault?tag={PROJECT_TAG}&beforeCreatedAt=1"),
+        &format!("/api/verbatim?tag={PROJECT_TAG}&beforeCreatedAt=1"),
     )
     .await;
 
@@ -230,7 +230,7 @@ async fn test_vault_list_rejects_a_half_cursor() {
     );
     assert_eq!(
         response.body.as_slice(),
-        r#"{"success":false,"error":"Invalid vault cursor"}"#.as_bytes(),
+        r#"{"success":false,"error":"Invalid verbatim cursor"}"#.as_bytes(),
         "unexpected half-cursor body: {}",
         response.body_string()
     );
@@ -239,7 +239,11 @@ async fn test_vault_list_rejects_a_half_cursor() {
 #[tokio::test]
 async fn test_vault_list_passes_the_clamped_limit() {
     let (backend, router) = fake_router();
-    let response = get(router, &format!("/api/vault?tag={PROJECT_TAG}&limit=10000")).await;
+    let response = get(
+        router,
+        &format!("/api/verbatim?tag={PROJECT_TAG}&limit=10000"),
+    )
+    .await;
     assert_eq!(
         response.status,
         200,
@@ -257,7 +261,7 @@ async fn test_vault_list_passes_the_clamped_limit() {
     );
 
     let (backend, router) = fake_router();
-    let response = get(router, &format!("/api/vault?tag={PROJECT_TAG}&limit=0")).await;
+    let response = get(router, &format!("/api/verbatim?tag={PROJECT_TAG}&limit=0")).await;
     assert_eq!(
         response.status,
         400,
@@ -283,7 +287,7 @@ async fn test_vault_list_answers_503_and_501_distinctly() {
     backend.fail_vault_list(PortError::VaultEncryptionDisabled);
     let refusal = get(
         router_with(services),
-        &format!("/api/vault?tag={PROJECT_TAG}"),
+        &format!("/api/verbatim?tag={PROJECT_TAG}"),
     )
     .await;
     assert_eq!(
@@ -299,7 +303,7 @@ async fn test_vault_list_answers_503_and_501_distinctly() {
     backend.fail_vault_list(PortError::Unavailable);
     let unwired = get(
         router_with(services),
-        &format!("/api/vault?tag={PROJECT_TAG}"),
+        &format!("/api/verbatim?tag={PROJECT_TAG}"),
     )
     .await;
     assert_eq!(
@@ -316,5 +320,37 @@ async fn test_vault_list_answers_503_and_501_distinctly() {
     assert_ne!(
         refusal.status, unwired.status,
         "the two failures must be distinguishable by status alone"
+    );
+}
+
+#[tokio::test]
+async fn test_the_old_vault_api_paths_stay_dead() {
+    // Decision 1 renames the route and deliberately adds no alias. Both old
+    // paths must fall through to the plain-text router fallback; a path that
+    // reached the verbatim handler would answer 200 instead (the fake holds
+    // FAKE_VAULT_HASH and the seeded project tag).
+    let (backend, router) = fake_router();
+    for path in [
+        "/api/vault".to_string(),
+        format!("/api/vault/{FAKE_VAULT_HASH}"),
+    ] {
+        let url = format!("{path}?tag={PROJECT_TAG}");
+        let response = get(router.clone(), &url).await;
+        assert_eq!(
+            response.status,
+            404,
+            "the old route must stay dead: {url}: {}",
+            response.body_string()
+        );
+        assert_eq!(
+            response.body_string(),
+            "Not Found",
+            "the old route answers the router fallback, not a handler: {url}"
+        );
+    }
+    assert!(
+        backend.calls().is_empty(),
+        "no old-path request may reach the vault port: {:?}",
+        backend.calls()
     );
 }

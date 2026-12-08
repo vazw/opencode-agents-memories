@@ -259,7 +259,7 @@ fn test_vault_screen_is_live_and_consumes_the_vault_endpoints() {
     );
     assert_eq!(
         web_ui::paths::endpoints_for(RouteId::Vault),
-        &["/api/vault", "/api/vault/{id}"]
+        &["/api/verbatim", "/api/verbatim/{id}"]
     );
 }
 

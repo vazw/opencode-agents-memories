@@ -240,7 +240,7 @@ pub const NOT_ERASED: [NotErasedTier; 3] = [
         reason: "the merged milestone summary and its embedding survive a contributor scrub; no re-summarization, no re-embed (owner ruling 2026-10-21)",
     },
     NotErasedTier {
-        tier: "vault",
+        tier: "mem-verbatim",
         erased: Erased::No,
         reason: "a purge erases rows only (logical deletion): encrypted page images and the WAL may retain ciphertext until the engine checkpoints, and a key holder can recover them until W8c destroys a key generation; manual: rows and scopes this run did not address survive",
     },
@@ -295,7 +295,7 @@ impl std::fmt::Display for PurgeError {
         match self {
             Self::InvalidScope(error) => write!(formatter, "{error}"),
             Self::InvalidVaultScope => formatter
-                .write_str("invalid vault scope: expected exactly 16 lowercase hex characters"),
+                .write_str("invalid verbatim scope: expected exactly 16 lowercase hex characters"),
             Self::Busy => formatter.write_str(
                 "another consolidation or purge, or a live engine, holds this storage root",
             ),
@@ -399,14 +399,14 @@ pub async fn purge_session_observed(
             .map_err(|error| PurgeError::Failed(error.to_string()))?;
         if !present {
             return Err(PurgeError::Failed(format!(
-                "vault scope override {scope} does not resolve"
+                "verbatim scope override {scope} does not resolve"
             )));
         }
         let key_present = mem_vault::scopes::scope_key_present(store.storage_path(), scope)
             .map_err(|error| PurgeError::Failed(error.to_string()))?;
         if !key_present {
             return Err(PurgeError::Failed(format!(
-                "vault scope override {scope} has no key material"
+                "verbatim scope override {scope} has no key material"
             )));
         }
     }
@@ -420,8 +420,7 @@ pub async fn purge_session_observed(
                 .map_err(|error| PurgeError::Failed(error.to_string()))?;
             if present {
                 return Err(PurgeError::Failed(format!(
-                    "purge_session was given no VaultStore while the same storage root holds \
-                     vault scope {scope}: refusing to report an erasure that skips the vault tier"
+                    "verbatim scope {scope}: refusing to report an erasure that skips the verbatim tier"
                 )));
             }
         }
@@ -548,14 +547,14 @@ async fn erase_locked(
                             // pre-lock, so an absent database now is a failure,
                             // never a silent report field.
                             return Err(PurgeError::Failed(format!(
-                                "vault scope override {scope} does not resolve"
+                                "verbatim scope override {scope} does not resolve"
                             )));
                         }
                     }
                     VaultEraseOutcome::Ran(counts) => {
                         if counts.remaining > 0 {
                             return Err(PurgeError::Failed(format!(
-                                "vault scope {scope} still holds {} row(s) after the purge",
+                                "verbatim scope {scope} still holds {} row(s) after the purge",
                                 counts.remaining
                             )));
                         }
@@ -761,8 +760,8 @@ fn print_completed(request: &PurgeRequest, report: &PurgeReport) {
             "fact_sources": report.facts.fact_sources,
         },
         "facts_leg": report.facts_leg.as_str(),
-        "vault_leg": report.vault_leg.as_str(),
-        "vault": {
+        "verbatim_leg": report.vault_leg.as_str(),
+        "verbatim": {
             "addressed": vault_addressed,
             "enumerated": report.vault.enumerated,
             "unaddressed": report.vault.unaddressed,

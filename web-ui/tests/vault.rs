@@ -69,7 +69,7 @@ fn test_404_maps_to_failed() {
 fn test_list_spec_carries_the_tag_and_the_limit() {
     let spec = vault_list_spec(TAG, 50, None);
     assert_eq!(spec.method, "GET");
-    assert_eq!(spec.path, "/api/vault");
+    assert_eq!(spec.path, "/api/verbatim");
     assert_eq!(
         spec.query,
         vec![
@@ -80,7 +80,7 @@ fn test_list_spec_carries_the_tag_and_the_limit() {
     );
     let url = build_url(&spec).expect("the list url builds");
     assert!(
-        url.starts_with(&format!("/api/vault?tag={TAG}&limit=50")),
+        url.starts_with(&format!("/api/verbatim?tag={TAG}&limit=50")),
         "the query begins with the tag: {url}"
     );
 }
@@ -107,11 +107,11 @@ fn test_detail_spec_percent_encodes_the_hash_through_fill() {
     let spec = vault_detail_spec(TAG, "ab/cd ef");
     assert_eq!(spec.method, "GET");
     assert_eq!(
-        spec.path, "/api/vault/ab%2Fcd%20ef",
+        spec.path, "/api/verbatim/ab%2Fcd%20ef",
         "the hash is one path segment, so `/` and a space are encoded"
     );
     assert_eq!(spec.query, vec![("tag".to_string(), TAG.to_string())]);
 
     let held = vault_detail_spec(TAG, &"ab".repeat(32));
-    assert_eq!(held.path, format!("/api/vault/{}", "ab".repeat(32)));
+    assert_eq!(held.path, format!("/api/verbatim/{}", "ab".repeat(32)));
 }

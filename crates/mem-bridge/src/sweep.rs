@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(rows.len(), 3, "three surviving tiers, vault included");
         assert_eq!(rows[0]["erased"], "No");
         assert_eq!(rows[1]["erased"], "No");
-        assert_eq!(rows[2]["tier"], "vault");
+        assert_eq!(rows[2]["tier"], "mem-verbatim");
         assert_eq!(
             rows[2]["erased"], "No",
             "W8b: the leg exists, so the answer is known"

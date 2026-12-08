@@ -194,10 +194,10 @@ fn canonical(row: &RouteSpec) -> Canonical {
                 None,
             ),
             // W8d: the vault read surface, scoped by the seeded container tag.
-            ("GET", "/api/vault") => ("GET", format!("/api/vault?tag={PROJECT_TAG}"), None),
-            ("GET", "/api/vault/{id}") => (
+            ("GET", "/api/verbatim") => ("GET", format!("/api/verbatim?tag={PROJECT_TAG}"), None),
+            ("GET", "/api/verbatim/{id}") => (
                 "GET",
-                format!("/api/vault/{FAKE_VAULT_HASH}?tag={PROJECT_TAG}"),
+                format!("/api/verbatim/{FAKE_VAULT_HASH}?tag={PROJECT_TAG}"),
                 None,
             ),
             ("DELETE", "/api/projects/{project_id}/sessions/{session_id}") => (

@@ -82,7 +82,7 @@ impl RouteId {
             Self::SessionHistory => "session-history",
             Self::Agents => "agents",
             Self::Stats => "stats",
-            Self::Vault => "vault",
+            Self::Vault => "verbatim",
             Self::Graph => "graph",
         }
     }
@@ -165,8 +165,8 @@ pub const ROUTES: &[RouteSpec] = &[
     // W8d: the read-only vault screen (no upstream counterpart).
     RouteSpec {
         id: RouteId::Vault,
-        path: "/vault",
-        label: "Vault",
+        path: "/verbatim",
+        label: "Verbatim",
         owner: Owner::ThisWave,
     },
     // Memory Explorer Graph: the port-local hub screen (no upstream counterpart).

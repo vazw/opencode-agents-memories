@@ -21,7 +21,7 @@ fn test_route_table_declares_the_upstream_and_port_paths() {
         (RouteId::Agents, "/agents"),
         (RouteId::Stats, "/stats"),
         // W8d: the read-only vault screen.
-        (RouteId::Vault, "/vault"),
+        (RouteId::Vault, "/verbatim"),
         // Memory Explorer Graph: the port-local hub screen.
         (RouteId::Graph, "/graph"),
     ];
@@ -84,6 +84,11 @@ fn test_route_table_has_twelve_entries_with_the_graph_route() {
         spec.owner,
         Owner::ThisWave,
         "the stats route is this wave's"
+    );
+    assert_eq!(
+        route(RouteId::Vault).label,
+        "Verbatim",
+        "the nav label is user copy"
     );
 }
 

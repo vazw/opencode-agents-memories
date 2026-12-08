@@ -232,20 +232,22 @@ the `-32002` code row, the exit-code-75 row, the status-file-format row.
 - **`--mode=purge-session`** — the one sanctioned erasure path. Flags:
   `--project`, `--session`, `--agent` (all three: the triple is the key),
   `--confirm="{project}:{session}:{agent}"` (verbatim) and the repeatable
-  `--vault-scope <16hex>` (additional vault scopes beyond the derived default).
+  `--verbatim-scope <16hex>` (additional verbatim-tier scopes beyond the derived
+  default; `--vault-scope` is a permanent alias).
   Root: `--storage-root`, else `OPENCODE_MEM_STORAGE_ROOT`, else
   `$HOME/.opencode-mem/data` (the JSONC `storagePath` is NOT the engine
   root). It takes the same in-process gate and cross-process operation lock
   as consolidation, BEFORE the milestone pre-scan; the facts leg runs first,
-  the episodic leg second and the vault leg third. It skips the facts leg
+  the episodic leg second and the verbatim leg third. It skips the facts leg
   entirely when `{root}/facts.db` is absent (`facts_leg = "skipped_no_database"`,
   never creates the file). Exit codes: **0** erased, **64** usage/confirmation/
   scope, **74** store-or-IO, **75** busy. Success prints exactly one JSON
-  line with counts, `vault_leg`, a `vault` object (addressed `[scope, matched,
+  line with counts, `verbatim_leg`, a `verbatim` object (addressed `[scope, matched,
   erased]`, `enumerated`, `unaddressed`, `skipped_no_database` — scope hashes and
   counts only) and a mandatory, non-empty `not_erased` array naming the three
   surviving tiers, each with `erased: Yes|No`; the vault row is `No` (rows are
-  deleted, D-14's residuals survive, `Yes` waits on W8c's key destruction).
+  deleted, D-14's residuals survive, `Yes` waits on W8c's key destruction); the
+  verbatim row is `No`, and its `tier` value is `mem-verbatim`.
 - **Chat capture gate** (issue 98) — `chatMessage.enabled` is enforced on the
   chat-capture path only: `CaptureService::chat_capture_enabled` is the single
   resolved value (builder `with_chat_capture_enabled`, default `true` =

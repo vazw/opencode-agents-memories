@@ -150,3 +150,17 @@ fn test_vault_store_takes_one_config_and_reports_its_root() {
         );
     }
 }
+
+#[test]
+fn test_frozen_storage_surface_literals() {
+    // Phase 0 renames what users read; these five strings are what existing
+    // installs are made of. Renaming any of them is a migration, and the
+    // content-hash label is silent data loss (ADR-0012 D-7(d)).
+    use mem_vault::hmac::CONTENT_HASH_LABEL;
+    use mem_vault::schema::{VAULT_DB_NAME, VAULT_DIR, VAULT_KEYS_DIR, VAULT_MARKER_NAME};
+    assert_eq!(VAULT_DIR, "vault");
+    assert_eq!(VAULT_KEYS_DIR, "vault-keys");
+    assert_eq!(VAULT_DB_NAME, "vault.db");
+    assert_eq!(VAULT_MARKER_NAME, ".vault-encrypted-v1");
+    assert_eq!(CONTENT_HASH_LABEL, "mem-vault/content-hash/v1");
+}

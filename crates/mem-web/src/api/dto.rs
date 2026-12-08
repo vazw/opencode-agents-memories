@@ -382,7 +382,7 @@ pub fn not_erased_map(vault_erased: Option<bool>) -> Vec<NotErasedEntryDto> {
     };
     vec![
         NotErasedEntryDto {
-            tier: "vault",
+            tier: "mem-verbatim",
             erased: vault,
             reason: "encrypted at rest; the sweep excludes it (ADR-0012 D-14, ADR-0019 D-19-6)",
         },

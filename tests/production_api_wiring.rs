@@ -2347,8 +2347,7 @@ const VAULT_TAG: &str = "mem_project_0123456789abcdef";
 /// The vault scope hash behind [`VAULT_TAG`].
 const VAULT_SCOPE: &str = "0123456789abcdef";
 /// The exact `503` body an encryption-off configuration answers.
-const VAULT_DISABLED_BODY: &str =
-    r#"{"success":false,"error":"vault unavailable: encryption disabled in this configuration"}"#;
+const VAULT_DISABLED_BODY: &str = r#"{"success":false,"error":"verbatim tier unavailable: encryption disabled in this configuration"}"#;
 
 /// Puts one vault row through a real `VaultStore` and answers its hash.
 ///
@@ -2404,14 +2403,18 @@ fn test_production_wiring_answers_503_for_the_vault_read_route() {
     let _child = spawn_engine_with_home(&storage, port, &dist, &stderr_path, &home);
     wait_for_port(port);
 
-    let (status, raw) = http_get(port, "/api/vault", None);
+    let (status, raw) = http_get(port, "/api/verbatim", None);
     assert_eq!(
         status, 401,
         "a token-less vault request must answer 401 (and write the token): {raw}"
     );
     let token = wait_for_token(&storage.join(".auth-token"));
 
-    let (status, raw) = http_get(port, &format!("/api/vault?tag={VAULT_TAG}"), Some(&token));
+    let (status, raw) = http_get(
+        port,
+        &format!("/api/verbatim?tag={VAULT_TAG}"),
+        Some(&token),
+    );
     assert_eq!(
         status, 503,
         "the binary wires the vault port and the default config leaves encryption off: {raw}"
@@ -2459,11 +2462,15 @@ fn test_vault_list_never_carries_the_entry_payload() {
     let _child = spawn_engine_with_home(&storage, port, &dist, &stderr_path, &home);
     wait_for_port(port);
 
-    let (status, raw) = http_get(port, "/api/vault", None);
+    let (status, raw) = http_get(port, "/api/verbatim", None);
     assert_eq!(status, 401, "a token-less request answers 401: {raw}");
     let token = wait_for_token(&storage.join(".auth-token"));
 
-    let (status, raw) = http_get(port, &format!("/api/vault?tag={VAULT_TAG}"), Some(&token));
+    let (status, raw) = http_get(
+        port,
+        &format!("/api/verbatim?tag={VAULT_TAG}"),
+        Some(&token),
+    );
     assert_eq!(status, 200, "the seeded row is served: {raw}");
     let body = response_body(&raw);
 

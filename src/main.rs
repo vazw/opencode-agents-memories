@@ -115,7 +115,9 @@ Options:
   --session <id>          purge-session: session id
   --agent <id>            purge-session: agent id
   --confirm <token>       purge-session: the printed confirmation token
-  --vault-scope <16hex>   purge-session: additional vault scope (repeatable);
+  --verbatim-scope <16hex>
+                          purge-session: additional verbatim-tier scope
+                          (repeatable); --vault-scope is a permanent alias;
                           ignored by other modes
   --scope <tag>           reembed-scope: container tag to re-embed
   --apply                 reap-shards: perform the reap (dry run otherwise);
@@ -339,9 +341,9 @@ struct ParsedArgs {
     session: Option<String>,
     agent: Option<String>,
     confirm: Option<String>,
-    /// Additional vault scopes to erase (`purge-session --vault-scope`,
-    /// repeatable). Empty unless supplied; the derived default is always
-    /// addressed.
+    /// Additional vault scopes to erase (`purge-session --verbatim-scope`,
+    /// alias `--vault-scope`; repeatable). Empty unless supplied; the derived
+    /// default is always addressed.
     vault_scopes: Vec<String>,
     scope: Option<String>,
     /// The private consolidation plan path (`consolidate-shards`).
@@ -388,7 +390,7 @@ fn parse_args<I: Iterator<Item = (String, Option<String>)>>(args: I) -> ParsedAr
             "--session" | "session" => parsed.session = inline,
             "--agent" | "agent" => parsed.agent = inline,
             "--confirm" | "confirm" => parsed.confirm = inline,
-            "--vault-scope" | "vault-scope" => {
+            "--verbatim-scope" | "verbatim-scope" | "--vault-scope" | "vault-scope" => {
                 if let Some(scope) = inline {
                     parsed.vault_scopes.push(scope);
                 }
@@ -477,6 +479,7 @@ fn main() {
                 || arg == "--session"
                 || arg == "--agent"
                 || arg == "--confirm"
+                || arg == "--verbatim-scope"
                 || arg == "--vault-scope"
                 || arg == "--scope"
                 || arg == "--plan"
@@ -523,6 +526,8 @@ fn main() {
                 | "agent"
                 | "--confirm"
                 | "confirm"
+                | "--verbatim-scope"
+                | "verbatim-scope"
                 | "--vault-scope"
                 | "vault-scope"
         )
@@ -673,7 +678,8 @@ fn main() {
         } else if mode == "purge-session" {
             // W8b: the vault scopes are validated synchronously and FIRST —
             // before `--confirm` is examined and before any store is opened
-            // (exit 64). An invalid `--vault-scope` is refused regardless of
+            // (exit 64). An invalid `--verbatim-scope` (alias
+            // `--vault-scope`) is refused regardless of
             // the confirmation state.
             if mem_bridge::purge::validate_vault_scopes(&args.vault_scopes).is_err() {
                 structured_stderr(
@@ -1126,5 +1132,37 @@ mod tests {
             "a bare --apply is not an inline value"
         );
         assert!(USAGE.contains("sweep"), "the usage text names the mode");
+    }
+
+    #[test]
+    fn test_verbatim_scope_flag_and_its_legacy_alias_parse_to_the_same_field() {
+        for name in [
+            "--verbatim-scope",
+            "verbatim-scope",
+            "--vault-scope",
+            "vault-scope",
+        ] {
+            let parsed = parse_args(
+                vec![(name.to_string(), Some("0123456789abcdef".to_string()))].into_iter(),
+            );
+            assert_eq!(
+                parsed.vault_scopes,
+                ["0123456789abcdef"],
+                "{name} must fill vault_scopes"
+            );
+            assert!(
+                parsed.unknown.is_empty(),
+                "{name} must not fall through to unknown: {:?}",
+                parsed.unknown
+            );
+        }
+        assert!(
+            USAGE.contains("--verbatim-scope"),
+            "the usage text names the flag"
+        );
+        assert!(
+            USAGE.contains("--vault-scope"),
+            "the usage text documents the permanent alias"
+        );
     }
 }

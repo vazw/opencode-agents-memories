@@ -266,12 +266,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         id: EndpointId::ListVaultEntries,
         method: "GET",
-        template: "/api/vault",
+        template: "/api/verbatim",
     },
     EndpointSpec {
         id: EndpointId::GetVaultEntry,
         method: "GET",
-        template: "/api/vault/{id}",
+        template: "/api/verbatim/{id}",
     },
     // Memory Explorer Graph: the scoped bucket projection.
     EndpointSpec {
@@ -412,9 +412,9 @@ const SESSION_PATHS: &[&str] = &[
 
 const STATS_PATHS: &[&str] = &["/api/stats"];
 
-/// W8d: the tag's page, then one entry's payload. `/api/vault` first — the
+/// W8d: the tag's page, then one entry's payload. `/api/verbatim` first — the
 /// panel resolves the tag from `/api/tags` before either of these.
-const VAULT_PATHS: &[&str] = &["/api/vault", "/api/vault/{id}"];
+const VAULT_PATHS: &[&str] = &["/api/verbatim", "/api/verbatim/{id}"];
 
 /// Memory Explorer Graph: one whole-store read; the screen paints the map and
 /// the detail panel reads a single memory on demand.

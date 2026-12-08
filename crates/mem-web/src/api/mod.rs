@@ -412,14 +412,14 @@ pub const ROUTE_TABLE: [RouteSpec; 47] = [
     // W8d — port-only: the vault read surface (no upstream counterpart).
     RouteSpec {
         method: "GET",
-        path: "/api/vault",
+        path: "/api/verbatim",
         upstream_line: "n/a — port-only (vault read slice)",
         module: "api/vault.rs",
         expectation: RouteExpectation::Success,
     },
     RouteSpec {
         method: "GET",
-        path: "/api/vault/{id}",
+        path: "/api/verbatim/{id}",
         upstream_line: "n/a — port-only (vault read slice)",
         module: "api/vault.rs",
         expectation: RouteExpectation::Success,
@@ -555,8 +555,8 @@ pub fn api_router() -> Router<Arc<AppState>> {
             get(milestones::list_milestones),
         )
         // W8d: the read-only vault surface (port-only; no upstream counterpart).
-        .route("/api/vault", get(vault::list_vault_entries))
-        .route("/api/vault/{id}", get(vault::get_vault_entry))
+        .route("/api/verbatim", get(vault::list_vault_entries))
+        .route("/api/verbatim/{id}", get(vault::get_vault_entry))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
 }
 

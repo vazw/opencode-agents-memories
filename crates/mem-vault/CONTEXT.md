@@ -1,9 +1,12 @@
 # mem-vault — domain context
 
-**Purpose:** the verbatim, encrypted, per-project vault tier: one key per scope
-hash, one encrypted `vault.db` per scope, keyed content ids (`content_hash`),
-a v1 schema, and a content write/read path (`put`/`get`) whose identity is
-derived from the store's cached `KeyHex`.
+**Purpose:** the verbatim tier (`mem-verbatim`): encrypted, per-project, one key
+per scope hash, one encrypted `vault.db` per scope, keyed content ids
+(`content_hash`), a v1 schema, and a content write/read path (`put`/`get`) whose
+identity is derived from the store's cached `KeyHex`. The on-disk names
+(`vault/`, `vault-keys/`, `vault.db`, `.vault-encrypted-v1`) and the HMAC domain
+string are frozen: renaming any of them is a migration, and the HMAC label one is
+silent row-identity loss.
 
 Design authority: `docs/adr/0012-vault-key-custody.md` (D-1 … D-18). Encryption
 of the global shards stays ADR-0004's, untouched (D-12).
@@ -55,7 +58,7 @@ of the global shards stays ADR-0004's, untouched (D-12).
   one key; sharing it would encrypt a fresh file with the wrong scope's key —
   silent and unrecoverable.
 - **`content_hash` is byte-exact** over the content: no normalization, no
-  whitespace collapsing, no case folding. The vault is L0.
+  whitespace collapsing, no case folding. The verbatim tier is L0.
 
 ## Content path (W8a)
 

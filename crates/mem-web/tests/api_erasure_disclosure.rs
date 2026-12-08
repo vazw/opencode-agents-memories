@@ -455,23 +455,27 @@ async fn test_a_failed_stamp_read_answers_sweep_failed() {
 #[test]
 fn test_vault_tri_state_is_unknown_on_a_failed_open_and_no_when_known() {
     let unknown = not_erased_map(None);
+    assert!(
+        unknown.iter().all(|entry| entry.tier != "vault"),
+        "no stale tier string in the map"
+    );
     let vault = unknown
         .iter()
-        .find(|entry| entry.tier == "vault")
+        .find(|entry| entry.tier == "mem-verbatim")
         .expect("the vault tier is always listed");
     assert_eq!(vault.erased, "unknown", "a failed open is never `no`");
 
     let known = not_erased_map(Some(false));
     let vault = known
         .iter()
-        .find(|entry| entry.tier == "vault")
+        .find(|entry| entry.tier == "mem-verbatim")
         .expect("the vault tier is always listed");
     assert_eq!(vault.erased, "no");
 
     let erased = not_erased_map(Some(true));
     let vault = erased
         .iter()
-        .find(|entry| entry.tier == "vault")
+        .find(|entry| entry.tier == "mem-verbatim")
         .expect("the vault tier is always listed");
     assert_eq!(vault.erased, "yes");
 

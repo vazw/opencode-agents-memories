@@ -25,13 +25,13 @@ use super::{parse_positive, port_failure, query_first};
 use crate::server::AppState;
 
 /// The fixed `400` of a vault id that is not 64 lowercase hex.
-pub const INVALID_VAULT_ID: &str = "Invalid vault entry id";
+pub const INVALID_VAULT_ID: &str = "Invalid verbatim entry id";
 
 /// The fixed `400` of a cursor that is half-present or malformed.
-pub const INVALID_VAULT_CURSOR: &str = "Invalid vault cursor";
+pub const INVALID_VAULT_CURSOR: &str = "Invalid verbatim cursor";
 
 /// The fixed `404` of a well-formed id the vault does not hold.
-pub const VAULT_ENTRY_NOT_FOUND: &str = "Vault entry not found";
+pub const VAULT_ENTRY_NOT_FOUND: &str = "Verbatim entry not found";
 
 /// The vault's entry id shape: 64 lowercase hex (the store's id, wire form).
 fn is_64_lower_hex(value: &str) -> bool {
@@ -60,7 +60,7 @@ pub async fn list_vault_entries(
     };
     match state.api.vault.list(&scoped, limit, cursor).await {
         Ok(page) => envelope::ok(&page),
-        Err(error) => port_failure("GET /api/vault", error),
+        Err(error) => port_failure("GET /api/verbatim", error),
     }
 }
 
@@ -83,7 +83,7 @@ pub async fn get_vault_entry(
             StatusCode::NOT_FOUND,
             envelope::error(VAULT_ENTRY_NOT_FOUND),
         ),
-        Err(error) => port_failure("GET /api/vault/{id}", error),
+        Err(error) => port_failure("GET /api/verbatim/{id}", error),
     }
 }
 

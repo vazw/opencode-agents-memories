@@ -51,6 +51,22 @@ bullets appended after it; the Consequences **Neutral / forward** subsection exc
 third bullet, which no longer claims the crate has no consumer; and every References entry
 except the one appended below.
 
+**Naming amendment (2026-12-08).** The encrypted tier this ADR governs is the
+**verbatim tier**, shipped as `mem-verbatim`; the word "vault" is freed for the
+plaintext Markdown-notes feature that follows. Five strings are explicitly *not*
+renamed, because each is part of the tier's identity rather than its name:
+`{root}/vault/`, `{root}/vault-keys/{scope}.key`, `vault.db`,
+`.vault-encrypted-v1`, and the HMAC domain string `"mem-vault/content-hash/v1"`.
+Moving a path orphans every existing install; moving key material turns a
+recoverable delete into permanent lockout; and changing the HMAC label changes
+`k_mac`, therefore every `content_hash`, therefore every stored row's identity —
+silently, with no rekey (D-7(d)). Three edges break on purpose and are documented
+breaks rather than aliases: the `purge.completed` keys become `verbatim_leg` and
+`verbatim` with `tier: "mem-verbatim"`; the REST route becomes
+`/api/verbatim`(+`/{id}`) with no `/api/vault` alias; and `--verbatim-scope`
+becomes the flag while `--vault-scope` stays as a permanent alias. The body above
+is left as written, because its decision numbers are cited from code.
+
 ## Context
 
 The five-tier model (ADR-0009) gives the vault tier the one job no other tier can do:

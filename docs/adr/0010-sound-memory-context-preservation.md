@@ -69,6 +69,11 @@ Compression is applied differently per tier, based on information type:
 | **Episodic (Tier 3)** | Segment-preserving (L4) | Raw segments, activate on demand | Must preserve sequential dependencies |
 | **Vault (Tier 4)** | None (L0) | Verbatim, immutable | Exact bytes must be preserved |
 
+*Naming note (2026-12-08): the tier row above still says "Vault" because this
+dated record is amended by note, not rewritten; that tier is now the **verbatim
+tier** (`mem-verbatim`). The decision is unchanged, and D-6's "NOT vault" now
+reads "NOT verbatim" and remains the correct instruction.*
+
 **Rationale:** The "compression safety test" (Problem #7): sequential order matters for episodic, exact wording matters for vault, stability allows compression for profile.
 
 ### D-4 — Verification Against Raw Source

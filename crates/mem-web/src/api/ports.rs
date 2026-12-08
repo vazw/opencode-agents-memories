@@ -505,10 +505,10 @@ pub enum PortError {
 
 /// The vault read lane's `503` body (D-3: an encryption-off configuration).
 pub const VAULT_ENCRYPTION_DISABLED: &str =
-    "vault unavailable: encryption disabled in this configuration";
+    "verbatim tier unavailable: encryption disabled in this configuration";
 
 /// The vault detail lane's `413` body (an entry past the display cap).
-pub const VAULT_ENTRY_TOO_LARGE: &str = "vault entry is too large to display";
+pub const VAULT_ENTRY_TOO_LARGE: &str = "verbatim entry is too large to display";
 
 /// The largest `?limit` the vault list handler forwards.
 pub const VAULT_LIST_LIMIT_MAX: usize = 200;
