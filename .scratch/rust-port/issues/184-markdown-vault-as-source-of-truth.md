@@ -1,6 +1,6 @@
 # 184 — A Markdown folder cannot be the source of truth; `memoryBackend` is silently tolerated
 
-Status: ready-for-agent — 2026-12-09 — phase 1 landed in 7102db9; phase 2's write-through item closed by measurement (issue 186): captured summaries are not folder-owned today, so a rebuild from the folder recovers 3 of 3 note-backed rows and 0 of 3 capture rows. Remaining phase 2/3 work: the web-ui/ capture screen and mtime-incremental scanning in crates/mem-portability/src/markdown.rs.
+Status: ready-for-agent — 2026-12-09 — phase 1 landed in 7102db9; phase 2's write-through item closed by measurement (issue 186): captured summaries are not folder-owned today, so a rebuild from the folder recovers 3 of 3 note-backed rows and 0 of 3 capture rows. Remaining phase 2/3 work: an assertion that a running poll observes the cancel flag at its next tick; mtime-incremental (`notify`/watch) scanning closed by measurement on 2026-12-10 (see `## Comments`).
 Filed: 2026-12-08 by the planning session, from
 `.tmp/drafts/draft-20261208T0701Z-vault-rename-and-markdown-vault.md` Part B and the measurement
 `.tmp/progress/measure-markdown-ab.md` — measured, not inferred. r5 incorporates plan gates 1–4
@@ -69,7 +69,7 @@ danger is the mirror image: a checkout, a stash or a mid-sync folder must never 
 
 ## Out of scope (phase 2/3)
 
-Write-through on capture and the resulting `not_erased` amendment; the `web-ui/` screen; `notify`/watch and
+Write-through on capture and the resulting `not_erased` amendment; the `web-ui/` screen (landed in `6060ad4`); `notify`/watch and
 mtime-incremental scanning; an assertion that a running poll observes the cancel flag at its next tick;
 the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencode-mem/`.
 
@@ -99,3 +99,11 @@ the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencod
   re-embed of hash-matching rows, a delete of rows without `markdownRelPath`, and metadata
   re-derivation. Inverted world: reopen this if a user needs vectors re-derived without the notes
   changing, or a row's metadata is found to disagree with its note while its content hash matches.
+
+- 2026-12-10 — The mtime-incremental (`notify`/watch) item closes as a **non-finding, by measurement**: the 60 s poll's full walk+read+sha256 pass is cheap enough that arm B buys nothing at the stated size, and arm B was never implemented, so nothing shipped. Measured at HEAD `297a029` on xfs/NVMe, warm cache, `--release`, driving the real `Reconciler::reconcile` with the shipped test seams (`FakeFacts`, `CountingEmbedder`); artifacts `.tmp/progress/measure-incremental-scan-ab.md` and its three accepted logs (plus four superseded preliminary logs).
+  - Unchanged pass at 2000 × 2 KB: **43.7 ms** median (per-run medians 43.369 / 43.723 / 45.549; individual passes 43.0–48.3 ms) — 0.07 % of the 60 s interval. Walk 0.65–0.70 ms, 1.5 % of the pass (0.2–1.8 % across cells); read+hash 27.5 ms (`MODELLED`, 63 %); `stat` 4.3 ms.
+  - 2000 × 32 KB: **443.6 ms** median (per-run 435.8 / 443.6 / 454.5) but individual passes run **326–538 ms** and one preliminary run's median was 598 ms — this cell **straddles the ~500 ms bar**; it does not clear it comfortably.
+  - `stat` is 2.2–2.3 µs/note, flat in N. Arm B's cost is `DERIVED` as `A − read+hash + stat`: **20.6 / 181.0 / 106.2 ms** for 2000 × 2 KB / 2000 × 32 KB / 10000 × 2 KB. It is an **upper bound** on B, not a measurement.
+  - Validity: 75 unchanged passes asserted `embed_calls=0`, `warmup_calls=0`, `scanned==N`, `unchanged==N`, `upserted==0`. Break-even, tagged by note size (`DERIVED` from the same medians): at 2 KB (21.9 µs/note) a pass equals the 60 s interval only near **N ≈ 2.7 M**; at 32 KB (≈221.8 µs/note) ≈ **270k** notes.
+  - Qualifiers, read with the numbers: `FakeFacts` is in-memory, so A's totals are a **lower bound** against a real turso listing; read+hash is `MODELLED` (the same real functions in a test-local loop, cross-checked ≤ the real pass total); **arm B was never implemented**, so its mtime-miss, deletion-detection and token-byte-exactness costs are design costs from `.tmp/drafts/draft-20261209T2037Z-incremental-scan-ab.md`, never measured; no cold cache, no debug profile; the ~145 ms residual at 2000 × 32 KB is unattributed.
+  - Conclusion, cost-based and not only correctness-based: ADR-0039 D1 (read and hash every file every pass) stands on cost too — a pass is 0.07 % of the interval at 2000 × 2 KB; only the 2000 × 32 KB cell sits at the bar, so revisit arm B if a real folder of thousands of ~32 KB notes is reported. `notify`/watch would ride the same pass and needs no separate decision. Remaining phase-2/3 item after this entry: the cancel-flag assertion — no test asserts that a running poll observes the flag at its next tick.

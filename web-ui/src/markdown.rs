@@ -213,6 +213,38 @@ pub fn status_view(result: Result<MarkdownStatusDto, ApiError>) -> ScreenView {
     }
 }
 
+/// Apply a status answer without discarding the newest user action.
+///
+/// A post-delete re-read only exists to refresh the counts (the reindex DTO
+/// carries none); the slot's `report` and `failure` are the artifacts of a
+/// check the user ran, and a `Check folder` answered inside that window must
+/// not be overwritten by the older read. So a `Ready` answer onto a `Ready`
+/// slot takes the answer's counts and keeps the slot's report and failure.
+/// Any other answer — `Disabled`, `Unavailable`, `Failed`, a 501 — replaces
+/// the slot wholesale: preserving a stale report under a dead status endpoint
+/// would hide the failure and carry its token.
+///
+/// The report is taken from the **live** slot, which the confirm flow cleared
+/// before the re-read started, so this can keep a report but never mint one.
+pub fn apply_status_counts(
+    current: ScreenView,
+    answer: Result<MarkdownStatusDto, ApiError>,
+) -> ScreenView {
+    match (current, status_view(answer)) {
+        (
+            ScreenView::Ready {
+                report, failure, ..
+            },
+            ScreenView::Ready { counts, .. },
+        ) => ScreenView::Ready {
+            counts,
+            report,
+            failure,
+        },
+        (_, next) => next,
+    }
+}
+
 /// Project one reconcile DTO for the view.
 pub fn report_view(dto: MarkdownReconcileDto) -> ReportView {
     ReportView {
@@ -479,7 +511,11 @@ pub fn MarkdownPanel() -> impl IntoView {
                             .map(|current| applies_to(current, &requested))
                             .unwrap_or(false)
                         {
-                            view.set(status_view(answer));
+                            // Counts-only merge: a `Check folder` answered
+                            // inside this window keeps its report and failure.
+                            view.update(|slot| {
+                                *slot = apply_status_counts(slot.clone(), answer);
+                            });
                         }
                         in_flight.set(false);
                     }

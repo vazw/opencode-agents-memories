@@ -11,8 +11,9 @@ use web_ui::core_screens::{TagInfo, TagsPage};
 use web_ui::markdown::{
     CONFIRMATION_MISMATCH, Counts, MARKDOWN_BUSY, MARKDOWN_DISABLED_COPY, MARKDOWN_NOT_ENABLED,
     MarkdownReconcileDto, MarkdownStatusDto, ReindexArm, ReportView, ScreenView, applies_to,
-    apply_reindex_failure, confirm_token, counts_line, markdown_reindex_spec, missing_preview,
-    reconcile_line, reindex_arm, report_view, select_tag, status_view, tags_failure_copy,
+    apply_reindex_failure, apply_status_counts, confirm_token, counts_line, markdown_reindex_spec,
+    missing_preview, reconcile_line, reindex_arm, report_view, select_tag, status_view,
+    tags_failure_copy,
 };
 
 const TAG: &str = "mem_project_c1c2c3d4e5f67890";
@@ -82,6 +83,90 @@ fn test_status_view_disabled_renders_the_disabled_arm() {
         view,
         ScreenView::Disabled,
         "enabled:false is the Disabled arm"
+    );
+}
+
+#[wasm_bindgen_test]
+fn test_a_report_that_landed_during_a_status_reread_survives_it() {
+    // Mutant M1b: the merge keeps the report but writes `token: None`; mutant
+    // M2: `if current.report.is_some() { return current }`, so the counts stay
+    // 12. The fixture's counts differ from `counts()` (13 vs 12) or the second
+    // assert could not see the refresh.
+    let current = ready(Some(report(Some(TOKEN), &["a.md"])), None);
+    let mut answer = status(true);
+    answer.file_count = 13;
+    let after = apply_status_counts(current, Ok(answer));
+    match after {
+        ScreenView::Ready { counts, report, .. } => {
+            let report = report.expect("the report that landed mid-re-read survives");
+            assert_eq!(
+                report.token.as_deref(),
+                Some(TOKEN),
+                "the token travels with the surviving report"
+            );
+            assert_eq!(counts.file_count, 13, "the re-read's counts are applied");
+        }
+        other => panic!("a Ready slot stays Ready, got {other:?}"),
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_a_status_reread_refreshes_counts_without_resurrecting_a_cleared_report() {
+    // Guard row (green today). Mutant M6: `if current.report.is_none() { return
+    // current }` skips the merge exactly when there is nothing to keep, so the
+    // counts stay 12. The slot is `ready(None, None)` — the state after the
+    // confirm flow clears the report and its token.
+    let mut answer = status(true);
+    answer.file_count = 13;
+    let after = apply_status_counts(ready(None, None), Ok(answer));
+    match after {
+        ScreenView::Ready {
+            counts,
+            report,
+            failure,
+        } => {
+            assert!(report.is_none(), "a cleared report is never minted back");
+            assert!(failure.is_none(), "no failure is invented by a status read");
+            assert_eq!(counts.file_count, 13, "the counts still refresh");
+            assert_eq!(
+                counts.last_reconcile_at,
+                Some(1765000000000),
+                "the stamp comes from the answer, not the slot"
+            );
+        }
+        other => panic!("a Ready slot stays Ready, got {other:?}"),
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_a_failed_check_answer_survives_the_status_reread() {
+    // Mutant M3: the merge hardcodes `failure: None`, so a check that failed
+    // during the re-read window is silently dropped.
+    let current = ready(None, Some(ReindexArm::Failed("timeout".into())));
+    let after = apply_status_counts(current, Ok(status(true)));
+    match after {
+        ScreenView::Ready { failure, .. } => assert_eq!(
+            failure,
+            Some(ReindexArm::Failed("timeout".into())),
+            "the newest user-facing answer stays on screen"
+        ),
+        other => panic!("a Ready slot stays Ready, got {other:?}"),
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_a_non_ready_status_answer_still_replaces_the_view() {
+    // Guard row. Mutant M4: `return current` on every answer, which keeps a
+    // Ready slot carrying a token under a dead status endpoint.
+    let current = ready(Some(report(Some(TOKEN), &["a.md"])), None);
+    let after = apply_status_counts(
+        current,
+        Err(ApiError::server(501, "GET /api/markdown/status")),
+    );
+    assert_eq!(
+        after,
+        ScreenView::Unavailable,
+        "a 501 replaces the slot wholesale, so no token can survive it"
     );
 }
 
