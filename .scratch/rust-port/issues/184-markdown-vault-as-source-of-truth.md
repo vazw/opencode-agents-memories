@@ -1,11 +1,6 @@
 # 184 — A Markdown folder cannot be the source of truth; `memoryBackend` is silently tolerated
 
-Status: ready-for-agent — 2026-12-08 — phase 1 planned in blueprint `20261208-1103-markdown-vault-r5`
-(`.tmp/blueprints/blueprint-20261208-1103-markdown-vault-r5.md`, stamp `0af409b664cc`, AWAITING-APPROVAL):
-validated `memoryBackend`/`markdownPath`, a folder walker/index in `mem-portability`, report-only reconcile
-with a byte-exact, scope-bound confirmation token (`{n}:{first8}`), a `--mode=reconcile-markdown` CLI,
-`GET /api/markdown/status` + `POST /api/markdown/reindex` with typed 409 carriers, and a poll whose first
-pass is observable before shutdown.
+Status: ready-for-agent — 2026-12-09 — phase 1 landed in 7102db9; phase 2's write-through item closed by measurement (issue 186): captured summaries are not folder-owned today, so a rebuild from the folder recovers 3 of 3 note-backed rows and 0 of 3 capture rows. Remaining phase 2/3 work: the web-ui/ capture screen and mtime-incremental scanning in crates/mem-portability/src/markdown.rs.
 Filed: 2026-12-08 by the planning session, from
 `.tmp/drafts/draft-20261208T0701Z-vault-rename-and-markdown-vault.md` Part B and the measurement
 `.tmp/progress/measure-markdown-ab.md` — measured, not inferred. r5 incorporates plan gates 1–4
@@ -77,3 +72,15 @@ danger is the mirror image: a checkout, a stash or a mid-sync folder must never 
 Write-through on capture and the resulting `not_erased` amendment; the `web-ui/` screen; `notify`/watch and
 mtime-incremental scanning; an assertion that a running poll observes the cancel flag at its next tick;
 the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencode-mem/`.
+
+## Comments
+
+- 2026-12-09 — The phase-2 write-through item closed by **measurement**, not by shipping arm A, at HEAD
+  `27437ec` (`.tmp/progress/measure-writethrough-ab.md`). On a three-capture fixture arm A rebuilds
+  **3 of 3** note-backed rows and arm B rebuilds **0 of 3** capture rows; under arm A a delete is
+  resurrected by the next reconcile (**3→2→3**, `upserted=1`), while arm B stays deleted (**3→2→2**).
+  Arm A is not a capture-only change: it is a policy over every mutating path that can touch a memory
+  row — the four `mem-web` row routes, the prompt cascade, exact dedupe, the retention sweep and
+  pin/unpin — hence phase-3-sized. The folder does not own capture rows today. Whether a tier-1 capture
+  summary is user-owned memory or derived session data is a product question, filed as issue 186; the
+  numbers live in issue 186 because `.tmp/` is gitignored.

@@ -85,6 +85,11 @@ cheaper.
 ### Positive
 
 - The folder is diffable, reviewable and versioned by the user's own tools; the index is rebuildable
-  from it, so the database can be thrown away without losing the memories it derived.
+  from it, so the database can be thrown away without losing the memories it derived. The index is
+  rebuildable from it **for the rows its notes own** — a database row is **owned by** the folder only
+  when it carries `metadata.markdownRelPath`. A row recorded only in the database has no file: on a
+  three-capture fixture at HEAD `27437ec`, a rebuild from the folder alone recovered **3 of 3**
+  note-backed rows and **0 of 3** database-only capture summaries, and recovered `id` + `content` only
+  (issue 186).
 - Nothing is deleted on a timer: a `git checkout` that looks like 40 deletions reports 40 and deletes
   0, and a mid-checkout tree either heals on the next pass or refuses a stale token.

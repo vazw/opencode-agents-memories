@@ -22,6 +22,7 @@ extra tiers.
 | **markdown reconcile** | one full scan of the configured `markdownPath`: every `.md` note is parsed, hashed and (only when changed) embedded into the `memories` index under `metadata.markdownRelPath`. Report-only by default; a vanished note is reported, never deleted without a confirmation token. |
 | **confirmation token** | the scope- and root-bound CAS over the missing set, wire form `"{n}:{first8}"`. It is injective over `(count, canonical root bytes, container tag, sorted paths)`; a stale or wrong token is `ConfirmationMismatch` with zero writes. |
 | **walk completeness** | the precondition of the missing set: `missing_on_disk` is non-empty only when every directory under the root enumerated successfully. Any `read_dir` open or iteration error aborts the missing set and its token for that pass. |
+| **directory-walk seam** | the `DirWalker` trait the reconcile walks through — production `FsWalker`, injectable in tests like the `NoteReader` read seam; both the walk and the follow-up `canonicalize` run inside `walk_off_worker`'s `spawn_blocking`. |
 
 ## Rules the crate owns
 
@@ -80,7 +81,10 @@ extra tiers.
   inline on the async worker the poll shares with the web server). Its rows
   carry `metadata.markdownRelPath`; the folder is plaintext and outside the
   encrypted verbatim tier, and reconcile embeds note bodies with whatever
-  embedder the caller supplies.
+  embedder the caller supplies. The blocking rule is pinned for the walker's
+  `walk` and for every note read, but **not** for `walk_off_worker`'s
+  `std::fs::canonicalize` — an inline-`canonicalize` regression would stay
+  green; one syscall, recorded as a known limit, not covered by a test.
 
 ## Boundaries
 
