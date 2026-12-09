@@ -1,7 +1,12 @@
 # 185 — `run_git` swallows spawn errors with `.ok()?`, turning a real exec failure into "no git"
 
-Status: **ready-for-agent** — one wave, one implementer. A swallowed-error defect in a security probe, plus the
-test-harness race that exposed it.
+Status: **done** (2026-12-09) — harness fix shipped, production half closed as a measurement. `write_shim` now writes
+the test shim from a child process (`sh -c`, sentinel `sh_quote`d) so the test binary never holds a descriptor on
+`bin_dir/git`; the fork-window `ETXTBSY` is removed structurally, not narrowed. The production `Option` collapse is
+**kept as deliberate upstream parity** — no caller can act on a spawn error (`project_tag_info` is infallible; the
+resolver degrades to `path:`/`USER`/`anonymous`) and a `tracing::warn!` would be dropped by the target-filtered log
+sink — and the `run_git`/struct docs plus `crates/mem-core/CONTEXT.md` now enumerate the five `None` sources, place
+containment in `resolve_trusted_git`, and cite this issue. No production code changed.
 Filed: 2026-12-08 by the review of the markdown-vault wave (`HEAD 810ac10`), from the diagnosis in
 `.tmp/progress/20261208-1103-markdown-vault-r5.review-2.md` §F3 — measured, not inferred.
 
@@ -25,23 +30,39 @@ Two defects, one of which is not a test problem.
    then executes it, and ten sibling tests in the same binary do the same. A concurrent `fork`/`exec` of a
    just-written script can straddle the write→exec boundary and lose the exec to `ETXTBSY`.
 2. **The production probe swallows the error.** `crates/mem-core/src/tags/probe.rs:84` ends
-   `Command::output().ok()?` — so *any* spawn failure is reported as "no git ran here", which is the same answer
-   the probe gives a legitimate empty result. `probe` is the code that refuses a git executable living inside an
-   untrusted project root; an exec that fails for an unrelated reason is indistinguishable from one that never
-   happened.
+   `Command::output().ok()?`, collapsing five distinct outcomes into one `None`: no `git` on `PATH`, an
+   untrusted/absent candidate, a non-zero exit, a spawn that never started, and an empty stdout.
 
-## Why it matters
+## Why it matters — and what it is not
 
-The measured symptom is a 2 % harness flake. The latent defect is that a security-sensitive probe cannot tell
-"git refused" from "git failed to start". A CI machine that cannot exec for any reason gets a clean bill.
+**Correction (2026-12-09, after reading the whole module).** The containment property is *intact*. The
+trusted-candidate check runs before exec (`resolve_trusted_git` canonicalizes each `PATH` candidate and skips
+those inside the untrusted root), and it returns `None` at the end rather than falling back to an
+uncanonicalized `git`. A spawn that fails therefore cannot cause an untrusted binary to run. The earlier
+phrasing in this file — "a secure probe gives a clean bill" — overstated it: no safety check is bypassed.
 
-## What a fix looks like
+What is left is a diagnosability defect, and it is real but smaller than a containment hole: the probe cannot
+distinguish "no git installed" from "git could not start" from "git ran and refused", so a broken environment
+reads as an ordinary empty result. Note also that `probe.rs`'s own doc comment states this collapse as
+deliberate upstream parity ("any spawn/canonicalize/IO failure collapses to `None`"), so changing it is a
+documented divergence and a decision, not an oversight to patch.
 
-- Distinguish `ErrorKind::NotFound` (genuinely no git) from every other spawn error; propagate the latter instead
-  of mapping it to absence.
-- Make the harness deterministic rather than retrying blindly: open-and-close the shim with `File::sync_all`, or
-  write it to a per-test directory so the ten siblings cannot race the same inode.
-- The row that matters: a spawn error that is *not* `NotFound` must not be reported as "no git".
+That reframes the wave: the harness race below is a bug; the production half is a judgement call, and "keep
+parity, document the collapse" is a legitimate outcome if the cost of divergence outweighs the diagnostic gain.
+
+## What a fix looks like — superseded (2026-12-09)
+
+Kept for provenance only. The shipped wave (Status above) took a different route: the production collapse stays as
+deliberate upstream parity, and the harness is fixed by writing the shim in a child process. Both bullets below are
+rejected designs — do not implement them.
+
+- ~~Distinguish `ErrorKind::NotFound` (genuinely no git) from every other spawn error; propagate the latter.~~
+  Superseded: no caller can act on a spawn error, so the collapse is documented instead of typed.
+- ~~Make the harness deterministic: `File::sync_all`, or a per-test directory.~~ Superseded and measured wrong:
+  `sync_all` addresses data visibility, not `i_writecount`; `scratch()` already yields pid-unique dirs and the race
+  still fired 1/50.
+- The row that matters — a spawn error that is *not* `NotFound` must not be reported as "no git" — declined as a
+  divergence with no consumer.
 
 ## Reference
 

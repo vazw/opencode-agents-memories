@@ -36,7 +36,12 @@ pub trait GitProbe {
 /// containment check so symlinks cannot smuggle one past it.
 ///
 /// The probe never panics: any spawn/canonicalize/IO failure collapses to
-/// `None` / a skipped candidate.
+/// `None` / a skipped candidate. See `run_git` for the five `None` sources and
+/// why the collapse is deliberate upstream parity rather than a safety
+/// guarantee — containment is enforced earlier, in `resolve_trusted_git`. A
+/// spawn failure is distinguishable only by instrumenting the probe: issue 185
+/// surfaced an `ETXTBSY` (errno 26) here, instrumented in a scratch copy, never
+/// observed in a production process.
 pub struct SystemGitProbe<'a> {
     env: &'a dyn EnvSource,
 }
@@ -49,11 +54,22 @@ impl<'a> SystemGitProbe<'a> {
     }
 
     /// Upstream `runGit`: resolve a trusted `git`, then run it with
-    /// `stdio: ["ignore", "pipe", "ignore"]`; empty output, non-zero exit
-    /// or any spawn failure → `None`. Hermeticity hardening (documented
-    /// divergence — identical behavior when unset, the production case):
-    /// the `GIT_DIR` family is removed from the child so an ambient
-    /// variable can never redirect the probe away from `directory`.
+    /// `stdio: ["ignore", "pipe", "ignore"]`.
+    ///
+    /// `None` has five sources and they are deliberately collapsed (upstream
+    /// parity): no `PATH` in the injected env; no trusted candidate on it; a
+    /// spawn that never reached exec; a non-zero exit; and empty stdout. The
+    /// collapse is not a safety property — containment is decided earlier, in
+    /// `resolve_trusted_git`, which refuses any candidate whose
+    /// canonical path lies inside the untrusted project root and returns
+    /// `None` at the end rather than falling back to an uncanonicalized `git`.
+    /// A failed spawn therefore cannot cause an untrusted binary to run; it
+    /// only reads as absence.
+    ///
+    /// Hermeticity hardening (documented divergence — identical behavior when
+    /// unset, the production case): the `GIT_DIR` family is removed from the
+    /// child so an ambient variable can never redirect the probe away from
+    /// `directory`.
     fn run_git(&self, directory: &std::path::Path, args: &[&str]) -> Option<String> {
         let resolved = self.resolve_trusted_git(directory)?;
         let mut output = match resolved.shell {

@@ -18,9 +18,9 @@ use mem_core::tags::probe::SystemGitProbe;
 use mem_core::tags::{GitProbe, TagResolver, find_marker_project_root};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const PREFIX: &str = "opencode";
 
@@ -76,12 +76,33 @@ fn resolver<'a>(env: &'a BTreeMap<String, String>, git: &'a SystemGitProbe<'a>) 
     TagResolver::new(PREFIX, None, None, env, git)
 }
 
+/// Single-quote `path` for the `/bin/sh` body: `'` → `'\''`.
+/// Ceiling: Path::display() is lossy, so a non-UTF-8 path is quoted into a
+/// different name and never touched (ponytail — TMPDIR is UTF-8 here; upgrade
+/// with OsStrExt::as_bytes and quote the bytes). Newlines are fine: they sit
+/// inside the single quotes and sh passes them through. A leading `-` is not a
+/// quoting problem — `touch --` in the body removes the option-parsing surface.
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r#"'\''"#))
+}
+
 fn write_shim(bin_dir: &Path, sentinel: &Path) {
     fs::create_dir_all(bin_dir).unwrap();
-    let script = format!("#!/bin/sh\ntouch {}\nexit 1\n", sentinel.display());
+    let script = format!("#!/bin/sh\ntouch -- {}\nexit 1\n", sh_quote(sentinel));
     let shim = bin_dir.join("git");
-    fs::write(&shim, script).unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("umask 022; cat > \"$1\"; chmod 755 \"$1\"")
+        .arg("sh")
+        .arg(&shim)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("shim writer requires sh on PATH");
+    let mut stdin = child.stdin.take().expect("shim writer stdin");
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "shim writer failed: {status}");
 }
 
 fn cleanup(paths: &[&Path]) {
