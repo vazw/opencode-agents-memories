@@ -57,6 +57,9 @@ pub enum EndpointId {
     GetVaultEntry,
     GetGraph,
     GetMemory,
+    // Issue 184: the markdown backend's status/reconcile pair.
+    MarkdownStatus,
+    MarkdownReindex,
 }
 
 /// One pinned endpoint: its identity, its HTTP method and its path template.
@@ -284,6 +287,18 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "GET",
         template: "/api/memories/{id}",
     },
+    // Issue 184: the markdown backend's read-only snapshot and one reconcile
+    // pass (both take a mandatory `?tag=`).
+    EndpointSpec {
+        id: EndpointId::MarkdownStatus,
+        method: "GET",
+        template: "/api/markdown/status",
+    },
+    EndpointSpec {
+        id: EndpointId::MarkdownReindex,
+        method: "POST",
+        template: "/api/markdown/reindex",
+    },
 ];
 
 /// Compile-time totality: one row per `EndpointId`, in declaration order.
@@ -336,9 +351,11 @@ const _: () = {
         | EndpointId::ListVaultEntries
         | EndpointId::GetVaultEntry
         | EndpointId::GetGraph
-        | EndpointId::GetMemory => {}
+        | EndpointId::GetMemory
+        | EndpointId::MarkdownStatus
+        | EndpointId::MarkdownReindex => {}
     }
-    assert!(ENDPOINTS.len() == EndpointId::GetMemory as usize + 1);
+    assert!(ENDPOINTS.len() == EndpointId::MarkdownReindex as usize + 1);
     let mut i: usize = 0;
     while i < ENDPOINTS.len() {
         assert!(ENDPOINTS[i].id as usize == i);
@@ -420,6 +437,11 @@ const VAULT_PATHS: &[&str] = &["/api/verbatim", "/api/verbatim/{id}"];
 /// the detail panel reads a single memory on demand.
 const GRAPH_PATHS: &[&str] = &["/api/graph"];
 
+/// Issue 184: the folder snapshot, then one reconcile pass. `/api/tags` is not
+/// listed — the vault route also reads it without listing it; `Live`'s
+/// `endpoints` is "the routes this screen owns".
+const MARKDOWN_PATHS: &[&str] = &["/api/markdown/status", "/api/markdown/reindex"];
+
 const AGENT_PATHS: &[&str] = &[
     // Issue 116: the picker's roster, then the chosen project's milestones.
     "/api/projects",
@@ -445,6 +467,7 @@ pub fn endpoints_for(route: RouteId) -> &'static [&'static str] {
         RouteId::Stats => STATS_PATHS,
         RouteId::Vault => VAULT_PATHS,
         RouteId::Graph => GRAPH_PATHS,
+        RouteId::Markdown => MARKDOWN_PATHS,
     }
 }
 

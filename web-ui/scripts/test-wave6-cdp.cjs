@@ -1,15 +1,18 @@
 'use strict';
 // Issue 118 wave 6 CDP lanes (G3 ×6, G4 ×2, G5 ×5 = 13 gate rows), plus issue
 // 140's thaw-adoption rows in G6 (5 cases: table geometry, table identity,
-// progress contracts, native selects, clean render).
+// progress contracts, native selects, clean render), the W8d vault rows, and
+// issue 184's eight markdown folder rows (status panel, disabled refusal, empty
+// roster, report→confirm, stale token, busy, and the two ordering rows: the mount
+// answer for a previous tag, the confirm window across the post-delete re-read).
 // Bootstrap follows test-wave4-cdp.cjs: a dedicated CDP target (LANE_PAGE_ID),
 // Runtime.evaluate helper, Page.addScriptToEvaluateOnNewDocument fetch
 // override, serve-dist.mjs static server. The fixture answers /api/memories
 // (pinned total 6221 / pageSize 8 — the sourced range constant), /api/search
 // (total 42), /api/tags, /api/stats (8 daily rows + 30 shards), /api/projects,
 // /api/health and /api/user-profile; /api/user-profiles feeds the shell's
-// profile picker. window.__requests records {path, query, method, status} per
-// /api/*; console errors and uncaught exceptions land in `pageErrors`.
+// profile picker. window.__requests records {path, query, method, status, body}
+// per /api/*; console errors and uncaught exceptions land in `pageErrors`.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -42,7 +45,7 @@ async function readyMemories() {
   return evaluate(`new Promise((resolve,reject)=>{const start=Date.now();const timer=setInterval(()=>{const el=document.querySelector('[data-testid="memories-range"]');if(el&&/of 6221$/.test(el.textContent.trim())){clearInterval(timer);resolve(Date.now()-start)}else if(Date.now()-start>20000){clearInterval(timer);reject(Error('memories readiness timeout | '+document.body.innerText.slice(0,120)))}},100)})`);
 }
 function install(scenario) {
-  return `(()=>{const f=${JSON.stringify(fixture)};window.__scenario=${JSON.stringify(scenario)};window.__requests=[];window.__OPENCODE_MEM_TOKEN__='synthetic-wave6-marker';const VA='mem_project_aaaaaaaaaaaaaaaa',VB='mem_project_bbbbbbbbbbbbbbbb';const rowOf=t=>({hash:(t===VA?'a':'b').repeat(64),sourceRef:'manual:'+(t===VA?'tag-a':'tag-b'),mimeType:'text/plain',sizeBytes:5,createdAt:1700000000000,createdBy:'agent'});const original=window.fetch.bind(window);window.fetch=async(input,options={})=>{const u=new URL(typeof input==='string'?input:input.url,location.href);if(!u.pathname.startsWith('/api/'))return original(input,options);const method=options.method||'GET';const headers=new Headers(options.headers);let data,raw,status=200;if(u.pathname==='/api/memories')data=f.memories;else if(u.pathname==='/api/search')data=f.search;else if(u.pathname==='/api/tags')data=window.__scenario==='two-tags'?{project:[{tag:VA,projectName:'A'},{tag:VB,projectName:'B'}],user:[]}:f.tags;else if(u.pathname==='/api/stats')data=f.stats;else if(u.pathname==='/api/projects')data=f.projects;else if(u.pathname==='/api/health')data=f.health;else if(u.pathname==='/api/user-profile')data=f.profile;else if(u.pathname==='/api/user-profiles')data=f.roster;else if(u.pathname==='/api/cleanup/status'&&method==='GET'){if(window.__scenario==='degraded'){status=501;data={success:false,error:'the endpoint is not available in this build'}}else data=window.__ranOnce?f.cleanupStatus:window.__scenario==='never'?f.cleanupStatusNever:window.__scenario==='auto-running'?f.cleanupStatusRunning:f.cleanupStatus}else if(u.pathname==='/api/cleanup'&&method==='POST'){window.__ranOnce=true;data=f.cleanupReport}else if(u.pathname==='/api/verbatim'){if(window.__scenario==='two-tags'){const t=u.searchParams.get('tag');data={entries:t===VA||t===VB?[rowOf(t)]:[],hasMore:false,nextCursor:null}}else if(window.__scenario==='vault-empty'){data={entries:[],hasMore:false,nextCursor:null}}else if(window.__scenario==='vault-pending'){await new Promise(()=>{})}else{status=503;raw='{"success":false,"error":"verbatim tier unavailable: encryption disabled in this configuration"}'}}else if(u.pathname.startsWith('/api/verbatim/')&&window.__scenario==='two-tags'){const t=u.pathname.endsWith('a'.repeat(64))?VA:VB;data={...rowOf(t),contentBase64:btoa('payload-of-'+(t===VA?'tag-a':'tag-b'))}}else{status=404;data={success:false}}window.__requests.push({path:u.pathname,query:u.search,method,tokenPresent:headers.get('x-opencode-mem-token')==='synthetic-wave6-marker',status});await new Promise(r=>setTimeout(r,30));return new Response(raw??JSON.stringify(u.pathname==='/api/health'?data:{success:true,data}),{status,headers:{'Content-Type':'application/json'}})};})()`;
+  return `(()=>{const f=${JSON.stringify(fixture)};window.__scenario=${JSON.stringify(scenario)};window.__requests=[];window.__OPENCODE_MEM_TOKEN__='synthetic-wave6-marker';const VA='mem_project_aaaaaaaaaaaaaaaa',VB='mem_project_bbbbbbbbbbbbbbbb';const rowOf=t=>({hash:(t===VA?'a':'b').repeat(64),sourceRef:'manual:'+(t===VA?'tag-a':'tag-b'),mimeType:'text/plain',sizeBytes:5,createdAt:1700000000000,createdBy:'agent'});const original=window.fetch.bind(window);window.fetch=async(input,options={})=>{const u=new URL(typeof input==='string'?input:input.url,location.href);if(!u.pathname.startsWith('/api/'))return original(input,options);const method=options.method||'GET';const headers=new Headers(options.headers);let data,raw,status=200;if(u.pathname==='/api/memories')data=f.memories;else if(u.pathname==='/api/search')data=f.search;else if(u.pathname==='/api/tags')data=(window.__scenario==='two-tags'||window.__scenario==='markdown-slow-mount')?{project:[{tag:VA,projectName:'A'},{tag:VB,projectName:'B'}],user:[]}:window.__scenario==='markdown-no-tags'?{project:[],user:f.tags.user}:f.tags;else if(u.pathname==='/api/stats')data=f.stats;else if(u.pathname==='/api/projects')data=f.projects;else if(u.pathname==='/api/health')data=f.health;else if(u.pathname==='/api/user-profile')data=f.profile;else if(u.pathname==='/api/user-profiles')data=f.roster;else if(u.pathname==='/api/markdown/status'){window.__statusCount=(window.__statusCount||0)+1;const sTag=u.searchParams.get('tag');if(window.__scenario==='markdown-slow-mount'){if(sTag===VA){await new Promise(r=>setTimeout(r,700));data={enabled:true,path:'/slow/a',fileCount:111,indexedCount:110,missingCount:1,lastReconcileAt:null,watcherActive:false};}else{data={enabled:true,path:'/fast/b',fileCount:222,indexedCount:210,missingCount:12,lastReconcileAt:null,watcherActive:false};}}else if(window.__scenario==='markdown-slow-reread'&&window.__statusCount>1){await new Promise(r=>setTimeout(r,700));data={enabled:true,path:'/home/agent/notes',fileCount:12,indexedCount:10,missingCount:2,lastReconcileAt:1765000000000,watcherActive:false};}else data = window.__scenario==='markdown-disabled'? {enabled:false,path:null,fileCount:0,indexedCount:0,missingCount:0,lastReconcileAt:null,watcherActive:false}: {enabled:true,path:'/home/agent/notes',fileCount:12,indexedCount:10,missingCount:2,lastReconcileAt:1765000000000,watcherActive:false};}else if(u.pathname==='/api/markdown/reindex'&&method==='POST'){const confirm = options.body ? JSON.parse(options.body).confirm ?? null : null;if(confirm===null) data={scanned:12,upserted:0,unchanged:10,deleted:0,missingOnDisk:['a.md','b.md'],errors:[],confirmation:'2:5f3c9a1b',finishedAt:1765000000000};else if(window.__scenario==='markdown-stale'||confirm!=='2:5f3c9a1b'){status=409; raw='{"success":false,"error":"confirmation does not match the current missing set"}';}else if(window.__scenario==='markdown-busy'){ status=409; raw='{"success":false,"error":"a markdown reconcile is already running"}'; }else data={scanned:12,upserted:0,unchanged:10,deleted:2,missingOnDisk:[],errors:[],confirmation:null,finishedAt:1765000000000};}else if(u.pathname==='/api/cleanup/status'&&method==='GET'){if(window.__scenario==='degraded'){status=501;data={success:false,error:'the endpoint is not available in this build'}}else data=window.__ranOnce?f.cleanupStatus:window.__scenario==='never'?f.cleanupStatusNever:window.__scenario==='auto-running'?f.cleanupStatusRunning:f.cleanupStatus}else if(u.pathname==='/api/cleanup'&&method==='POST'){window.__ranOnce=true;data=f.cleanupReport}else if(u.pathname==='/api/verbatim'){if(window.__scenario==='two-tags'){const t=u.searchParams.get('tag');data={entries:t===VA||t===VB?[rowOf(t)]:[],hasMore:false,nextCursor:null}}else if(window.__scenario==='vault-empty'){data={entries:[],hasMore:false,nextCursor:null}}else if(window.__scenario==='vault-pending'){await new Promise(()=>{})}else{status=503;raw='{"success":false,"error":"verbatim tier unavailable: encryption disabled in this configuration"}'}}else if(u.pathname.startsWith('/api/verbatim/')&&window.__scenario==='two-tags'){const t=u.pathname.endsWith('a'.repeat(64))?VA:VB;data={...rowOf(t),contentBase64:btoa('payload-of-'+(t===VA?'tag-a':'tag-b'))}}else{status=404;data={success:false}}window.__requests.push({path:u.pathname,query:u.search,method,tokenPresent:headers.get('x-opencode-mem-token')==='synthetic-wave6-marker',status,body:options.body??null});await new Promise(r=>setTimeout(r,30));return new Response(raw??JSON.stringify(u.pathname==='/api/health'?data:{success:true,data}),{status,headers:{'Content-Type':'application/json'}})};})()`;
 }
 async function navigate(route, scenario = 'normal', width = 1280, theme = 'light') {
   pageErrors = [];
@@ -449,6 +452,160 @@ const cases = {
     assert.ok(loading.trim().includes('Loading verbatim…'), 'the loading state names the verbatim tier: ' + loading);
     assert.equal(pageErrors.length, 0, 'no page error');
     return { empty, loading };
+  },
+  // --- Issue 184: the markdown folder screen ------------------------------
+  // Every selector is a data-testid: the panel passes no modifier to
+  // StateBlock, so the visible copy is the discriminator.
+  async markdown_screen_mounts_and_reports_the_folder() {
+    // Mutant: the panel never mounts, or a second status fetch per resolved
+    // tag. The nav link, the counts line and exactly one status GET are the
+    // positive records.
+    await navigate('/markdown');
+    await ready(q('markdown-counts'));
+    const state = await evaluate(`(()=>{const a=document.querySelector('a.thaw-nav-item[href="/markdown"]');const counts=document.querySelector('[data-testid="markdown-counts"]');const path=document.querySelector('[data-testid="markdown-path"]');return {current:a?a.getAttribute('aria-current'):null,counts:counts?counts.textContent.trim():null,path:path?path.textContent.trim():null,status:window.__requests.filter(r=>r.path==='/api/markdown/status')}})()`);
+    assert.equal(state.current, 'page', 'the nav entry exists and is selected: ' + state.current);
+    assert.equal(state.counts, '12 notes on disk · 10 indexed rows · 2 missing', 'the counts line: ' + state.counts);
+    assert.equal(state.path, '/home/agent/notes', 'the folder path: ' + state.path);
+    assert.equal(state.status.length, 1, 'one status fetch per resolved tag: ' + JSON.stringify(state.status));
+    assert.equal(state.status[0].method, 'GET');
+    const tag = state.status[0].query.match(/(?:^|\?)tag=([^&]+)/);
+    assert.ok(tag && tag[1].length > 0, 'the status request carries a non-empty ?tag=: ' + state.status[0].query);
+    assert.equal(pageErrors.length, 0, 'no page error: ' + JSON.stringify(pageErrors));
+    return { counts: state.counts, path: state.path, statusRequests: state.status.length };
+  },
+  async markdown_disabled_renders_the_refusal_and_offers_no_reconcile() {
+    // Mutant: the nav row hidden, or a Check button rendered while the backend
+    // is off (there is no request that could succeed).
+    await navigate('/markdown', 'markdown-disabled');
+    await ready(q('markdown-state'));
+    const state = await evaluate(`(()=>{const el=document.querySelector('[data-testid="markdown-state"]');return {text:el?el.innerText:null,check:!!document.querySelector('[data-testid="markdown-check"]'),posts:window.__requests.filter(r=>r.method==='POST').length}})()`);
+    assert.ok(state.text && /memoryBackend/.test(state.text), 'the refusal names memoryBackend: ' + state.text);
+    assert.ok(/markdownPath/.test(state.text), 'the refusal names markdownPath: ' + state.text);
+    assert.ok(/plain text/.test(state.text), 'the refusal states the folder is plaintext: ' + state.text);
+    assert.equal(state.check, false, 'a disabled backend offers no Check button');
+    assert.equal(state.posts, 0, 'a disabled backend issues no POST: ' + state.posts);
+    return { check: state.check, posts: state.posts };
+  },
+  async markdown_no_tags_renders_the_info_arm_and_issues_no_status_fetch() {
+    // Mutant: an empty roster mapped to Failed, or select_tag falling back to
+    // the user tag so a status fetch fires. The fixture keeps the user roster
+    // populated on purpose.
+    await navigate('/markdown', 'markdown-no-tags');
+    await ready(q('markdown-state'));
+    const state = await evaluate(`(()=>{const el=document.querySelector('[data-testid="markdown-state"]');return {text:el?el.innerText:null,status:window.__requests.filter(r=>r.path==='/api/markdown/status').length,check:!!document.querySelector('[data-testid="markdown-check"]')}})()`);
+    assert.ok(state.text && state.text.includes('No project tags'), 'the empty-roster Info arm: ' + state.text);
+    assert.ok(!/server error/.test(state.text), 'the empty roster is not a failure: ' + state.text);
+    assert.equal(state.status, 0, 'no status fetch for an empty roster: ' + state.status);
+    assert.equal(state.check, false, 'no Check button without a tag');
+    return { statusFetches: state.status, check: state.check };
+  },
+  async markdown_confirm_flow_issues_report_then_confirmed_post() {
+    // Mutants: the confirm sends no/empty body, a wrong token, or two POSTs
+    // per click. A bodyless POST cannot delete; the token travels in the body,
+    // and a double click is inert while in flight.
+    await navigate('/markdown');
+    await ready(q('markdown-counts'));
+    await click(q('markdown-check'));
+    await ready(q('markdown-report'));
+    const report = await evaluate(`(()=>({rows:document.querySelectorAll('[data-testid="markdown-missing-row"]').length,confirm:!!document.querySelector('[data-testid="markdown-confirm"]'),label:document.querySelector('[data-testid="markdown-confirm"]')?document.querySelector('[data-testid="markdown-confirm"]').textContent.trim():null}))()`);
+    assert.equal(report.rows, 2, 'two missing rows rendered: ' + report.rows);
+    assert.ok(report.confirm, 'the report carries a confirm button');
+    assert.ok(/2/.test(report.label), 'the confirm label names the count: ' + report.label);
+    // Two synchronous clicks: the in-flight rule must drop the second.
+    await evaluate(`(()=>{const b=document.querySelector('[data-testid="markdown-confirm"]');b.click();b.click()})()`);
+    await ready(q('markdown-deleted'));
+    await sleep(200);
+    const state = await evaluate(`(()=>({posts:window.__requests.filter(r=>r.path==='/api/markdown/reindex'&&r.method==='POST').map(r=>r.body),deleted:document.querySelector('[data-testid="markdown-deleted"]')?document.querySelector('[data-testid="markdown-deleted"]').textContent.trim():null,confirm:!!document.querySelector('[data-testid="markdown-confirm"]')}))()`);
+    assert.equal(state.posts.length, 2, 'one report-only and one confirmed POST, never two per click: ' + JSON.stringify(state.posts));
+    assert.equal(state.posts[0], null, 'the report-only POST sends no body: ' + state.posts[0]);
+    assert.equal(state.posts[1], JSON.stringify({ confirm: '2:5f3c9a1b' }), 'the token travels in the body: ' + state.posts[1]);
+    assert.equal(state.deleted, '2', 'the deleted count renders: ' + state.deleted);
+    assert.equal(state.confirm, false, 'success clears the confirm');
+    return { posts: state.posts, deleted: state.deleted };
+  },
+  async markdown_stale_token_409_is_its_own_arm_and_drops_the_confirm() {
+    // Mutant: a silent success render, or a generic failure (`server error
+    // 409`). A fresh check is the only way back.
+    await navigate('/markdown', 'markdown-stale');
+    await ready(q('markdown-counts'));
+    await click(q('markdown-check'));
+    await ready(q('markdown-report'));
+    await click(q('markdown-confirm'));
+    await ready(q('markdown-state'));
+    const state = await evaluate(`(()=>{const el=document.querySelector('[data-testid="markdown-state"]');return {text:el?el.innerText:null,confirm:!!document.querySelector('[data-testid="markdown-confirm"]')}})()`);
+    assert.ok(state.text && /changed since that check/i.test(state.text), 'the stale copy: ' + state.text);
+    assert.ok(/nothing was deleted/i.test(state.text), 'the stale copy says nothing was deleted: ' + state.text);
+    assert.ok(!/server error 409/.test(state.text), 'the arm is not ApiError Display: ' + state.text);
+    assert.equal(state.confirm, false, 'a failure drops the confirm');
+    const before = await evaluate(`window.__requests.filter(r=>r.path==='/api/markdown/reindex').length`);
+    await click(q('markdown-check'));
+    await sleep(250);
+    const after = await evaluate(`window.__requests.filter(r=>r.path==='/api/markdown/reindex')`);
+    assert.equal(after.length, before + 1, 'a fresh check POSTs again: ' + JSON.stringify(after));
+    assert.equal(after[after.length - 1].body, null, 'the fresh check is report-only again: ' + after[after.length - 1].body);
+    return { text: state.text, posts: after.length };
+  },
+  async markdown_busy_409_is_distinct_from_a_stale_token() {
+    // Mutant: both 409s render the same sentence. They share one status; only
+    // the message tells them apart.
+    await navigate('/markdown', 'markdown-busy');
+    await ready(q('markdown-counts'));
+    await click(q('markdown-check'));
+    await ready(q('markdown-report'));
+    await click(q('markdown-confirm'));
+    await ready(q('markdown-state'));
+    const state = await evaluate(`(()=>{const el=document.querySelector('[data-testid="markdown-state"]');return {text:el?el.innerText:null,confirm:!!document.querySelector('[data-testid="markdown-confirm"]')}})()`);
+    assert.ok(state.text && /already running/i.test(state.text), 'the busy copy: ' + state.text);
+    assert.ok(/nothing was deleted/i.test(state.text), 'the busy copy says nothing was deleted: ' + state.text);
+    assert.ok(!/changed since that check/i.test(state.text), 'the busy arm is not the stale sentence: ' + state.text);
+    assert.equal(state.confirm, false, 'a failure drops the confirm');
+    return { text: state.text };
+  },
+  async markdown_mount_answer_from_a_previous_tag_is_dropped() {
+    // Mutant: the mount status answer is applied without `applies_to`, so a tag
+    // switch inside the mount fetch window leaves the previous tag's counts on
+    // screen (here `/slow/a` overwrites `/fast/b`).
+    await navigate('/markdown', 'markdown-slow-mount');
+    // `ready()` would wait out the loading arm (and with it the race), so poll
+    // for the roster and switch inside the mount fetch's in-flight window.
+    await evaluate(`new Promise((res,rej)=>{const start=Date.now();const t=setInterval(()=>{const s=document.querySelector('[data-testid="markdown-tag"]');if(s&&s.options.length>1){clearInterval(t);res()}else if(Date.now()-start>5000){clearInterval(t);rej(Error('roster timeout'))}},25)})`);
+    const switched = await evaluate(`(()=>{const s=document.querySelector('[data-testid="markdown-tag"]');const values=[...s.options].map(o=>o.value);s.value=values[1];s.dispatchEvent(new Event('change',{bubbles:true}));return values})()`);
+    assert.equal(switched.length, 2, 'two project tags rendered: ' + JSON.stringify(switched));
+    const deadline = Date.now() + 5000;
+    let path = null;
+    while (Date.now() < deadline) {
+      path = await evaluate(`(()=>{const el=document.querySelector('[data-testid="markdown-path"]');return el?el.textContent.trim():null})()`);
+      if (path === '/fast/b') break;
+      await sleep(50);
+    }
+    assert.equal(path, '/fast/b', 'the switched tag answers first: ' + path);
+    await sleep(1000); // the slow first-tag answer lands about here
+    const state = await evaluate(`(()=>{const path=document.querySelector('[data-testid="markdown-path"]');const counts=document.querySelector('[data-testid="markdown-counts"]');return {path:path?path.textContent.trim():null,counts:counts?counts.textContent.trim():null,status:window.__requests.filter(r=>r.path==='/api/markdown/status').map(r=>r.query)}})()`);
+    assert.equal(state.path, '/fast/b', 'the stale mount answer is dropped: ' + state.path);
+    assert.ok(state.counts && state.counts.includes('222 notes on disk'), 'the switched tag counts survive: ' + state.counts);
+    assert.equal(state.status.length, 2, 'one status GET per tag: ' + JSON.stringify(state.status));
+    return { path: state.path, counts: state.counts };
+  },
+  async markdown_confirm_is_unreachable_during_the_post_delete_reread() {
+    // Mutant: the report is cleared after the status re-read, so the old token's
+    // confirm stays clickable for the whole re-read window.
+    await navigate('/markdown', 'markdown-slow-reread');
+    await ready(q('markdown-counts'));
+    await click(q('markdown-check'));
+    await ready(q('markdown-confirm'));
+    await evaluate(`(()=>{const b=document.querySelector('[data-testid="markdown-confirm"]');b.click()})()`);
+    await sleep(250); // the DELETE answered; the 700 ms status re-read is running
+    const during = await evaluate(`(()=>({confirm:!!document.querySelector('[data-testid="markdown-confirm"]'),deleted:document.querySelector('[data-testid="markdown-deleted"]')?document.querySelector('[data-testid="markdown-deleted"]').textContent.trim():null,state:document.querySelector('[data-testid="markdown-state"]')?document.querySelector('[data-testid="markdown-state"]').innerText:null}))()`);
+    assert.equal(during.deleted, '2', 'the delete succeeded before the re-read: ' + during.deleted);
+    assert.equal(during.confirm, false, 'no confirm is reachable during the re-read: ' + during.confirm);
+    assert.ok(!during.state || !/changed since that check/i.test(during.state), 'the re-read window is not a stale-token arm: ' + during.state);
+    await sleep(1000);
+    const after = await evaluate(`(()=>({confirm:!!document.querySelector('[data-testid="markdown-confirm"]'),deleted:document.querySelector('[data-testid="markdown-deleted"]')?document.querySelector('[data-testid="markdown-deleted"]').textContent.trim():null,state:document.querySelector('[data-testid="markdown-state"]')?document.querySelector('[data-testid="markdown-state"]').innerText:null,counts:document.querySelector('[data-testid="markdown-counts"]')?document.querySelector('[data-testid="markdown-counts"]').textContent.trim():null}))()`);
+    assert.equal(after.deleted, '2', 'the deleted count survives the re-read: ' + after.deleted);
+    assert.equal(after.confirm, false, 'success leaves no confirm: ' + after.confirm);
+    assert.ok(!after.state || !/changed since that check/i.test(after.state), 'no stale-token arm after success: ' + after.state);
+    assert.ok(after.counts && after.counts.includes('12 notes on disk'), 'the re-read counts render: ' + after.counts);
+    return { deleted: after.deleted, counts: after.counts };
   },
 };
 (async () => {

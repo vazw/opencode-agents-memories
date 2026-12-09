@@ -61,6 +61,9 @@ fn test_pinned_endpoints_are_the_exact_rest_set() {
         // W8d: the read-only vault surface.
         ("GET", "/api/verbatim"),
         ("GET", "/api/verbatim/{id}"),
+        // Issue 184: the markdown backend's status/reconcile pair.
+        ("GET", "/api/markdown/status"),
+        ("POST", "/api/markdown/reindex"),
     ]
     .into_iter()
     .collect();
@@ -118,8 +121,8 @@ fn test_agents_route_consumes_the_project_and_milestone_endpoints() {
     // milestone template (the pre-picker screen).
     assert_eq!(
         ENDPOINTS.len(),
-        42,
-        "the pinned REST table gained the detail read row (41 -> 42)"
+        44,
+        "the pinned REST table gained the markdown status/reindex pair (42 -> 44)"
     );
     let expected: &[&str] = &["/api/projects", "/api/projects/{project_id}/milestones"];
     assert_eq!(
@@ -127,6 +130,20 @@ fn test_agents_route_consumes_the_project_and_milestone_endpoints() {
         expected,
         "Agents consumes the project roster and the milestone projection"
     );
+}
+
+#[wasm_bindgen_test]
+fn test_markdown_endpoints_are_the_two_pinned_routes() {
+    // Issue 184: the screen reads the backend's snapshot and triggers one
+    // reconcile pass. Mutant: a template typo (`/api/markdown/status/`).
+    let status = endpoint(EndpointId::MarkdownStatus);
+    assert_eq!(status.method, "GET");
+    assert_eq!(status.template, "/api/markdown/status");
+    let reindex = endpoint(EndpointId::MarkdownReindex);
+    assert_eq!(reindex.method, "POST");
+    assert_eq!(reindex.template, "/api/markdown/reindex");
+    let expected: &[&str] = &["/api/markdown/status", "/api/markdown/reindex"];
+    assert_eq!(endpoints_for(RouteId::Markdown), expected);
 }
 
 #[wasm_bindgen_test]

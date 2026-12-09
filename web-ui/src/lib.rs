@@ -14,6 +14,7 @@ pub mod export_import;
 pub mod graph;
 pub mod graph_scene;
 pub mod layout;
+pub mod markdown;
 pub mod nav;
 pub mod paths;
 pub mod routes;

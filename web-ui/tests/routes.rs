@@ -24,12 +24,14 @@ fn test_route_table_declares_the_upstream_and_port_paths() {
         (RouteId::Vault, "/verbatim"),
         // Memory Explorer Graph: the port-local hub screen.
         (RouteId::Graph, "/graph"),
+        // Issue 184: the markdown folder status screen.
+        (RouteId::Markdown, "/markdown"),
     ];
 
     assert_eq!(
         ROUTES.len(),
         expected.len(),
-        "the route table has exactly twelve entries"
+        "the route table has exactly thirteen entries"
     );
     assert_eq!(RouteId::ALL.len(), expected.len());
 
@@ -68,15 +70,15 @@ fn test_route_table_declares_no_api_path() {
 }
 
 #[wasm_bindgen_test]
-fn test_route_table_has_twelve_entries_with_the_graph_route() {
+fn test_route_table_has_thirteen_entries_with_the_graph_route() {
     // Baseline 9 + the stats route (upstream parity path `/stats`) + the vault
-    // + the graph route.
+    // + the graph route + the markdown screen.
     assert_eq!(
         RouteId::ALL.len(),
-        12,
-        "baseline nine + stats + vault + graph"
+        13,
+        "baseline nine + stats + vault + graph + markdown"
     );
-    assert_eq!(ROUTES.len(), 12);
+    assert_eq!(ROUTES.len(), 13);
     let spec = route(RouteId::Stats);
     assert_eq!(spec.path, "/stats");
     assert_eq!(spec.label, "Stats");

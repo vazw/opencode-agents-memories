@@ -50,11 +50,13 @@ pub enum RouteId {
     Stats,
     Vault,
     Graph,
+    // Issue 184: the markdown folder status screen.
+    Markdown,
 }
 
 impl RouteId {
     /// Every declared route, in route-table order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Home,
         Self::ProjectMemories,
         Self::Tags,
@@ -67,6 +69,7 @@ impl RouteId {
         Self::Stats,
         Self::Vault,
         Self::Graph,
+        Self::Markdown,
     ];
 
     /// A stable, human-readable identifier (used by tests and labels only).
@@ -84,6 +87,7 @@ impl RouteId {
             Self::Stats => "stats",
             Self::Vault => "verbatim",
             Self::Graph => "graph",
+            Self::Markdown => "markdown",
         }
     }
 }
@@ -176,6 +180,13 @@ pub const ROUTES: &[RouteSpec] = &[
         label: "Graph",
         owner: Owner::ThisWave,
     },
+    // Issue 184: the markdown folder status screen (no upstream counterpart).
+    RouteSpec {
+        id: RouteId::Markdown,
+        path: "/markdown",
+        label: "Markdown",
+        owner: Owner::ThisWave,
+    },
 ];
 
 /// Compile-time totality: one row per `RouteId`, in declaration order, and
@@ -183,7 +194,7 @@ pub const ROUTES: &[RouteSpec] = &[
 /// error in `paths::endpoints_for` and `nav::state_for` (both match
 /// exhaustively), so no separate tripwire is needed here.
 const _: () = {
-    assert!(ROUTES.len() == RouteId::Graph as usize + 1);
+    assert!(ROUTES.len() == RouteId::Markdown as usize + 1);
     assert!(RouteId::ALL.len() == ROUTES.len());
     let mut i: usize = 0;
     while i < ROUTES.len() {

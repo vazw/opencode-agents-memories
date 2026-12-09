@@ -153,6 +153,8 @@ fn test_nav_only_marks_the_landed_routes_ready_or_live() {
             RouteId::Vault,
             // Memory Explorer Graph: the hub screen.
             RouteId::Graph,
+            // Issue 184: the markdown folder status screen.
+            RouteId::Markdown,
         ]
     );
 }
@@ -242,7 +244,7 @@ fn test_nav_icon_is_injective() {
         .iter()
         .map(|route| nav_icon(*route) as *const _ as usize)
         .collect();
-    assert_eq!(pointers.len(), 12);
+    assert_eq!(pointers.len(), 13);
 }
 
 #[wasm_bindgen_test]
@@ -261,6 +263,29 @@ fn test_vault_screen_is_live_and_consumes_the_vault_endpoints() {
         web_ui::paths::endpoints_for(RouteId::Vault),
         &["/api/verbatim", "/api/verbatim/{id}"]
     );
+}
+
+#[wasm_bindgen_test]
+fn test_markdown_screen_is_live_and_consumes_the_markdown_endpoints() {
+    // Issue 184: the markdown screen renders its own panel and fetches the
+    // status route (then the reindex route on demand). Mutant: leaving it out
+    // of `state_for`'s live arm, so the placeholder renders instead.
+    assert_eq!(
+        state_for(RouteId::Markdown),
+        ScreenState::Live {
+            owner: Owner::ThisWave,
+            endpoints: web_ui::paths::endpoints_for(RouteId::Markdown),
+        }
+    );
+    assert_eq!(
+        web_ui::paths::endpoints_for(RouteId::Markdown),
+        &["/api/markdown/status", "/api/markdown/reindex"]
+    );
+    assert!(
+        !matches!(state_for(RouteId::Markdown), ScreenState::Planned { .. }),
+        "a landed screen must never render the planned notice"
+    );
+    assert_eq!(nav_icon(RouteId::Markdown), icondata_ai::AiFileTextOutlined);
 }
 
 #[wasm_bindgen_test]

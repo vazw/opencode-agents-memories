@@ -84,3 +84,18 @@ the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencod
   pin/unpin — hence phase-3-sized. The folder does not own capture rows today. Whether a tier-1 capture
   summary is user-owned memory or derived session data is a product question, filed as issue 186; the
   numbers live in issue 186 because `.tmp/` is gitignored.
+
+- 2026-12-09 — `--rebuild` is closed as **not needed**, by READ of the code paths at HEAD `fb8681e`, not
+  by argument and not by shipping a flag. A fresh root already indexes the whole folder: every note with
+  no matching row becomes `Action::Insert` (READ `crates/mem-portability/src/markdown.rs:574`) and
+  `insert_note` embeds the body (READ `crates/mem-portability/src/markdown.rs:676`); no watermark,
+  manifest or "indexed" flag is consulted — `last_reconcile_at` (READ `src/markdown_port.rs:78`, served
+  at `:102` and `:113`) is in-memory status only. Forced re-embedding is also not rebuild's job: a row
+  whose `stored_hash` equals the note's hash short-circuits to `Action::Unchanged` (READ
+  `crates/mem-portability/src/markdown.rs:550-551`), and model/dimension drift is repaired by
+  `--mode=reembed-scope`, which re-embeds exactly the shards whose `embedding_fingerprint` differs from
+  the configured one (READ `crates/mem-store/src/migration_service.rs:405-413`) and re-embeds `0` when it
+  matches. So `--rebuild` would add three things with no caller and no documented need: a forced
+  re-embed of hash-matching rows, a delete of rows without `markdownRelPath`, and metadata
+  re-derivation. Inverted world: reopen this if a user needs vectors re-derived without the notes
+  changing, or a row's metadata is found to disagree with its note while its content hash matches.
