@@ -88,6 +88,7 @@ this wave adds no capture-specific deletion path. It is not a promoted fact and 
 promise it survives session deletion. Promoted facts (`source == "episodic-consolidation"`,
 `session_id: None`) keep their own lifecycle and remain the only "durable fact" tier.
 
+That absence of a promise is not an absence of residue: the tier-1 `memories` shard is named `not_erased` (`erased: No`) in every `purge.completed`, and the resulting gap — a capture row derived from a purged session that stays retrievable — is scoped and costed in issue 188.
 ### D-W5.3-7 — The wrapper's `project_id` is the host directory (sequenced W5.1 follow-up: issue 34)
 
 `plugin/src/plugin.js` was W5.1-owned. W5.3 changes exactly one thing in it: the wrapper freezes the host

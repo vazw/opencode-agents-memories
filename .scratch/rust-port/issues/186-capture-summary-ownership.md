@@ -1,12 +1,13 @@
 # 186 — Is a tier-1 capture summary a user-owned memory or derived session data?
 
-Status: paused — 2026-12-09 — awaiting an owner ruling: the measurement prices both arms but cannot settle ownership.
+Status: done — 2026-12-10 — closed by an owner ruling, no code: capture summaries are derived session data, so arm A is rejected; outcome record `## Comments` below; the erasure gap this leaves is scoped in issue 188.
 Filed: 2026-12-09 by the write-through closure wave (blueprint `20261209-1020-writethrough-closure-r2`) from the
 A/B measurement `.tmp/progress/measure-writethrough-ab.md` at HEAD `27437ec` — measured, not inferred.
 
 ## The question
 
 > Is a tier-1 capture summary a user-owned memory or derived session data?
+**Answered 2026-12-10 by an owner ruling — derived session data; see `## Ruling` below.**
 
 A capture writes a summary row into the `memories` index with `type = "conversation"` and no
 `metadata.markdownRelPath`. Two readings are defensible, and they point at opposite arms:
@@ -22,6 +23,28 @@ A capture writes a summary row into the `memories` index with `type = "conversat
 
 The measurement prices both arms' behaviour; it does not say which reading the product intends. That is
 an owner ruling.
+
+## Ruling
+
+The owner settled the question on 2026-12-10. Three rulings, in the owner's terms:
+
+1. **A capture summary is derived session data.** Its `markdownRelPath`-scoped reading is correct: the
+   Markdown folder's authority covers only the rows that carry `metadata.markdownRelPath`, and a
+   database-only capture row is not one of them.
+2. **The erasure disclosure stands, with no code now.** The `memories-shard` tier-1 residue is already
+   disclosed as `not_erased` in every `purge.completed`; no implementation is added by this wave.
+3. **The gap that leaves is issue 188.** A capture row derived from a purged session that stays
+   retrievable is scoped and costed in `.scratch/rust-port/issues/188-capture-summary-erasure-gap.md`.
+
+Arm A is **rejected, not deferred**. On `delete → reconcile` arm A returns the deleted row —
+`3→2→3` with `upserted=1` (`.tmp/progress/measure-writethrough-ab.md` §2
+`### Leg 3 — delete → reconcile`, `:38-42`, at HEAD `27437ec`) — so a note per capture turns the folder
+into a partial index that re-materialises what the user deleted. The folder is a partial index of the
+notes it owns, not a mirror of every row, and "delete must stick" is the decisive reason: a note per
+capture would resurrect a deleted memory, whereas arm B leaves it deleted (`3→2→2`). The rejected thing
+is arm A, recorded here so a future reader cannot re-propose it as merely deferred.
+
+Issue 188 was spawned from this ruling to price the erasure leg.
 
 ## Measured
 
@@ -120,3 +143,12 @@ gitignored and is provenance only.
 
 ADR-0039's scoping clause and the issue-184 status record landed in the same wave; this issue owns only
 the semantic ruling.
+
+## Comments
+
+- **2026-12-10 — closed by owner ruling, no code.** A tier-1 capture summary is derived session data,
+  scoped to the rows that carry `metadata.markdownRelPath`; arm A (a note per capture) is rejected, not
+  deferred, because it re-materialises deleted rows (`3→2→3`, `upserted=1`). See `## Ruling` above for
+  the reasoning and the decisive "delete must stick" test. The erasure gap the ruling leaves — a capture
+  row derived from a purged session that stays retrievable — is scoped and costed in issue 188.
+
