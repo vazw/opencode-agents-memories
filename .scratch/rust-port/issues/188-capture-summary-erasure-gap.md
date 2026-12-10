@@ -43,3 +43,19 @@ Issue 186's ruling makes the row derived session data, not a user-owned memory w
 ## Not claimed
 
 This gap is not impossible to close. The shipped reason string at `crates/mem-bridge/src/purge.rs:235` is not evidence of impossibility — it is a dedupe-era claim that the measurement above must replace.
+
+## Measured (2026-12-10)
+
+Record: `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md` (blueprint `20261210-1904-measure-188-erase-r5`).
+
+- (i) predicate cost: band 1 at the census shape (1–8 shards, ≤2,000 rows: 5.771–45.785 ms release) and band 2 / band 3 at the configured cap — `measured 193.518 ms at 50,000 rows` (one shard, release, arm E) and `measured 772.027 ms at 200,000 rows` (four rotations at the cap, release, arm F). The plan is `MULTI-INDEX OR` over `idx_session_id`, not a scan; COUNT and DELETE share it.
+- (ii) lock ordering: serialise, not deadlock — both lock files are non-blocking `create_new`, the scope mutex is in-process, and `assert_no_turso_migration_in_progress` has no own-pid exemption. The erase leg must resolve with `get_write_shard_allowing_own_lock` and take any scope write lock after the operation lock; the strict resolver refuses our own pid (measured).
+- (iii) pre-v2 rows: reachable only before migrate-on-touch, and migrate-on-touch erases them (v1 shard → `no such column: session_id`; after `ensure_shard_schema`, backfilled and matched). The `OR` fallback is nevertheless load-bearing: `encryption_migrator` rewrites every row without `session_id` (READ).
+- (iv) one session, many agents: not observable — two capture ids in one session give two rows with identical metadata keys and no agent discriminator.
+- (v) dedupe duplicates: no duplicate possible — the deterministic id is looked up across every shard; same scope + session replays, otherwise a structured collision failure.
+- AC 3 (`markdownRelPath` survivors): no explicit exclusion needed — folder rows are written `session_id: None` with exactly `{markdownRelPath, markdownContentHash, source}`; the exact `%"sessionID":"…"%` pattern does not match a path containing the session id (a naive substring LIKE would).
+
+Priced-step corrections:
+- Bullet 1 omits migrate-on-touch: the erase leg MUST call `ensure_shard_schema` per shard before the predicate.
+- Bullet 4's reason must NOT claim pre-v2 survival, but it MUST name encryption-migrated rows: `encryption_migrator` drops `session_id`, so the `OR` fallback is required.
+- Follow-up (band 3, blocks nothing in the wiring wave): a chunked delete or a partial index on `session_id` for scopes at four rotations at the cap (772.027 ms at 200,000 rows).
