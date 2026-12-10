@@ -70,7 +70,8 @@ danger is the mirror image: a checkout, a stash or a mid-sync folder must never 
 ## Out of scope (phase 2/3)
 
 Write-through on capture and the resulting `not_erased` amendment; the `web-ui/` screen (landed in `6060ad4`); `notify`/watch and
-mtime-incremental scanning; an assertion that a running poll observes the cancel flag at its next tick;
+mtime-incremental scanning; an assertion that a running poll observes the cancel flag at its next tick
+(**closed 2026-12-10**, `b4fd69d`, rows TP-1/TP-2 of `tests/markdown_poll_cancel.rs`);
 the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencode-mem/`.
 
 ## Comments
