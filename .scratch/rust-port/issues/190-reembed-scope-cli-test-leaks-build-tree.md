@@ -28,11 +28,14 @@ cd /home/opencode/Code/Personal/Rust/opencode-agents-memory
 CARGO_TARGET_DIR=.tmp/scratch/target-r3 cargo test --offline --workspace
 find crates/mem-bridge/.tmp -maxdepth 3
 # crates/mem-bridge/.tmp/scratch/target-r3/{debug,.rustc_info.json}
-du -sh crates/mem-bridge/.tmp    # 3.8 GiB observed in the 188 wave
+du -sh crates/mem-bridge/.tmp    # 3.8 GiB (allocated blocks) in the 188 wave
 ```
 
-The 188 wave deleted it with `cargo clean --target-dir crates/mem-bridge/.tmp/scratch/target-r3` and
-then `find crates/mem-bridge/.tmp -depth -delete`; the tree was clean afterwards.
+The 188 wave deleted it with `cargo clean --target-dir crates/mem-bridge/.tmp/scratch/target-r3`
+(reported `Removed 11252 files, 4.3GiB total`) and then
+`find crates/mem-bridge/.tmp -depth -delete`; the tree was clean afterwards. The two sizes are the
+same directory under two accountings, not two measurements of different trees: `du -sh` sums
+allocated blocks (3.8 GiB), `cargo clean` sums file lengths (4.3 GiB over 11,252 files).
 
 ## Why it is worth fixing
 

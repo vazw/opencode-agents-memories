@@ -94,11 +94,12 @@ the same host two minutes apart, and later constructions drift upward as a run a
 pages. Every arm is therefore banded from a run distribution — N = 20–30 fresh constructions per
 census arm, N = 10 for the cap arms — and **an arm takes the highest band any recorded run's p50 or
 p90 reaches**. Every recorded distribution run is enumerated in *Run provenance* below with its raw
-file, N, min/p50/p90/max, crossing count and a MEASURED or REPORTED label; the table rows are the
-`188-raw3` run, and each Boundary cell carries the other runs' p50 and crossing count. When
-independent observers straddle an edge, the higher band wins and the record prints every observer's
-numbers; the crossing is the finding, not a footnote. The single-run line above is the raw sample;
-the table below is the banded figure.
+file, N, min/p50/p90/max, crossing count and a MEASURED or REPORTED label; each arm's table row is
+the `188-raw3` run, except arm C, whose min/p90/max columns pool its five runs (the runs listed in
+its Boundary cell, raws in the block below), and each Boundary cell carries the other runs' p50 and
+crossing count. When independent observers straddle an edge, the higher band wins and the record
+prints every observer's numbers; the crossing is the finding, not a footnote. The single-run line
+above is the raw sample; the table below is the banded figure.
 
 **Output — debug (not banded)**
 
@@ -150,11 +151,12 @@ min/p50/p90/max in ms; the crossing count is constructions whose scope-total p50
   C 45.964/47.750/48.407/49.902, N 20, 0/20; D 10.210/10.418/10.527/10.659, N 12, 0/12;
   E 189.011/192.031/195.676/196.626, N 10, 10/10; F 770.815/781.292/781.947/785.191, N 10, 10/10.
 - `.tmp/scratch/188-raw3/variance-release.txt`, this wave's rework at the spec'd 10 % mix — MEASURED,
-  and the source of every table row: A 5.911/6.139/6.287/6.632, N 20, 0/20; B
+  and the source of every non-C table row: A 5.911/6.139/6.287/6.632, N 20, 0/20; B
   23.624/24.524/24.883/25.330, N 20, 0/20; C 48.033/49.380/50.532/52.461, N 20, 6/20; D
   9.607/9.901/10.401/10.657, N 12, 0/12; E 172.734/176.156/177.453/177.985, N 10, 10/10; F
   698.996/705.283/710.787/714.462, N 10, 10/10.
-- `.tmp/scratch/188-raw4/dist-r2-run1.txt` — MEASURED: C 48.030/49.474/50.651/51.064, N 30, 8/30.
+- `.tmp/scratch/188-raw4/dist-r2-run1.txt` — MEASURED: A 5.884/6.127/6.526/6.668, N 20, 0/20;
+  C 48.030/49.474/50.651/51.064, N 30, 8/30; D 9.580/9.746/9.881/9.918, N 12, 0/12.
 - `.tmp/scratch/188-raw4/dist-r2-run2-C30.txt` — MEASURED: C 47.991/50.272/51.349/64.963, N 30,
   18/30.
 - `.tmp/scratch/188-raw2/mix10-release.txt` — MEASURED: E-mix10 172.458/175.419/(p90 not
