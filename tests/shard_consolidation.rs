@@ -8000,3 +8000,132 @@ fn test_plan_digest_binds_host_roots() {
 
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+// ---------------------------------------------------------------------------
+// Issue 188 (iii), regression: consolidation of a **v1 source** projects the
+// absent `session_id` column to NULL and writes it into a fresh **v4** staged
+// shard, so a root that has run every current migration can still hold a
+// NULL-`session_id` row whose metadata carries `sessionID`. The erase leg's
+// `OR (session_id IS NULL AND metadata LIKE ?)` arm is therefore load-bearing.
+//
+// Red-on-buggy-tree: the `or_only_matches == 1` assertion fails if
+// consolidation starts filling `session_id` (i.e. if the fallback becomes
+// unnecessary), so it cannot be satisfied vacuously.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn consolidating_a_v1_source_keeps_null_session_id_in_a_v4_shard() {
+    let _serial = serial_guard();
+    const HASH: &str = "aaaaaaaaaaaaaaaa";
+
+    let parent = unique_temp_dir("m188-v1-null");
+    let root = parent.join("data");
+    std::fs::create_dir_all(&root).expect("fixture root");
+    acquire_window(&root);
+    {
+        let fx = fixture(&root);
+        fx.seed(HASH, "row-m188");
+    }
+    // Replace the seeded v4 shard with a v1 rung carrying the capture-summary
+    // metadata shape.
+    let mut statements = ladder_statements(1);
+    statements.push(
+        "INSERT INTO shard_metadata (key, value) VALUES \
+         ('embedding_dimensions', '2'), ('embedding_model', 'test-model')"
+            .to_string(),
+    );
+    statements.push(
+        "INSERT INTO memories (id, content, vector, container_tag, created_at, updated_at, metadata) \
+         VALUES ('v1-row', 'content', vector32('[0.1, 0.2]'), 'opencode_project_aaaaaaaaaaaaaaaa', \
+         1, 1, '{\"source\":\"auto-capture\",\"sessionID\":\"sess-188\"}')"
+            .to_string(),
+    );
+    build_shape(&root, HASH, &statements);
+
+    let identity = "path:/fixture/a";
+    let rows = vec![valid_row(&root, HASH, identity, identity, false)];
+    let plan = write_plan(&parent.join("plans"), &root, rows);
+    let (code, _stdout, stderr) =
+        run_consolidate(&root, &plan, false, Some(&fixture_custody(&parent)));
+    assert_eq!(
+        code,
+        Some(0),
+        "the v1 source merges clean; stderr: {stderr}"
+    );
+
+    let staged = staged_root(&parent);
+    let destination = staged_shard(&staged, &identity_hash(identity), 0);
+    let merged = read_rows(&destination);
+    let row = merged
+        .iter()
+        .find(|cells| text_cell(cells, "id") == "v1-row")
+        .expect("the v1 row reaches the staged shard");
+    let session = cell(row, "session_id").clone();
+    let metadata = text_cell(row, "metadata");
+    let version = run_async(async {
+        let mut options = ConnectOptions::default();
+        options.read_only = true;
+        let handle = TursoConnectFactory
+            .connect(destination.clone(), options)
+            .await
+            .expect("open the staged shard");
+        // The erase leg's migrate-on-touch on the already-v4 staged shard:
+        // no migration is pending, so the one-shot v2 backfill never re-runs.
+        let migrated = mem_store::schema_migrations::apply_schema_migrations(
+            handle.as_ref(),
+            &mem_store::schema_migrations::memory_shard_migrations(2),
+            &mem_store::schema_migrations::MigrationOptions {
+                db_path: None,
+                label: "memory-shard",
+                max_known: 4,
+            },
+            None,
+        )
+        .await
+        .expect("ensure_shard_schema on the staged v4 shard");
+        assert_eq!(migrated, 4, "already at v4: nothing pending");
+        let after = handle
+            .query("SELECT * FROM memories WHERE id = 'v1-row'", Vec::new())
+            .await
+            .expect("row after migrate-on-touch")
+            .first()
+            .map(|row| row.text("session_id"));
+        let hits = vector::get_memories_by_session_id(handle.as_ref(), "sess-188")
+            .await
+            .expect("predicate on the staged v4 shard");
+        let or_only = handle
+            .query(
+                "SELECT COUNT(*) AS count FROM memories \
+                 WHERE session_id IS NULL AND metadata LIKE ?",
+                vec![Value::Text(r#"%"sessionID":"sess-188"%"#.to_string())],
+            )
+            .await
+            .expect("or-only count");
+        let user_version = handle
+            .query("PRAGMA user_version", Vec::new())
+            .await
+            .expect("user_version");
+        println!("migrate_on_touch_session_id={after:?} (unchanged NULL expected)");
+        (
+            hits.len(),
+            or_only.first().and_then(|r| r.i64("count")).unwrap_or(-1),
+            user_version
+                .first()
+                .and_then(|r| r.i64("user_version"))
+                .unwrap_or(-1),
+        )
+    });
+    println!(
+        "v1_source_staged: session_id={session:?} metadata={metadata} staged_user_version={} \
+         predicate_hits={} or_only_matches={}",
+        version.2, version.0, version.1
+    );
+    assert!(session.is_null(), "the absent column carried as NULL");
+    assert_eq!(version.2, 4, "the staged shard is v4");
+    assert_eq!(version.0, 1, "the staged predicate matches the carried row");
+    assert_eq!(
+        version.1, 1,
+        "the match comes from the OR arm: the column arm cannot see it"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}

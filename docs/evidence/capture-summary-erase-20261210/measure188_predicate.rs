@@ -63,6 +63,14 @@ fn max_of(samples: &[f64]) -> f64 {
     samples.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// Nearest-rank percentile over a sorted copy.
+fn p90(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let index = (((sorted.len() - 1) as f64) * 0.9).round() as usize;
+    sorted[index]
+}
+
 /// Pre-registered band from the scope-total release p50 (blueprint table).
 fn band(scope_total_ms: f64) -> u8 {
     if scope_total_ms <= 50.0 {
@@ -90,9 +98,12 @@ async fn open_db(path: &Path, config: &StoreConfig) -> DbHandle {
         .expect("open synthetic shard")
 }
 
-fn make_insert(arm: &str, index: usize, vector: &[f32]) -> MemoryInsert {
-    // 5 rows of the target session, 10% on another session, remainder NULL
-    // session with no `sessionID` in metadata (the expensive OR branch).
+fn make_insert(arm: &str, index: usize, rows: usize, vector: &[f32]) -> MemoryInsert {
+    // 5 rows of the target session, one tenth (rows / 10) on another session,
+    // remainder NULL session with no `sessionID` in metadata (the expensive OR
+    // branch). The share is percentage-based, not a fixed ~100 rows: at 50,000
+    // rows a fixed 100 would be 0.2 %, not the spec'd 10 % (review-1 defect 3).
+    let foreign = rows / 10;
     let (session, metadata) = if index < 5 {
         (
             Some(TARGET_SESSION.to_string()),
@@ -100,7 +111,7 @@ fn make_insert(arm: &str, index: usize, vector: &[f32]) -> MemoryInsert {
                 r#"{{"source":"auto-capture","sessionID":"{TARGET_SESSION}"}}"#
             )),
         )
-    } else if index < 5 + 1_000 && index % 10 == 0 {
+    } else if index < 5 + foreign {
         (Some("other-session".to_string()), None)
     } else {
         (None, None)
@@ -143,7 +154,9 @@ async fn build_shard(arm: &str, path: &Path, config: &StoreConfig, rows: usize, 
     .await
     .expect("apply the full memory-shard migration set");
 
-    let inserts: Vec<MemoryInsert> = (0..rows).map(|i| make_insert(arm, i, vector)).collect();
+    let inserts: Vec<MemoryInsert> = (0..rows)
+        .map(|i| make_insert(arm, i, rows, vector))
+        .collect();
     for chunk in inserts.chunks(500) {
         let statements = chunk
             .iter()
@@ -414,4 +427,94 @@ async fn measure_188_predicate_ladder() {
     std::fs::write(raw.join("predicate-lines.txt"), lines.join("\n") + "\n")
         .expect("write predicate-lines.txt");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Band distributions: a single run is not a band (review-1 defect 2).
+///
+/// `MEASURE188_ARMS="A:20,B:20,C:20"` selects arms and iterations; each
+/// iteration is a FRESH construction (new directory, full migration set, the
+/// arm's inserts, `wal_checkpoint(TRUNCATE)`, five fresh copies per shard) and
+/// the scope total is that construction's sum of per-shard DELETE p50s.
+/// Release only: bands are keyed to it. Unset env ⇒ the test prints and returns
+/// so the plain ladder run stays green.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn measure_188_distribution() {
+    let Ok(spec) = std::env::var("MEASURE188_ARMS") else {
+        println!("distribution_skipped=MEASURE188_ARMS unset");
+        return;
+    };
+    assert!(
+        !cfg!(debug_assertions),
+        "bands are keyed to release; run with --release"
+    );
+    let raw = PathBuf::from(std::env::var("RAW").expect("RAW must be exported (Step 0)"));
+    let vector = vec![1.0_f32; DIMS as usize];
+    let table: [(&str, usize, usize); 6] = [
+        ("A", 1, 1_000),
+        ("B", 4, 1_000),
+        ("C", 8, 1_000),
+        ("D", 1, 2_000),
+        ("E", 1, 50_000),
+        ("F", 4, 50_000),
+    ];
+
+    for part in spec.split(',') {
+        let (arm, count) = part
+            .split_once(':')
+            .unwrap_or_else(|| panic!("arm spec `{part}` is not `ARM:N`"));
+        let iterations: usize = count
+            .parse()
+            .unwrap_or_else(|_| panic!("iteration count `{count}` is not a number"));
+        let (_, shards, rows) = table
+            .iter()
+            .copied()
+            .find(|(candidate, _, _)| *candidate == arm)
+            .unwrap_or_else(|| panic!("unknown arm `{arm}`"));
+
+        let base = raw.join(format!("dist-{arm}-{}", std::process::id()));
+        let mut scopes = Vec::new();
+        for iteration in 0..iterations {
+            let arm_dir = base.join(format!("iter-{iteration}"));
+            std::fs::create_dir_all(&arm_dir).expect("arm dir");
+            let config = StoreConfig {
+                storage_path: arm_dir.clone(),
+                embedding_dimensions: DIMS,
+                embedding_model: "measure-188".to_string(),
+                max_vectors_per_shard: CAP,
+                container_tag_prefix: "opencode".to_string(),
+                database_encryption_enabled: false,
+                database_encryption_cipher: "aes256gcm".to_string(),
+                database_encryption_key: None,
+                allow_unguarded_open: false,
+            };
+            let mut shard_p50s = Vec::new();
+            for index in 0..shards {
+                let path = arm_dir.join(format!("shard-{index}.db"));
+                build_shard(arm, &path, &config, rows, &vector).await;
+                let stats = measure_shard(arm, &path, &config, rows, 5, false).await;
+                shard_p50s.push(stats.delete_p50);
+                let _ = std::fs::remove_file(&path);
+            }
+            let scope_total: f64 = shard_p50s.iter().sum();
+            println!(
+                "iter={iteration:02} arm={arm} shards={shards} rows={rows} \
+                 scope_total_delete_p50_ms={scope_total:.3} band={}",
+                band(scope_total)
+            );
+            scopes.push(scope_total);
+            let _ = std::fs::remove_dir_all(&arm_dir);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        println!(
+            "dist arm={arm} profile=release rows={rows} iterations={iterations} \
+             min={:.3} p50={:.3} p90={:.3} max={:.3} band_p50={} band_min={} band_max={}",
+            scopes.iter().cloned().fold(f64::INFINITY, f64::min),
+            p50(&scopes),
+            p90(&scopes),
+            max_of(&scopes),
+            band(p50(&scopes)),
+            band(scopes.iter().cloned().fold(f64::INFINITY, f64::min)),
+            band(max_of(&scopes)),
+        );
+    }
 }
