@@ -1,6 +1,6 @@
 # 184 — A Markdown folder cannot be the source of truth; `memoryBackend` is silently tolerated
 
-Status: ready-for-agent — 2026-12-09 — phase 1 landed in 7102db9; phase 2's write-through item closed by measurement (issue 186): captured summaries are not folder-owned today, so a rebuild from the folder recovers 3 of 3 note-backed rows and 0 of 3 capture rows. Remaining phase 2/3 work: an assertion that a running poll observes the cancel flag at its next tick; mtime-incremental (`notify`/watch) scanning closed by measurement on 2026-12-10 (see `## Comments`).
+Status: done — 2026-12-10 — phase 1 landed in 7102db9; phase 2's write-through item closed by measurement (issue 186): captured summaries are not folder-owned today, so a rebuild from the folder recovers 3 of 3 note-backed rows and 0 of 3 capture rows. The remaining phase-2/3 cancel-flag assertion closed on 2026-12-10 by two in-process paused-clock rows, one per flag read, each red under its own mutant (see `## Comments`); mtime-incremental (`notify`/watch) scanning closed by measurement on 2026-12-10 (see `## Comments`). No phase 2/3 item remains open.
 Filed: 2026-12-08 by the planning session, from
 `.tmp/drafts/draft-20261208T0701Z-vault-rename-and-markdown-vault.md` Part B and the measurement
 `.tmp/progress/measure-markdown-ab.md` — measured, not inferred. r5 incorporates plan gates 1–4
@@ -107,3 +107,24 @@ the `mem-vault` → `mem-verbatim` crate rename; anything under `example/opencod
   - Validity: 75 unchanged passes asserted `embed_calls=0`, `warmup_calls=0`, `scanned==N`, `unchanged==N`, `upserted==0`. Break-even, tagged by note size (`DERIVED` from the same medians): at 2 KB (21.9 µs/note) a pass equals the 60 s interval only near **N ≈ 2.7 M**; at 32 KB (≈221.8 µs/note) ≈ **270k** notes.
   - Qualifiers, read with the numbers: `FakeFacts` is in-memory, so A's totals are a **lower bound** against a real turso listing; read+hash is `MODELLED` (the same real functions in a test-local loop, cross-checked ≤ the real pass total); **arm B was never implemented**, so its mtime-miss, deletion-detection and token-byte-exactness costs are design costs from `.tmp/drafts/draft-20261209T2037Z-incremental-scan-ab.md`, never measured; no cold cache, no debug profile; the ~145 ms residual at 2000 × 32 KB is unattributed.
   - Conclusion, cost-based and not only correctness-based: ADR-0039 D1 (read and hash every file every pass) stands on cost too — a pass is 0.07 % of the interval at 2000 × 2 KB; only the 2000 × 32 KB cell sits at the bar, so revisit arm B if a real folder of thousands of ~32 KB notes is reported. `notify`/watch would ride the same pass and needs no separate decision. Remaining phase-2/3 item after this entry: the cancel-flag assertion — no test asserts that a running poll observes the flag at its next tick.
+
+- 2026-12-10 — The cancel-flag assertion — this issue's last open phase-2/3 item — ships as **two in-process
+  rows**, one per flag read in `spawn_poll` (`src/markdown_port.rs`: the loop-top check and the post-pass
+  check), on a paused clock from the root package's new dev-only `tokio/test-util` feature
+  (`#[tokio::test(start_paused = true)]`), so neither row depends on host timing:
+  - `test_cancel_flag_is_observed_at_the_next_tick` — the loop is parked in the `select!` with `wake` never
+    notified; the flag is set, the clock advances `MARKDOWN_POLL_INTERVAL_SECS`, and the row asserts
+    `passes == 1`. Red under the mutant that deletes the loop-top read (`left: 2`, `right: 1`).
+  - `test_cancel_during_a_pass_exits_without_the_tick` — the flag is set while pass 1 is blocked inside
+    `reindex`, and no clock advance happens at all; red under the mutant that deletes the post-pass read
+    (`the poll did not exit within 1024 scheduler yields`), because the loop then parks on a tick the paused
+    clock never fires.
+  - Run: `cargo test --test markdown_poll_cancel` → `ok. 2 passed`. The `wake` fast path stays untested and
+    out of scope: a row that also called `notify_one()` would prove only that path, which is the confusion
+    this item recorded. The dev-dependency does not leak into production: `cargo tree -e normal,features
+    --workspace` lists no `test-util`, and a verbose `cargo build` passes tokio no `feature="test-util"` cfg
+    (`test-util` there appears only in the declared-features `--check-cfg` list).
+  - Corrected in rework (2026-12-10): the two `yield_now` calls once in TP-1 were margin, not load-bearing —
+    the current-thread runtime parks the poll in the `select!` before the row resumes, measured 100/100 red
+    under M1 with them deleted; blueprint Step 1.3, Determinism and [SECURITY & EDGE CASES] say otherwise and
+    are superseded by the test comment at `tests/markdown_poll_cancel.rs:137-143`.

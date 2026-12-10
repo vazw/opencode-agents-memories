@@ -80,6 +80,12 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 
+# Test-only: `test-util` gives `tokio::time::pause`/`advance`, so the markdown
+# poll's 60 s tick is the test's to move (`tests/markdown_poll_cancel.rs`).
+# A dev-dependency feature: `cargo build` of the binary never enables it.
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 # Dev/test profile tuning (owner directive, 2026-10-26). Debug info is the bulk
 # of what makes linking this workspace RAM-hungry, and `cargo test` inherits
 # this profile, so tests pay the same cost.

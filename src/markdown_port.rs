@@ -168,8 +168,9 @@ enum CliOutcome {
 pub const MARKDOWN_POLL_INTERVAL_SECS: u64 = 60;
 
 /// Spawns the poll beside the web server: **one pass immediately**, then one
-/// per [`MARKDOWN_POLL_INTERVAL_SECS`], until `cancelled` is set and `wake`
-/// fires. Dropping the handle detaches the task; the process runtime owns it.
+/// per [`MARKDOWN_POLL_INTERVAL_SECS`], until `cancelled` is observed at the
+/// top of the loop on the tick, or immediately after a pass. Dropping the
+/// handle detaches the task; the process runtime owns it.
 ///
 /// One structured line per *effective* pass (`upserted + deleted + errors > 0`)
 /// and silence otherwise, so a steady-state folder costs no per-minute line.

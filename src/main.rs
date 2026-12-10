@@ -349,8 +349,9 @@ impl WebLauncher for RootWebLauncher {
                         Box::new(move || {
                             Box::pin(async move {
                                 // FIRST, before the server is stopped: the poll
-                                // reads this flag at its next wake and exits
-                                // without a further pass.
+                                // reads this flag at its next tick, or
+                                // immediately after the pass in flight, and
+                                // exits without a further pass.
                                 markdown_cancelled.store(true, Ordering::SeqCst);
                                 markdown_wake.notify_one();
                                 // FIRST, before the server is stopped: a near
