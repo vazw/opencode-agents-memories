@@ -14,8 +14,9 @@ band distributions, the spec'd row mix, and two tests.
 - Host: Linux 6.18.67_1, AMD Ryzen 7 2700X (16 threads), 16 GiB RAM, `rustc 1.99.1`; disk
   precheck 207 GiB free on `.tmp/scratch` at start (`free_kb=216343512`), probe aborts below 20 G.
 - Date: 2026-12-10 (UTC).
-- Raw stdout: `.tmp/scratch/188-raw/` (first run), `.tmp/scratch/188-raw3/` (rework) and
-  `.tmp/scratch/188-raw4/` (arm-C re-measurement); all gitignored and hashed below.
+- Raw stdout: `.tmp/scratch/188-raw/` (first run), `.tmp/scratch/188-raw2/` (debug round 1),
+  `.tmp/scratch/188-raw3/` (rework) and `.tmp/scratch/188-raw4/` (arm-C re-measurement); all
+  gitignored and hashed below.
 - Tracked artefacts: `measure188_predicate.rs`, `measure188_erase.rs` and this page in this
   directory; `crates/mem-store/tests/encryption_migrator_session_id.rs` and the consolidation
   regression appended to `tests/shard_consolidation.rs`.
@@ -92,10 +93,12 @@ release)`. One process run is not a band: arm C's level moves 2.5 ms between two
 the same host two minutes apart, and later constructions drift upward as a run accumulates dirty
 pages. Every arm is therefore banded from a run distribution — N = 20–30 fresh constructions per
 census arm, N = 10 for the cap arms — and **an arm takes the highest band any recorded run's p50 or
-p90 reaches**; every run's min/p50/p90/max and its crossing count are published. When independent
-observers straddle an edge, the higher band wins and the record prints every observer's numbers;
-the crossing is the finding, not a footnote. min / p50 / p90 / max are published for every arm.
-The single-run line above is the raw sample; the table below is the banded figure.
+p90 reaches**. Every recorded distribution run is enumerated in *Run provenance* below with its raw
+file, N, min/p50/p90/max, crossing count and a MEASURED or REPORTED label; the table rows are the
+`188-raw3` run, and each Boundary cell carries the other runs' p50 and crossing count. When
+independent observers straddle an edge, the higher band wins and the record prints every observer's
+numbers; the crossing is the finding, not a footnote. The single-run line above is the raw sample;
+the table below is the banded figure.
 
 **Output — debug (not banded)**
 
@@ -115,7 +118,7 @@ debug_exit=0
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | A | 1 × 1,000 | release | 20 | 5.911 | 6.139 | 6.287 | 6.632 | 1 | stable | MEASURED on the synthetic shard; production inference MODELLED |
 | B | 4 × 1,000 | release | 20 | 23.624 | 24.524 | 24.883 | 25.330 | 1 | stable | MEASURED on the synthetic shard; production inference MODELLED |
-| C | 8 × 1,000 | release | 20–30 per run | 45.964 | 47.750–51.361 | 48.407–52.611 | 49.902–64.963 | 2 | **boundary-straddling, run- and load-dependent**: five recorded runs — p50 47.750 (0/20 over 50 ms), 49.380 (6/20), 49.474 (8/30), 50.272 (18/30), 51.361 (19/20) | MEASURED on the synthetic shard; production inference MODELLED |
+| C | 8 × 1,000 | release | 20–30 per run | 45.964 | 47.750–51.361 | 48.407–52.611 | 49.902–64.963 | 2 | **boundary-straddling, run- and load-dependent**: five recorded runs — p50 47.750 (MEASURED, 0/20 over 50 ms), 49.380 (MEASURED, 6/20), 49.474 (MEASURED, 8/30), 50.272 (MEASURED, 18/30), 51.361 (REPORTED — review-2, raw not retained; 19/20) | MEASURED on the synthetic shard; production inference MODELLED |
 | D | 1 × 2,000 | release | 12 | 9.607 | 9.901 | 10.401 | 10.657 | 1 | stable | MEASURED on the synthetic shard; production inference MODELLED |
 | E | 1 × 50,000 | release | 10 | 172.734 | 176.156 | 177.453 | 177.985 | 2 | stable (29.5 % under 250) | MEASURED on the synthetic shard; production inference MODELLED |
 | F | 4 × 50,000 | release | 10 | 698.996 | 705.283 | 710.787 | 714.462 | 3 | stable (29.5 % under 1,000) | MEASURED on the synthetic shard; production inference MODELLED |
@@ -129,12 +132,39 @@ debug_exit=0
 `p50` is the scope total of one construction: the sum of that construction's per-shard DELETE p50s.
 `max` is the largest construction's scope total, not the sum of per-shard maxima. All release
 figures are ms, fresh construction per row, five fresh copies per shard. C's row pools five
-recorded runs from three observers; the ranges are min-to-max across them and every run's own
-p50/p90 is in the Boundary cell. The spread is host I/O state: within one run the last ten
+recorded runs from three observers; the ranges are min-to-max across them and each run's own p50
+and crossing count is in the Boundary cell. The spread is host I/O state: within one run the last ten
 constructions crossed the edge more often than the first twenty (6/10 vs 2/20), and a second fresh
 process two minutes later began at a higher level with no change to the binary or the construction.
 Debug:release ratio, arm C (single-sample p50s): 314.662 / 45.785 = **6.87×**; against the banded
 p50 range, 314.662 / 49.380 = **6.37×** (to 51.361 = **6.13×**). No debug figure is extrapolated.
+
+**Run provenance.** Every recorded distribution run, with the raw that holds it. Figures are
+min/p50/p90/max in ms; the crossing count is constructions whose scope-total p50 exceeded 50 ms;
+`REPORTED` means the raw is not retained and the run is second-hand.
+
+- `.tmp/scratch/188-raw2/variance-release.txt` (C, D, E) and
+  `.tmp/scratch/188-raw2/variance-rest-release.txt` (A, B, F), debug round 1, pre-fix row mix
+  (A/B/C at the spec'd 10 %, D at 5 %, E/F at 0.2 % — the *Row mix* paragraph's upper bound) — MEASURED:
+  A 5.623/5.793/6.002/6.048, N 20, 0/20; B 22.830/23.649/24.268/24.805, N 20, 0/20;
+  C 45.964/47.750/48.407/49.902, N 20, 0/20; D 10.210/10.418/10.527/10.659, N 12, 0/12;
+  E 189.011/192.031/195.676/196.626, N 10, 10/10; F 770.815/781.292/781.947/785.191, N 10, 10/10.
+- `.tmp/scratch/188-raw3/variance-release.txt`, this wave's rework at the spec'd 10 % mix — MEASURED,
+  and the source of every table row: A 5.911/6.139/6.287/6.632, N 20, 0/20; B
+  23.624/24.524/24.883/25.330, N 20, 0/20; C 48.033/49.380/50.532/52.461, N 20, 6/20; D
+  9.607/9.901/10.401/10.657, N 12, 0/12; E 172.734/176.156/177.453/177.985, N 10, 10/10; F
+  698.996/705.283/710.787/714.462, N 10, 10/10.
+- `.tmp/scratch/188-raw4/dist-r2-run1.txt` — MEASURED: C 48.030/49.474/50.651/51.064, N 30, 8/30.
+- `.tmp/scratch/188-raw4/dist-r2-run2-C30.txt` — MEASURED: C 47.991/50.272/51.349/64.963, N 30,
+  18/30.
+- `.tmp/scratch/188-raw2/mix10-release.txt` — MEASURED: E-mix10 172.458/175.419/(p90 not
+  recorded)/178.345, N 5 — the 10 %-mix spot check the *Row mix* paragraph cites.
+- review-2's run (`.tmp/scratch/r2/raw/`, empty on disk and absent from the hashes below) —
+  **REPORTED**, second-hand: C 49.420/51.361/52.611/61.589, N 20, 19/20; A p50 6.336, max 7.041.
+- `.tmp/scratch/188-raw/predicate-release.txt`, the first run — the single-sample ladder at `:77-88`
+  (one construction per arm), not a distribution, so it enters no band. Review-1's rerun
+  (`.tmp/scratch/review-raw/predicate-release-rerun.txt`) is a single sample too: C
+  `delete_p50 55.133`, `delete_max 59.881`, band 2 — no distribution, so it enters no band.
 
 > The DELETE number is **one autocommit statement per shard, run on a checkpointed byte copy** of that shard (`PRAGMA wal_checkpoint(TRUNCATE)` with the source handle dropped before `cp`). It **INCLUDES** every secondary-index maintenance that statement performs and that statement's own WAL pages. It **EXCLUDES** the erase leg's outer transaction, the cross-shard loop and shard enumeration, `ensure_shard_schema` migrate-on-touch, any batching or chunking, and any concurrent writer. **"Scope total" is the SUM of independently measured per-shard DELETE p50s** at that arm's shard count — not one erase-leg wall clock — so it omits per-shard fixed overheads (open, registry lookup, migration check) that the wiring wave must price separately. Cache state: `cp` writes the copy through the page cache, so a copy's first DELETE is a **first run on a freshly written file**, not a cold-disk measurement; `delete_cold_ms` is that first run and the p50 is over fresh copies. The source shard's pages are warm from insertion.
 
@@ -143,7 +173,8 @@ p50 range, 314.662 / 49.380 = **6.37×** (to 51.361 = **6.13×**). No debug figu
 6.668; B p50 24.524, max 25.330; D p50 9.746–9.901, max 10.657; the reviewer's independent A run
 is REPORTED p50 6.336, max 7.041 — same band). **Arm C is band 2 and boundary-straddling**: five
 recorded runs give p50 47.750 / 49.380 / 49.474 / 50.272 / 51.361 with 0/20, 6/20, 8/30, 18/30 and
-19/20 constructions over the 50 ms edge. The level is host I/O state, not the predicate — the same
+19/20 constructions over the 50 ms edge — the last is **REPORTED** (review-2; its raw is not on
+disk), the other four are MEASURED. The level is host I/O state, not the predicate — the same
 binary and construction moved 0.8 ms between two fresh processes two minutes apart, and within one
 run the last ten constructions were slower than the first twenty (6/10 vs 2/20 over the edge) as
 dirty pages accumulated. Band 2 prescribes "record only": no index, no batching, which is the
@@ -413,7 +444,10 @@ row being written with `session_id: Some(...)`.
 - **Band-2 artifact.** erase cost at 50,000 rows is known and unoptimised; this wave justified no
   index work. Measured: 176.156 ms p50 at 50,000 rows (N = 10, range 172.734–177.985, release, arm
   E, one shard, spec'd 10 % row mix); 188's `## Measured` line records
-  `measured 176.156 ms at 50,000 rows`.
+  `measured 176.156 ms at 50,000 rows`. The census-shaped band-2 arm states the same artifact at its
+  own N: 51.361 ms p50 at 1,000 rows (arm C, highest observed run, **REPORTED** — review-2's raw is
+  not on disk; the four MEASURED runs reach 50.272 at 18/30), and 188's (i) line records
+  `measured 51.361 ms at 1,000 rows`.
 - **Band-3 artifact.** One in-scope follow-up item belongs on 188, blocking nothing in the wiring
   wave: at four rotations at the cap the measured scope total is 705.283 ms p50 at 200,000 rows
   (N = 10, range 698.996–714.462, release, arm F); a chunked delete or a partial index on
@@ -473,10 +507,30 @@ a67474ba4cb0214d14a64712e5f6b356b81b7cbb9966e263e9325b4e8531118c  dist-r2-run1.t
 8f4bd1bcb683b543236a5d8cb30cfda7d5c5e9b912762c90718bfb3da98ffce8  dist-r2-run2-C30.txt
 ```
 
+Debug round-1 raw stdout (`.tmp/scratch/188-raw2/`, pre-fix row mix; holds the A/B/D/E/F runs that
+enter no table row and the 47.750 C run):
+
+```text
+45d1e65dc6b53cae86e70a12686515fd502c893a3ab9748dc9a2c87a19cb5939  consolidation-carry.txt
+425f2e1568600c0c0af4327380e124f69ac9e23ee539ece079037bf1762dc9ca  encryption-state.txt
+3f7f3a71a55e711e0fc577f2b35a9e7edde037f7695fbfa747bcfcf9ccb34026  mix10-release.txt
+daca5de7c2238b8bfc23885edf25d9f424ee70cef16cec5205845a251c15c1a1  variance-release.txt
+8f5a515cfad04a1df365fd07f4f2f541978b45e60e75b70e0b05823b4529bf20  variance-rest-release.txt
+```
+
+Review-1 rerun, single samples (`.tmp/scratch/review-raw/`; the C sample cited in *Run provenance*):
+
+```text
+d3029128ad9067fef82c4ee2323e293686a0538c35a3405b30957102a824ecb7  predicate-release-rerun.txt
+```
+
 **Scope deviation (recorded for the gate).** The blueprint's Step 8/Step 9 gates ("additive only",
 "exactly four paths") were superseded for the review rework by review-1's FIX PRESCRIPTION C/D;
-the rework commit `226146a` touches five paths and rewrites issue 188's `:51/:53/:60`, so HEAD
-`52d74a8..HEAD` carries six paths. The ledger row `WAIVER` is the authority for that change.
+the rework commit `226146a` touches five paths and rewrites issue 188's `:51/:53/:60`, and the
+follow-up `93d27bb` touches four (issue 188, issue 189, the encryption test, this page), so
+`52d74a8..93d27bb` carries **seven** paths; this review-3 follow-up adds issue 190 (this page is
+already counted), so at HEAD the wave carries **eight**. The ledger row `WAIVER` is the authority
+for that change.
 
 ## Not measured
 
