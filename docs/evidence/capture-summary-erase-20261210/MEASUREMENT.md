@@ -14,8 +14,8 @@ band distributions, the spec'd row mix, and two tests.
 - Host: Linux 6.18.67_1, AMD Ryzen 7 2700X (16 threads), 16 GiB RAM, `rustc 1.99.1`; disk
   precheck 207 GiB free on `.tmp/scratch` at start (`free_kb=216343512`), probe aborts below 20 G.
 - Date: 2026-12-10 (UTC).
-- Raw stdout: `.tmp/scratch/188-raw/` (first run) and `.tmp/scratch/188-raw3/` (rework); both are
-  gitignored and hashed below.
+- Raw stdout: `.tmp/scratch/188-raw/` (first run), `.tmp/scratch/188-raw3/` (rework) and
+  `.tmp/scratch/188-raw4/` (arm-C re-measurement); all gitignored and hashed below.
 - Tracked artefacts: `measure188_predicate.rs`, `measure188_erase.rs` and this page in this
   directory; `crates/mem-store/tests/encryption_migrator_session_id.rs` and the consolidation
   regression appended to `tests/shard_consolidation.rs`.
@@ -56,9 +56,9 @@ bash -o pipefail -c 'cargo test --offline -p mem-bridge --test measure188_erase 
 # band distributions (release only; a single run is not a band)
 MEASURE188_ARMS="A:20,B:20,C:20,D:12,E:10,F:10" bash -o pipefail -c \
   'cargo test --offline --release -p mem-store --test measure188_predicate measure_188_distribution -- --exact --nocapture | tee "$RAW/variance-release.txt"'
-# the two regression tests (the second is RED on HEAD by design — see (iii))
+# the two regression tests (the second is RED by design and ignored; run it explicitly)
 bash -o pipefail -c 'cargo test --offline --test shard_consolidation consolidating_a_v1_source_keeps_null_session_id_in_a_v4_shard -- --exact --nocapture | tee "$RAW/consolidation-carry.txt"'
-bash -o pipefail -c 'cargo test --offline -p mem-store --test encryption_migrator_session_id -- --nocapture | tee "$RAW/encryption-state.txt"'
+bash -o pipefail -c 'cargo test --offline -p mem-store --test encryption_migrator_session_id -- --ignored --nocapture | tee "$RAW/encryption-state.txt"'
 ```
 
 ## (i) Predicate cost at the configured cap
@@ -74,7 +74,8 @@ bash -o pipefail -c 'cargo test --offline --release -p mem-store --test measure1
 Compiled first with `cargo test --offline -p mem-store --test measure188_predicate --no-run`;
 `check_exit=0`. The mem-bridge probe compiled separately; `check_exit=0`.
 
-**Output — release (the banded profile)**
+**Output — release, one ladder sample (a sample, not a band; the banded figure is the
+`MEASURE188_ARMS` distribution below and the table after it)**
 
 ```text
 arm=A profile=release shards=1 rows=1000 n=5 select_count_p50_ms=0.390 select_star_p50_ms=0.397 delete_cold_ms=5.659 delete_shard_p50_ms=5.771 delete_p50_ms=5.771 delete_max_ms=6.189 remaining=0 band=1 plan="MULTI-INDEX OR memories (idx_session_id, idx_session_id)" delete_plan="MULTI-INDEX OR memories (idx_session_id, idx_session_id)" tags_vector=None
@@ -87,16 +88,14 @@ release_exit=0
 ```
 
 **Banding rule (applies to every arm).** Bands are keyed to `band(scope-total DELETE p50 in
-release)`. A single process run is not a band: arm C sits 1.2 % under the 50 ms edge in this
-wave's own distribution, so every arm is banded from a run distribution — N = 20 fresh
-constructions for the census arms (A–C; D is N = 12 at 2,000 rows) and N = 10 for the cap arms
-(E, F) — where each construction is a fresh directory, the full migration set, the arm's inserts
-at the spec'd 10 % row mix, `PRAGMA wal_checkpoint(TRUNCATE)`, and five fresh byte copies per
-shard, and the scope total is that construction's sum of per-shard p50s. min / p50 / p90 / max
-are published for every arm. An arm is **boundary-adjacent** when its recorded max is within 10 %
-of a band edge or any recorded run crossed one; it keeps its p50 band and must print its
-distribution inline. The single-run line above remains the raw sample (taken before the probe
-adopted the spec'd 10 % mix); the table below is the banded figure.
+release)`. One process run is not a band: arm C's level moves 2.5 ms between two fresh processes on
+the same host two minutes apart, and later constructions drift upward as a run accumulates dirty
+pages. Every arm is therefore banded from a run distribution — N = 20–30 fresh constructions per
+census arm, N = 10 for the cap arms — and **an arm takes the highest band any recorded run's p50 or
+p90 reaches**; every run's min/p50/p90/max and its crossing count are published. When independent
+observers straddle an edge, the higher band wins and the record prints every observer's numbers;
+the crossing is the finding, not a footnote. min / p50 / p90 / max are published for every arm.
+The single-run line above is the raw sample; the table below is the banded figure.
 
 **Output — debug (not banded)**
 
@@ -116,7 +115,7 @@ debug_exit=0
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | A | 1 × 1,000 | release | 20 | 5.911 | 6.139 | 6.287 | 6.632 | 1 | stable | MEASURED on the synthetic shard; production inference MODELLED |
 | B | 4 × 1,000 | release | 20 | 23.624 | 24.524 | 24.883 | 25.330 | 1 | stable | MEASURED on the synthetic shard; production inference MODELLED |
-| C | 8 × 1,000 | release | 20 | 48.033 | 49.380 | 50.532 | 52.461 | 1 | **adjacent** — 6/20 constructions crossed 50 ms; p50 1.2 % under the edge; one external run 55.133 (band 2) | MEASURED on the synthetic shard; production inference MODELLED |
+| C | 8 × 1,000 | release | 20–30 per run | 45.964 | 47.750–51.361 | 48.407–52.611 | 49.902–64.963 | 2 | **boundary-straddling, run- and load-dependent**: five recorded runs — p50 47.750 (0/20 over 50 ms), 49.380 (6/20), 49.474 (8/30), 50.272 (18/30), 51.361 (19/20) | MEASURED on the synthetic shard; production inference MODELLED |
 | D | 1 × 2,000 | release | 12 | 9.607 | 9.901 | 10.401 | 10.657 | 1 | stable | MEASURED on the synthetic shard; production inference MODELLED |
 | E | 1 × 50,000 | release | 10 | 172.734 | 176.156 | 177.453 | 177.985 | 2 | stable (29.5 % under 250) | MEASURED on the synthetic shard; production inference MODELLED |
 | F | 4 × 50,000 | release | 10 | 698.996 | 705.283 | 710.787 | 714.462 | 3 | stable (29.5 % under 1,000) | MEASURED on the synthetic shard; production inference MODELLED |
@@ -129,21 +128,26 @@ debug_exit=0
 
 `p50` is the scope total of one construction: the sum of that construction's per-shard DELETE p50s.
 `max` is the largest construction's scope total, not the sum of per-shard maxima. All release
-figures are ms, fresh construction per row, five fresh copies per shard. C's distribution was
-re-measured in this wave; it differs from the reviewing debugger's 45.964–49.902 (20/20 band 1) —
-both are published here and neither is treated as the other's reproduction.
+figures are ms, fresh construction per row, five fresh copies per shard. C's row pools five
+recorded runs from three observers; the ranges are min-to-max across them and every run's own
+p50/p90 is in the Boundary cell. The spread is host I/O state: within one run the last ten
+constructions crossed the edge more often than the first twenty (6/10 vs 2/20), and a second fresh
+process two minutes later began at a higher level with no change to the binary or the construction.
 Debug:release ratio, arm C (single-sample p50s): 314.662 / 45.785 = **6.87×**; against the banded
-release p50, 314.662 / 49.380 = **6.37×**. No debug figure is extrapolated.
+p50 range, 314.662 / 49.380 = **6.37×** (to 51.361 = **6.13×**). No debug figure is extrapolated.
 
 > The DELETE number is **one autocommit statement per shard, run on a checkpointed byte copy** of that shard (`PRAGMA wal_checkpoint(TRUNCATE)` with the source handle dropped before `cp`). It **INCLUDES** every secondary-index maintenance that statement performs and that statement's own WAL pages. It **EXCLUDES** the erase leg's outer transaction, the cross-shard loop and shard enumeration, `ensure_shard_schema` migrate-on-touch, any batching or chunking, and any concurrent writer. **"Scope total" is the SUM of independently measured per-shard DELETE p50s** at that arm's shard count — not one erase-leg wall clock — so it omits per-shard fixed overheads (open, registry lookup, migration check) that the wiring wave must price separately. Cache state: `cp` writes the copy through the page cache, so a copy's first DELETE is a **first run on a freshly written file**, not a cold-disk measurement; `delete_cold_ms` is that first run and the p50 is over fresh copies. The source shard's pages are warm from insertion.
 
-**Verdict.** At the census shape (1–8 shards of ≤2,000 rows) the scope-total DELETE p50 is
-5.9–49.4 ms in release: not a constraint at 1,000, 2,000, 4,000 or 8,000 rows (band 1). Arm C is
-reported band 1 / **boundary-adjacent**: 20 fresh constructions give p50 49.380 and max 52.461
-(1.2 % under the 50 ms edge), and 6 of those 20 constructions crossed it, so the band edge is a
-property of machine load against a pre-registered threshold, not of the predicate at 8,000 rows.
-The crossing changes no action: band 1 prescribes "no work", band 2 prescribes recording the
-number, and this record already records it. At the configured cap it is a record-only finding:
+**Verdict.** At the census shape (1–8 shards of ≤2,000 rows) the scope-total DELETE p50 spans
+5.9–51.4 ms in release. Arms A, B and D are band 1 in every recorded run (A p50 6.127–6.139, max
+6.668; B p50 24.524, max 25.330; D p50 9.746–9.901, max 10.657; the reviewer's independent A run
+is REPORTED p50 6.336, max 7.041 — same band). **Arm C is band 2 and boundary-straddling**: five
+recorded runs give p50 47.750 / 49.380 / 49.474 / 50.272 / 51.361 with 0/20, 6/20, 8/30, 18/30 and
+19/20 constructions over the 50 ms edge. The level is host I/O state, not the predicate — the same
+binary and construction moved 0.8 ms between two fresh processes two minutes apart, and within one
+run the last ten constructions were slower than the first twenty (6/10 vs 2/20 over the edge) as
+dirty pages accumulated. Band 2 prescribes "record only": no index, no batching, which is the
+action the whole census shape takes anyway. At the configured cap it is a record-only finding:
 **176.156 ms at 50,000 rows** (band 2; N = 10, 172.734–177.985) for one shard, and **705.283 ms at
 200,000 rows** (band 3; N = 10, 698.996–714.462) for four rotations at the cap. Arm F is four
 rotations at the cap — a superset of the census shape, **not** a configuration bound: nothing caps
@@ -180,7 +184,8 @@ DELETE — the star statement prices row transfer and is never the DELETE's cost
 
 **Pre-registered non-finding (written before the run).** Every arm's scope-total `DELETE` p50 in
 release in the ≤ 50 ms band → "not a constraint at N rows" per arm, and no index or batching
-work is justified. This fired for A–D only; E and F are band 2 and band 3.
+work is justified. This fired for A, B and D; C lands on the edge and is band 2 by the
+observer-straddle rule; E and F are band 2 and band 3 at the configured cap.
 
 **What would refute this.** A release scope-total p50 for A–D above 50 ms, or a plan that is
 not shared by COUNT and DELETE, or a copy whose pre-DELETE count differs from the inserted count.
@@ -249,12 +254,14 @@ only in `Debug`.
 MUST call `ensure_shard_schema` per shard before the predicate (migrate-on-touch), after which the
 shard is v4 and the v2 backfill fills `session_id` from `metadata.sessionID`. **No pre-v2 row
 survives an erase that migrates first**: the migrated row matched via the `session_id = ?` arm.
-The `OR (session_id IS NULL AND metadata LIKE ?)` arm is nevertheless **load-bearing, not
-defensive-only** — not for pre-v2 rows and not for an encryption conversion of an upstream-DDL
-shard (both EXECUTED and both backfilled), but for two states EXECUTED in a scratch worktree:
-consolidation of a v1 source (in-tree, current-build, and it survives migrate-on-touch), and the
-encryption conversion of a shard whose stored DDL already carries `session_id` (a defect in that
-migration, not a designed survivor).
+The `OR (session_id IS NULL AND metadata LIKE ?)` arm is nevertheless **required, not
+defensive-only**, and this record names exactly one in-tree reason: consolidation of a v1 source
+(below, EXECUTED). The encryption conversion of a shard whose stored DDL already carries
+`session_id` is **not** a second justification: the erase leg's mandatory `ensure_shard_schema`
+fails (`duplicate column name: session_id`), so no predicate runs on that shard at all and the
+`OR` arm cannot be what rescues it. That state is a defect that blocks erasure until the migrator
+is fixed (issue 189); either fix (bind `session_id` from the source column, or tolerate the
+present column and let the v2 backfill run) makes the `OR` arm unnecessary for those rows.
 
 **Reader check for current writers** (`rg -n "INSERT INTO memories|insert_args|resolve_session_id" crates src`
 excluding `tests`): the insert constants are `vector.rs:49-70`, `sql.rs:186-205`,
@@ -278,11 +285,13 @@ migration or from a foreign writer". Three claims were put to execution; two fel
      (`Parse error: no such column: session_id`); `ensure_shard_schema` returns `Ok(4)` and the v2
      backfill fills `session_id = "sess-188"`; `OR`-only count **0**. The `OR` arm is unused.
    - **Current-build DDL (column present, `user_version` 0):** the staged column exists with
-     all-NULL values (the 16-column INSERT drops even values the source carried);
-     `ensure_shard_schema` **fails** `batch statement 0 failed: Parse error: duplicate column name:
-     session_id`; the NULL rows persist and the predicate matches only through the `OR` arm
-     (`OR`-only **1**). Load-bearing, and a defect in the migrator (its DDL copy and its INSERT
-     list disagree), not a designed survivor.
+     all-NULL values (the 16-column INSERT drops even values the source carried). **Before any
+     migration attempt** the predicate matches that row only through the `OR` arm (`OR`-only 1);
+     then the erase leg's mandatory `ensure_shard_schema` **fails** `batch statement 0 failed:
+     Parse error: duplicate column name: session_id`, so in the erase leg itself no predicate
+     runs at all and the `OR` arm is never consulted. This is a **defect that blocks erasure**
+     (the migrator's DDL copy and its INSERT list disagree), fixed by the migrator in issue 189 —
+     not a second justification for the fallback.
 2. *"Shard consolidation preserves the column."* False for a v1 source. EXECUTED: a v1 source
    holding `metadata.sessionID` lands in a fresh **v4** staged shard with `session_id = NULL`,
    metadata intact, `PRAGMA user_version = 4`; `get_memories_by_session_id("sess-188")` returns 1
@@ -392,14 +401,15 @@ row being written with `session_id: Some(...)`.
   shard before the predicate (Step 4 is the proof: `no such column: session_id`). This is an
   added required sub-step, not a new design.
 - **188 bullet 4's survival clause must stay; its stated cause changes.** No pre-v2 row survives an
-  erase that migrates first (measured). The clause stays because a root that has completed all
-  migrations can still hold `session_id IS NULL` + metadata-`sessionID` rows: consolidating a v1
-  source projects the absent column to NULL and writes it into a fresh **v4** shard (EXECUTED:
+  erase that migrates first (measured). The clause stays for one reason: consolidating a v1 source
+  projects the absent column to NULL and writes it into a fresh **v4** shard (EXECUTED:
   `session_id NULL`, `user_version 4`, `OR`-only match 1, migrate-on-touch a no-op). The encryption
-  migrator is a second, defective source: with a current-build DDL `ensure_shard_schema` fails
-  `duplicate column name: session_id` and the NULL rows persist (EXECUTED, `OR`-only 1); with an
-  upstream DDL the backfill fills them (EXECUTED, `OR`-only 0). 188's reason must name
-  **consolidation-derived rows and the broken encryption branch**, not "encryption migrator" alone.
+  migrator is **not** a second justification: on a current-build DDL its staged file keeps the
+  column NULL and `ensure_shard_schema` fails `duplicate column name: session_id`, so that shard
+  cannot be erased at all until the migrator is fixed (EXECUTED; issue 189); on an upstream DDL the
+  backfill fills the column and the `OR` arm is unused (EXECUTED, `OR`-only 0). 188's reason names
+  **consolidation-derived rows**; the migrator defect is a blocking follow-up that touches no
+  price in the wiring wave.
 - **Band-2 artifact.** erase cost at 50,000 rows is known and unoptimised; this wave justified no
   index work. Measured: 176.156 ms p50 at 50,000 rows (N = 10, range 172.734–177.985, release, arm
   E, one shard, spec'd 10 % row mix); 188's `## Measured` line records
@@ -456,6 +466,18 @@ Rework raw stdout (`.tmp/scratch/188-raw3/`, at `96e78fd` + this wave's probe ed
 5f895825da2bc4edc938a3c960e8b59a809cd72d5edf05905119299d5e3fa543  variance-release.txt
 ```
 
+Arm-C re-measurement raw stdout (`.tmp/scratch/188-raw4/`, at `226146a` + this wave's probe edits):
+
+```text
+a67474ba4cb0214d14a64712e5f6b356b81b7cbb9966e263e9325b4e8531118c  dist-r2-run1.txt
+8f4bd1bcb683b543236a5d8cb30cfda7d5c5e9b912762c90718bfb3da98ffce8  dist-r2-run2-C30.txt
+```
+
+**Scope deviation (recorded for the gate).** The blueprint's Step 8/Step 9 gates ("additive only",
+"exactly four paths") were superseded for the review rework by review-1's FIX PRESCRIPTION C/D;
+the rework commit `226146a` touches five paths and rewrites issue 188's `:51/:53/:60`, so HEAD
+`52d74a8..HEAD` carries six paths. The ledger row `WAIVER` is the authority for that change.
+
 ## Not measured
 
 - **The live root was never read.** `~/.opencode-mem/` and `~/.config/opencode/` are off limits;
@@ -471,8 +493,9 @@ Rework raw stdout (`.tmp/scratch/188-raw3/`, at `96e78fd` + this wave's probe ed
 - **Arms above the census shape are constructed**, not observed.
 - **The encryption-migrator rewrite and the consolidation carry were EXECUTED** in a scratch
   worktree on every source state (see (iii)): upstream DDL → column absent, backfilled on
-  migrate-on-touch, `OR`-only 0; current DDL → column present with NULLs, `ensure_shard_schema`
-  fails `duplicate column name: session_id`, `OR`-only 1; v1 source consolidated → v4 shard with
+  migrate-on-touch, `OR`-only 0 (arm unused); current DDL → column present with NULLs,
+  `ensure_shard_schema` fails `duplicate column name: session_id`, so erasure is blocked and the
+  predicate never runs (the `OR` arm is not the rescue); v1 source consolidated → v4 shard with
   NULL `session_id`, `OR`-only 1, migrate-on-touch a no-op.
 - **Dedupe (v) and the folder-row writer (AC 3) are read + static facts**, not end-to-end runs of
   the web adapter.

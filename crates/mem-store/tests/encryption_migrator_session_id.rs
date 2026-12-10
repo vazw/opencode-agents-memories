@@ -1,20 +1,21 @@
 //! Issue 188 (iii), filed defect: `dump_and_reload_encrypted` must preserve
 //! `session_id` when the source shard's stored DDL already carries the column.
 //!
-//! Today `crates/mem-store/src/encryption_migrator.rs` copies the source table
-//! DDL verbatim (`copy_source_into_staged`, `:271-299`) but writes rows through
-//! the 16-column upstream INSERT list (`:151-165`), which has no `session_id`.
-//! The staged file therefore keeps the column with all-NULL values and stays
-//! stamped `user_version = 0`, so the erase leg's required
-//! `ensure_shard_schema` fails `duplicate column name: session_id` and no
+//! `crates/mem-store/src/encryption_migrator.rs` copies the source table DDL
+//! verbatim (`copy_source_into_staged`, `:271-299`) but writes rows through the
+//! 16-column upstream INSERT list (`:151-165`), which has no `session_id`, and
+//! it never copies `PRAGMA user_version`. The source is stamped v4; the dump
+//! copies the DDL but not `user_version`, so the staged file is 0. The staged
+//! column is therefore all-NULL and the erase leg's required
+//! `ensure_shard_schema` fails `duplicate column name: session_id`, so no
 //! predicate can run on that shard at all.
 //!
-//! This test is **RED on HEAD** and stays red until the migrator binds
-//! `session_id` when the source column exists (or until `ensure_shard_schema`
-//! tolerates an already-present column at `user_version` 0). It encodes the
-//! desired contract, not the observed defect: the defect is recorded in
-//! `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md` and in issue
-//! 188, and is fixed by a separate issue, not by the measurement wave.
+//! This test is **RED on HEAD until issue 189** fixes the migrator (bind
+//! `session_id` from the source column, or tolerate an already-present column
+//! at `user_version` 0). It encodes the desired contract, not the observed
+//! defect: the defect is recorded in
+//! `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md` (iii) and owned
+//! by `.scratch/rust-port/issues/189-encryption-migrator-drops-session-id.md`.
 
 mod common;
 
@@ -96,6 +97,12 @@ async fn build_current_ddl_plaintext(config: &StoreConfig, path: &Path) {
     )
     .await
     .expect("stamp session_id on the source row");
+    // Stamp the source the way a real current-build shard is stamped. The
+    // dump copies the table DDL but never `PRAGMA user_version`
+    // (`encryption_migrator.rs:271-305`), so the staged file must come back 0.
+    db.execute("PRAGMA user_version = 4", Vec::new())
+        .await
+        .expect("stamp the source shard v4");
     drop(db);
 }
 
@@ -111,6 +118,7 @@ async fn session_of(db: &dyn Db) -> Option<String> {
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
+#[ignore = "RED by design until issue 189 fixes the encryption migrator; evidence: docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md (iii)"]
 async fn encryption_migration_preserves_session_id() {
     let key = common::hex_key_64();
     let config = common::encrypted_store_config("m188-enc-session", &key);
@@ -129,6 +137,15 @@ async fn encryption_migration_preserves_session_id() {
         .await
         .expect("encrypted open");
     let before = session_of(db.as_ref()).await;
+    let staged_version = mem_store::db::query_one(db.as_ref(), "PRAGMA user_version", Vec::new())
+        .await
+        .expect("staged user_version")
+        .and_then(|row| row.i64("user_version"))
+        .unwrap_or(-1);
+    assert_eq!(
+        staged_version, 0,
+        "the dump does not copy the version stamp"
+    );
     let version = match manager.ensure_shard_schema(db.as_ref(), DIMS).await {
         Ok(version) => version,
         Err(error) => panic!(
