@@ -842,7 +842,7 @@ pub async fn get_memories_by_session_id(
             crate::sql::GET_MEMORIES_BY_SESSION_ID,
             vec![
                 Value::Text(session_id.to_string()),
-                Value::Text(format!(r#"%"sessionID":"{session_id}"%"#)),
+                Value::Text(crate::session_erase_sql::metadata_session_like(session_id)),
             ],
         )
         .await?;

@@ -14,7 +14,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{FakeEmbedder, TestDir};
+use common::{FakeEmbedder, TestDir, shard_manager};
+use mem_bridge::capture::{
+    AbsentPromptStampSource, CaptureSummaryInput, CaptureWriterDeps, write_capture_summary,
+};
+use mem_bridge::purge::EraseScope;
 use mem_embed::embedder::BoxFuture;
 use mem_episodic::consolidation::{
     ConsolidationDeps, ConsolidationPolicy, Consolidator, StoreBatchWriter,
@@ -34,6 +38,9 @@ use mem_store::db::{BatchMode, Statement, Value, query_one};
 use mem_store::episodic_sql as sql;
 use mem_store::operation_lock::acquire_turso_operation_lock;
 use mem_store::platform::SystemProcessProbe;
+use mem_store::scope::Scope;
+use mem_store::shard_manager::ShardManager;
+use mem_store::vector::get_memories_by_session_id;
 
 const PROJECT: &str = "project-a";
 const SESSION: &str = "session-a";
@@ -196,6 +203,7 @@ async fn test_purge_report_merges_the_two_stores() {
         None,
         &resolver(),
         &request(),
+        None,
         &|leg| events.lock().expect("events").push(leg),
     )
     .await
@@ -276,6 +284,7 @@ async fn test_purge_keeps_a_fact_sourced_only_by_a_surviving_milestone() {
         None,
         &resolver(),
         &request(),
+        None,
     )
     .await
     .expect("purge");
@@ -320,10 +329,6 @@ async fn test_purge_report_always_names_the_surviving_tier() {
     assert_eq!(not_erased.len(), 3, "three named rows: shard, recap, vault");
     assert_eq!(not_erased[0].tier, "memories-shard");
     assert_eq!(not_erased[0].erased, Erased::No);
-    assert!(
-        not_erased[0].reason.contains("Phase 4"),
-        "D-19-9: the condition is named"
-    );
     assert_eq!(not_erased[1].tier, "milestones-recap");
     assert_eq!(
         not_erased[1].erased,
@@ -368,10 +373,365 @@ async fn test_purge_report_always_names_the_surviving_tier() {
     // And a real purge's accessor reports the same thing.
     let seeded = seed(TestDir::new("w71-purge-not-erased"), false).await;
     let report =
-        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request(), None)
             .await
             .expect("purge");
     assert_eq!(report.not_erased(), NOT_ERASED.as_slice());
+}
+
+// ---------------------------------------------------------------------------
+// Issue 188 — the tier-1 `memories` leg
+// ---------------------------------------------------------------------------
+
+const SCOPE_HASH: &str = "0123456789abcdef";
+const CONTAINER_TAG: &str = "opencode_project_0123456789abcdef";
+
+fn capture_scope() -> mem_bridge::project_scope::ResolvedProjectScope {
+    mem_bridge::project_scope::apply_resolved_scope(PROJECT, CONTAINER_TAG, SCOPE_HASH)
+        .expect("scope")
+}
+
+/// Writes one capture-summary row through the real tier-1 writer over `shards`.
+async fn capture_row(shards: &Arc<ShardManager>, capture_id: &str, session_id: &str) {
+    let deps = CaptureWriterDeps {
+        shards: Arc::clone(shards),
+        embedder: Arc::new(FakeEmbedder::with_vector(vec![0.1; 8])),
+        prompt_stamps: Arc::new(AbsentPromptStampSource),
+    };
+    let input = CaptureSummaryInput {
+        capture_id: capture_id.to_string(),
+        session_id: session_id.to_string(),
+        summary: format!("summary for {capture_id}"),
+        memory_type: "conversation".to_string(),
+        tags: Vec::new(),
+        prompt_id: None,
+        source_prompt_created_at: None,
+    };
+    write_capture_summary(&deps, &capture_scope(), &input)
+        .await
+        .expect("capture row written");
+}
+
+/// Inserts one row through the production statement builder (session_id left
+/// to the builder's metadata backfill).
+async fn insert_memory(
+    shards: &ShardManager,
+    id: &str,
+    session: Option<&str>,
+    metadata: Option<String>,
+) {
+    let info = shards
+        .get_write_shard(Scope::Project, SCOPE_HASH)
+        .await
+        .expect("write shard");
+    let db = shards.open_shard(&info.db_path).await.expect("open shard");
+    let insert = mem_store::vector::MemoryInsert {
+        id: id.to_string(),
+        content: format!("content {id}"),
+        vector: vec![0.1; 8],
+        tags_vector: None,
+        container_tag: CONTAINER_TAG.to_string(),
+        tags: None,
+        memory_type: None,
+        created_at: 1,
+        updated_at: 1,
+        metadata,
+        session_id: session.map(str::to_string),
+        display_name: None,
+        user_name: None,
+        user_email: None,
+        project_path: None,
+        project_name: None,
+        git_repo_url: None,
+        source_prompt_created_at: None,
+    };
+    let statement = mem_store::vector::insert_vector_statement(&insert).expect("statement");
+    db.batch(
+        vec![statement, mem_store::shard_facts::sync_count_statement()],
+        BatchMode::Write,
+    )
+    .await
+    .expect("insert the row");
+    shards
+        .adopt_stored_count(db.as_ref(), info.id)
+        .await
+        .expect("adopt the count");
+}
+
+/// Inserts a row with `session_id` explicitly NULL (the only shape that
+/// reaches the metadata `OR` arm) and asserts the stored column.
+async fn insert_raw_null_session(shards: &ShardManager, id: &str, metadata: String) {
+    let info = shards
+        .get_write_shard(Scope::Project, SCOPE_HASH)
+        .await
+        .expect("write shard");
+    let db = shards.open_shard(&info.db_path).await.expect("open shard");
+    let vector_json = mem_store::serde_json::to_string(&vec![0.1f32; 8]).expect("vector json");
+    db.execute(
+        "INSERT INTO memories (id, content, vector, container_tag, created_at, updated_at, metadata, session_id) \
+         VALUES (?, ?, vector32(?), ?, ?, ?, ?, NULL)",
+        vec![
+            Value::Text(id.to_string()),
+            Value::Text(format!("content {id}")),
+            Value::Text(vector_json),
+            Value::Text(CONTAINER_TAG.to_string()),
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Text(metadata),
+        ],
+    )
+    .await
+    .expect("insert the raw NULL-session row");
+    db.batch(
+        vec![mem_store::shard_facts::sync_count_statement()],
+        BatchMode::Write,
+    )
+    .await
+    .expect("sync the count");
+    shards
+        .adopt_stored_count(db.as_ref(), info.id)
+        .await
+        .expect("adopt the count");
+
+    let row = query_one(
+        db.as_ref(),
+        "SELECT session_id FROM memories WHERE id = ?",
+        vec![Value::Text(id.to_string())],
+    )
+    .await
+    .expect("select the row")
+    .expect("the row exists");
+    assert_eq!(
+        row.get("session_id"),
+        Some(&Value::Null),
+        "the raw row's session_id is NULL"
+    );
+}
+
+/// Counts the rows `get_memories_by_session_id` still finds across all shards.
+async fn memories_by_session_count(shards: &ShardManager, session_id: &str) -> usize {
+    let infos = shards
+        .get_all_shards(Scope::Project, Some(SCOPE_HASH))
+        .await
+        .expect("list shards");
+    let mut total = 0;
+    for info in infos {
+        let db = shards.open_shard(&info.db_path).await.expect("open shard");
+        total += get_memories_by_session_id(db.as_ref(), session_id)
+            .await
+            .expect("query by session")
+            .len();
+    }
+    total
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn memories_report_names_erase_scope_and_count() {
+    let dir = TestDir::new("m188-report-names");
+    let store = episodic_store(&dir).await;
+    let shards = Arc::new(shard_manager(dir.store_config()));
+    capture_row(&shards, "cap-1", SESSION).await;
+    capture_row(&shards, "cap-2", SESSION).await;
+    capture_row(&shards, "cap-3", "session-other").await;
+
+    let report = mem_bridge::purge::purge_session(
+        &store,
+        None,
+        None,
+        &resolver(),
+        &request(),
+        Some(shards.as_ref()),
+    )
+    .await
+    .expect("purge");
+    assert_eq!(report.memories.erased, 2, "the two SESSION rows");
+    assert_eq!(report.memories.remaining, 0);
+    assert_eq!(report.memories.erase_scope, EraseScope::Session);
+
+    let second = mem_bridge::purge::purge_session(
+        &store,
+        None,
+        None,
+        &resolver(),
+        &request(),
+        Some(shards.as_ref()),
+    )
+    .await
+    .expect("second purge");
+    assert_eq!(second.memories.erased, 0, "nothing left to erase");
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn memories_other_session_summary_survives() {
+    let dir = TestDir::new("m188-other-session");
+    let store = episodic_store(&dir).await;
+    let shards = Arc::new(shard_manager(dir.store_config()));
+    capture_row(&shards, "cap-1", SESSION).await;
+    capture_row(&shards, "cap-2", "session-other").await;
+
+    mem_bridge::purge::purge_session(
+        &store,
+        None,
+        None,
+        &resolver(),
+        &request(),
+        Some(shards.as_ref()),
+    )
+    .await
+    .expect("purge");
+
+    assert_eq!(
+        memories_by_session_count(&shards, SESSION).await,
+        0,
+        "the purged session's summary is gone"
+    );
+    assert_eq!(
+        memories_by_session_count(&shards, "session-other").await,
+        1,
+        "another session's summary survives"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn memories_folder_owned_rows_survive() {
+    let dir = TestDir::new("m188-folder-rows");
+    let store = episodic_store(&dir).await;
+    let shards = Arc::new(shard_manager(dir.store_config()));
+    // Two folder-owned rows: one mentions another name, one carries the SESSION
+    // id in its PATH — the exact metadata arm must not match it.
+    insert_memory(
+        shards.as_ref(),
+        "folder-other",
+        None,
+        Some(
+            r#"{"markdownRelPath":"notes/other.md","markdownContentHash":"c","source":"markdown"}"#
+                .to_string(),
+        ),
+    )
+    .await;
+    insert_memory(
+        shards.as_ref(),
+        "folder-session-path",
+        None,
+        Some(format!(
+            r#"{{"markdownRelPath":"notes/{SESSION}.md","markdownContentHash":"c","source":"markdown"}}"#
+        )),
+    )
+    .await;
+    capture_row(&shards, "cap-1", SESSION).await;
+    capture_row(&shards, "cap-2", "session-other").await;
+    // A consolidation-shaped row: session_id NULL, the id only in metadata.
+    insert_raw_null_session(
+        shards.as_ref(),
+        "consolidation-row",
+        format!(r#"{{"sessionID":"{SESSION}"}}"#),
+    )
+    .await;
+
+    let report = mem_bridge::purge::purge_session(
+        &store,
+        None,
+        None,
+        &resolver(),
+        &request(),
+        Some(shards.as_ref()),
+    )
+    .await
+    .expect("purge");
+    assert_eq!(
+        report.memories.erased, 2,
+        "the capture row and the OR-arm row"
+    );
+    assert_eq!(report.memories.remaining, 0);
+
+    let still = |id: &'static str| {
+        let shards = Arc::clone(&shards);
+        async move {
+            shards
+                .find_memory_in_scope(Scope::Project, SCOPE_HASH, id)
+                .await
+                .expect("lookup")
+                .is_some()
+        }
+    };
+    assert!(still("folder-other").await, "the other folder row survives");
+    assert!(
+        still("folder-session-path").await,
+        "a folder path that merely contains the id survives"
+    );
+    assert!(
+        !still("consolidation-row").await,
+        "the raw NULL-session consolidation row is erased through the OR arm"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn not_erased_memories_reason_names_session_scope() {
+    let seeded = seed(TestDir::new("m188-reason-process"), false).await;
+    let Seeded { dir, store, facts } = seeded;
+    drop(store);
+    drop(facts);
+    let home = scratch_home("m188-reason");
+    let args = purge_args(dir.path(), PROJECT, SESSION, AGENT);
+    let output = run_child(&home, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "exactly one stdout line: {stdout}");
+    let event: serde_json::Value = serde_json::from_str(lines[0]).expect("JSON line");
+    assert_eq!(event["memories"]["erase_scope"], "session");
+    assert_eq!(event["memories"]["erased"], 0);
+
+    let reason = event["not_erased"][0]["reason"]
+        .as_str()
+        .expect("memories-shard reason");
+    for token in ["session", "agent", "consolidation"] {
+        assert!(reason.contains(token), "the reason names {token}: {reason}");
+    }
+    for forbidden in ["per-session provenance", "Phase 4", "impossible", "cannot"] {
+        assert!(
+            !reason.contains(forbidden),
+            "the reason must not contain {forbidden}: {reason}"
+        );
+    }
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn purge_refuses_a_mismatched_shard_manager() {
+    let store_dir = TestDir::new("m188-mismatch-store");
+    let store = episodic_store(&store_dir).await;
+    let other_dir = TestDir::new("m188-mismatch-other");
+    let other_shards = shard_manager(other_dir.store_config());
+
+    let events: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let error = mem_bridge::purge::purge_session_observed(
+        &store,
+        None,
+        None,
+        &resolver(),
+        &request(),
+        Some(&other_shards),
+        &|leg| events.lock().expect("events").push(leg),
+    )
+    .await
+    .expect_err("a shard manager rooted elsewhere is refused pre-lock");
+
+    match error {
+        mem_bridge::purge::PurgeError::Failed(message) => {
+            assert!(message.contains("storage root"), "{message}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "the refusal happens before any leg runs"
+    );
+    assert!(
+        !store_dir.path().join("metadata.db").exists(),
+        "no shard database is created in the store's root"
+    );
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
@@ -389,6 +749,7 @@ async fn test_purge_skips_the_facts_leg_when_there_is_no_facts_db() {
         None,
         &resolver(),
         &request(),
+        None,
     )
     .await
     .expect("purge");
@@ -415,7 +776,7 @@ async fn test_purge_skips_the_facts_leg_when_there_is_no_facts_db() {
     assert!(dir.path().join("facts.db").exists());
     let store = episodic_store(&dir).await;
     let report =
-        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request(), None)
             .await
             .expect("purge");
     assert_eq!(report.facts_leg, mem_bridge::purge::FactsLeg::Ran);
@@ -441,19 +802,31 @@ async fn test_interrupted_purge_converges_on_retry() {
     assert_eq!(first_facts.facts, 1);
 
     // The full orchestrator finishes: episodic counts, facts zeros.
-    let report =
-        mem_bridge::purge::purge_session(&seeded.store, Some(facts), None, &resolver(), &request())
-            .await
-            .expect("full purge");
+    let report = mem_bridge::purge::purge_session(
+        &seeded.store,
+        Some(facts),
+        None,
+        &resolver(),
+        &request(),
+        None,
+    )
+    .await
+    .expect("full purge");
     assert_eq!(report.episodic.raw_context, 1);
     assert_eq!(report.episodic.milestones_scrubbed, 1);
     assert!(report.facts.is_empty(), "the facts were already gone");
 
     // A third call is a total no-op.
-    let third =
-        mem_bridge::purge::purge_session(&seeded.store, Some(facts), None, &resolver(), &request())
-            .await
-            .expect("third purge");
+    let third = mem_bridge::purge::purge_session(
+        &seeded.store,
+        Some(facts),
+        None,
+        &resolver(),
+        &request(),
+        None,
+    )
+    .await
+    .expect("third purge");
     assert!(third.is_empty(), "{third:?}");
     assert_eq!(third.facts_leg, mem_bridge::purge::FactsLeg::Ran);
 }
@@ -467,7 +840,7 @@ async fn test_purge_takes_the_consolidation_locks_before_the_pre_scan() {
             .expect("hold the consolidation lock");
 
     let error =
-        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request(), None)
             .await
             .expect_err("busy");
     assert!(
@@ -486,7 +859,7 @@ async fn test_purge_takes_the_consolidation_locks_before_the_pre_scan() {
 
     held.release();
     let report =
-        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request(), None)
             .await
             .expect("after release the same call erases");
     assert_eq!(report.episodic.raw_context, 1);
@@ -505,6 +878,7 @@ async fn test_purge_refuses_a_facts_store_rooted_elsewhere() {
         None,
         &resolver(),
         &request(),
+        None,
     )
     .await
     .expect_err("a facts store rooted outside the episodic root must be refused");
@@ -557,7 +931,7 @@ async fn test_purge_refuses_a_missing_facts_store_when_the_database_exists() {
     let scope = SessionScope::new(PROJECT, SESSION, AGENT).expect("scope");
 
     let error =
-        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&seeded.store, None, None, &resolver(), &request(), None)
             .await
             .expect_err("an existing facts.db with no FactsStore must be refused");
 
@@ -891,7 +1265,7 @@ async fn test_purge_raced_against_a_consolidator_leaves_nothing_behind() {
         )
     });
     let busy =
-        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request(), None)
             .await
             .expect_err("the consolidator holds the gate");
     assert!(
@@ -955,6 +1329,7 @@ async fn test_purge_raced_against_a_consolidator_leaves_nothing_behind() {
         None,
         &resolver(),
         &request(),
+        None,
         &|leg| {
             if leg == "facts" {
                 racer_start.notify_one();
@@ -992,7 +1367,7 @@ async fn test_purge_raced_against_a_consolidator_leaves_nothing_behind() {
     // A settling purge after both racers finished is a no-op that still
     // satisfies the invariant.
     let settling =
-        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request())
+        mem_bridge::purge::purge_session(&store, Some(&facts), None, &resolver(), &request(), None)
             .await
             .expect("the settling purge");
     assert!(settling.is_empty(), "{settling:?}");

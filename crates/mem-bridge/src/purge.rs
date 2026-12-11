@@ -2,7 +2,7 @@
 //!
 //! # The one sanctioned erasure path
 //!
-//! `mem_bridge::purge::purge_session` is the ONLY place the two stores are
+//! `mem_bridge::purge::purge_session` is the ONLY place the four tiers are
 //! joined. It takes the SAME two locks `Consolidator::run` takes, in the same
 //! order, BEFORE the read-only milestone pre-scan:
 //!
@@ -13,6 +13,12 @@
 //! Because the pre-scan happens under both locks, no milestone can be minted
 //! between the scan and the deletes. Busy is a TYPED outcome — exit 75,
 //! `purge.busy`, nothing read, nothing deleted.
+//!
+//! The capture writer co-holds the SAME cross-process operation lock across
+//! its resolve/check/stamp/write/adopt span (`capture.rs`). Whoever acquires
+//! first wins: a purge behind a capture answers `Busy`; a capture behind a
+//! purge answers `Deferred` (no write, retried from the inbox). Neither side
+//! can report a `remaining: 0` success over a row that survived.
 //!
 //! The M22 "is there a facts tier?" probe (`{storage_root}/facts.db` exists)
 //! ALSO happens under both locks, immediately before the facts leg: a
@@ -32,10 +38,10 @@
 //!
 //! # Order and convergence
 //!
-//! The facts leg runs FIRST, the episodic leg second and the vault leg third,
-//! all under the same locks. A crash between the batches leaves the later
-//! objects intact and the earlier gone; a re-run finishes. Per-database
-//! atomicity is the strongest promise across three files.
+//! The facts leg runs FIRST, the episodic leg second, the memories tier third
+//! and the vault leg fourth, all under the same locks. A crash between the
+//! batches leaves the later objects intact and the earlier gone; a re-run
+//! finishes. Per-database atomicity is the strongest promise across four files.
 //!
 //! The episodic leg now SCRUBS the purged contributor's own summary text out
 //! of each milestone instead of deleting the milestone row, so the milestones
@@ -45,23 +51,28 @@
 //! durable knowledge (D12). Facts carrying a session/agent provenance row of
 //! the purged triple are still erased by the triple arm.
 //!
-//! # What is never erased
+//! # What a purge erases, and what survives
 //!
-//! The legacy tier-1 `memories` shard, the merged milestone recap with its
-//! embedding (the scrub is text-only), and the vault's residuals (ADR-0012
-//! D-14: deleting rows is logical deletion, encrypted page images and the WAL
-//! may retain ciphertext, and key-holder recovery is W8c's). Every success line
-//! carries a mandatory, non-empty `not_erased` array naming all three tiers
-//! with `erased: Yes|No` — no tier answers `Unknown` since W8b — so
-//! `purge.completed` is never readable as a complete erasure. The per-run vault
-//! facts (addressed scopes, counts, unaddressed scopes) live in
-//! [`VaultPurgeReport`].
+//! A session purge now erases every tier-1 `memories` row linked to the session
+//! (session-keyed and agent-blind; issue 188), so the shard is no longer
+//! "never erased". What survives: rows NOT linked to this session (other
+//! sessions' rows, folder-owned markdown rows, and consolidation-derived rows
+//! that carry neither a `session_id` nor a metadata `sessionID`), the merged
+//! milestone recap with its embedding (the scrub is text-only), and the
+//! vault's residuals (ADR-0012 D-14: deleting rows is logical deletion,
+//! encrypted page images and the WAL may retain ciphertext, and key-holder
+//! recovery is W8c's). Every success line carries a mandatory, non-empty
+//! `not_erased` array naming all three tiers with `erased: Yes|No` — no tier
+//! answers `Unknown` since W8b — so `purge.completed` is never readable as a
+//! complete erasure. The per-run memories counts live in
+//! [`MemoriesPurgeReport`]; the vault facts in [`VaultPurgeReport`].
 //!
 //! # Exit codes
 //!
 //! `0` erased · `64` usage/confirmation/scope · `74` store-or-IO · `75` busy.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use mem_episodic::EpisodicError;
 use mem_episodic::purge::{EpisodicPurgeReport, SessionScope};
@@ -207,6 +218,45 @@ impl VaultPurgeReport {
     }
 }
 
+/// The scope a tier-1 `memories` erase was keyed on (issue 188).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EraseScope {
+    /// Session-keyed and agent-blind by ruling: a capture summary is derived
+    /// session data, and the row carries no agent id (issue 186).
+    #[default]
+    Session,
+}
+
+impl EraseScope {
+    /// The CLI/JSON string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Session => "session",
+        }
+    }
+}
+
+/// What the tier-1 `memories` leg did (issue 188).
+///
+/// Counts only: no id, no path. `remaining` is the predicate re-count AFTER
+/// the delete; a non-zero value fails the leg rather than being reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoriesPurgeReport {
+    /// Rows the session-keyed predicate deleted.
+    pub erased: i64,
+    /// Rows the identical predicate still matched after the delete.
+    pub remaining: i64,
+    /// The scope the erase was keyed on.
+    pub erase_scope: EraseScope,
+}
+
+impl MemoriesPurgeReport {
+    /// Whether this leg erased zero rows.
+    pub fn is_empty(&self) -> bool {
+        self.erased == 0
+    }
+}
+
 /// One tier a purge deliberately did NOT erase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotErasedTier {
@@ -232,7 +282,7 @@ pub const NOT_ERASED: [NotErasedTier; 3] = [
     NotErasedTier {
         tier: "memories-shard",
         erased: Erased::No,
-        reason: "no per-session provenance; Phase 4",
+        reason: "a session purge erases every memories-shard row linked to this session, for every agent (a capture summary row carries no agent id); a sweep does not erase this tier, and rows not linked to this session survive: other sessions' rows, folder-owned markdown rows, and consolidation-derived rows that carry neither a session_id nor a metadata sessionID",
     },
     NotErasedTier {
         tier: "milestones-recap",
@@ -259,12 +309,17 @@ pub struct PurgeReport {
     pub vault: VaultPurgeReport,
     /// Whether the vault leg ran.
     pub vault_leg: VaultLeg,
+    /// The tier-1 `memories` leg's per-run counts (issue 188).
+    pub memories: MemoriesPurgeReport,
 }
 
 impl PurgeReport {
     /// Whether every leg erased zero rows.
     pub fn is_empty(&self) -> bool {
-        self.episodic.is_empty() && self.facts.is_empty() && self.vault.is_empty()
+        self.episodic.is_empty()
+            && self.facts.is_empty()
+            && self.vault.is_empty()
+            && self.memories.is_empty()
     }
 
     /// The tiers this purge did NOT wholly erase (always the three named
@@ -339,12 +394,13 @@ pub async fn purge_session(
     vault: Option<&VaultStore>,
     resolver: &dyn ProjectScopeResolver,
     request: &PurgeRequest,
+    shards: Option<&mem_store::shard_manager::ShardManager>,
 ) -> Result<PurgeReport, PurgeError> {
-    purge_session_observed(store, facts, vault, resolver, request, &|_| {}).await
+    purge_session_observed(store, facts, vault, resolver, request, shards, &|_| {}).await
 }
 
 /// The test/diagnostic seam: records each executed leg in order
-/// (`"facts"`, then `"episodic"`, then `"vault"`).
+/// (`"facts"`, then `"episodic"`, then `"memories"`, then `"vault"`).
 #[doc(hidden)]
 pub async fn purge_session_observed(
     store: &EpisodicStore,
@@ -352,6 +408,7 @@ pub async fn purge_session_observed(
     vault: Option<&VaultStore>,
     resolver: &dyn ProjectScopeResolver,
     request: &PurgeRequest,
+    shards: Option<&mem_store::shard_manager::ShardManager>,
     on_leg: &dyn Fn(&'static str),
 ) -> Result<PurgeReport, PurgeError> {
     // 1. Validate BEFORE anything is opened, locked or read.
@@ -426,6 +483,22 @@ pub async fn purge_session_observed(
         }
     }
 
+    // 1d. The tier-1 `memories` same-root contract (issue 188). The leg reads
+    // `{root}/metadata.db` from the EPISODIC root and writes through `shards`,
+    // so they must agree. Checked on the ORIGINAL option, BEFORE any
+    // `has_memories_db` filter, so a manager rooted elsewhere is never
+    // silently skipped.
+    if let Some(shards) = shards
+        && shards.config().storage_path.as_path() != store.storage_path()
+    {
+        return Err(PurgeError::Failed(format!(
+            "purge_session requires shards.storage_path() == store.storage_path() \
+             (the same storage root): shards={} store={}",
+            shards.config().storage_path.display(),
+            store.storage_path().display()
+        )));
+    }
+
     // 2. Both locks, in the consolidator's order, before the pre-scan.
     let Some(_gate) = mem_episodic::gate::try_acquire(store.storage_path()) else {
         return Err(PurgeError::Busy);
@@ -445,20 +518,52 @@ pub async fn purge_session_observed(
         Err(error) => return Err(PurgeError::Failed(error.to_string())),
     };
 
-    let result = erase_locked(store, facts, vault, &scope, &derived_scope, request, on_leg).await;
+    let result = erase_locked(
+        store,
+        facts,
+        vault,
+        shards,
+        &scope,
+        &derived_scope,
+        request,
+        on_leg,
+    )
+    .await;
     lock.release();
     result
 }
 
+// The orchestrator's private leg driver: eight arguments mirror the public
+// `purge_session` surface plus the derived scope and the leg observer; a
+// params struct would only rename the same eight fields.
+#[allow(clippy::too_many_arguments)]
 async fn erase_locked(
     store: &EpisodicStore,
     facts: Option<&FactsStore>,
     vault: Option<&VaultStore>,
+    shards: Option<&mem_store::shard_manager::ShardManager>,
     scope: &SessionScope,
     derived_scope: &str,
     request: &PurgeRequest,
     on_leg: &dyn Fn(&'static str),
 ) -> Result<PurgeReport, PurgeError> {
+    // 2b. The tier-1 `memories` "is there a shard tier?" probe, under both
+    // locks (issue 188). `metadata.db` marks a scope whose shards a capture
+    // may have written; a caller who supplied NO ShardManager over it is
+    // refused rather than reported as a completed erase that skipped the tier.
+    let memories_db = store
+        .storage_path()
+        .join(mem_store::operation_lock::METADATA_DB_NAME);
+    let has_memories_db = memories_db.exists();
+    if shards.is_none() && has_memories_db {
+        return Err(PurgeError::Failed(format!(
+            "purge_session was given no ShardManager while the same storage root holds {}: \
+             refusing to report an erasure that skips the memories tier",
+            memories_db.display()
+        )));
+    }
+    let shards = shards.filter(|_| has_memories_db);
+
     // 3. Facts FIRST, then episodic, then the vault (all under both locks).
     //
     // M22 decides the facts leg HERE, under both locks: a database that a
@@ -503,7 +608,40 @@ async fn erase_locked(
         .await
         .map_err(|error| PurgeError::Failed(error.to_string()))?;
 
-    // 4. The vault leg (ADR-0012 D-13, D-16). The predicate comes from
+    // 4. The tier-1 `memories` leg (issue 188), between episodic and vault.
+    // `on_leg` fires only when the leg runs (a root with no `metadata.db`
+    // skips it entirely). The erase is session-keyed and agent-blind: the RAW
+    // `request.session_id`, because the capture writer stores it verbatim. A
+    // per-shard error aborts the leg; a non-zero re-count fails it.
+    let memories = match shards {
+        Some(shards) => {
+            on_leg("memories");
+            let counts = shards
+                .delete_memories_by_session(
+                    mem_store::scope::Scope::Project,
+                    derived_scope,
+                    &request.session_id,
+                )
+                .await
+                .map_err(|error| {
+                    PurgeError::Failed(format!("memories-shard erase failed: {error}"))
+                })?;
+            if counts.remaining > 0 {
+                return Err(PurgeError::Failed(format!(
+                    "memories tier still holds {} row(s) linked to session {} after the erase",
+                    counts.remaining, request.session_id
+                )));
+            }
+            MemoriesPurgeReport {
+                erased: i64::try_from(counts.erased).unwrap_or(i64::MAX),
+                remaining: i64::try_from(counts.remaining).unwrap_or(i64::MAX),
+                erase_scope: EraseScope::Session,
+            }
+        }
+        None => MemoriesPurgeReport::default(),
+    };
+
+    // 5. The vault leg (ADR-0012 D-13, D-16). The predicate comes from
     // `purge_source_ref` ONLY, built from the RAW request fields — the feeder
     // writes the untrimmed `session:{project}:{session}:{agent}` string.
     on_leg("vault");
@@ -591,6 +729,7 @@ async fn erase_locked(
         facts_leg,
         vault: vault_report,
         vault_leg,
+        memories,
     })
 }
 
@@ -605,6 +744,14 @@ async fn erase_locked(
 /// (`HostConfig.storage_root`), NEVER from the JSONC `storagePath` key; the
 /// encryption settings come from the resolved config.
 pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &PurgeRequest) -> i32 {
+    // One root: the verbatim episodic lock file and the canonicalizing
+    // `ShardManager`'s lock file must be the same inode (`ShardManager::new`
+    // canonicalizes at `shard_manager.rs:220`), so canonicalize once here.
+    let canonical = storage_root
+        .canonicalize()
+        .unwrap_or_else(|_| storage_root.to_path_buf());
+    let storage_root = canonical.as_path();
+
     let mut store_config: StoreConfig = mem_store::config::from_core(config);
     store_config.storage_path = storage_root.to_path_buf();
 
@@ -666,6 +813,22 @@ pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &Pur
         // probe decides the leg INSIDE the locked region, where no
         // consolidation can create the file behind the purge's back.
         let facts_store = FactsStore::new(store_config.clone());
+        // The tier-1 `memories` manager, rooted where the epic store is so the
+        // operation lock, `metadata.db` and the shards all agree (issue 188).
+        // A `None` identity: the leg writes no vectors.
+        let connections = Arc::new(mem_store::connection::ConnectionManager::new(
+            storage_root.to_path_buf(),
+            store_config.clone(),
+            mem_store::platform::Platform::current(),
+            Arc::new(mem_store::db::turso_connect_factory()),
+        ));
+        let shard_manager = mem_store::shard_manager::ShardManager::new(
+            storage_root.to_path_buf(),
+            store_config.clone(),
+            connections,
+            Arc::new(SystemProcessProbe),
+            None,
+        );
         // The vault store is constructed from the same config; it touches no
         // disk until a scope is erased, and the scopes a request addresses are
         // decided pre-lock in `purge_session`.
@@ -681,6 +844,7 @@ pub fn run(config: &mem_core::config::Config, storage_root: &Path, request: &Pur
             Some(&vault_store),
             &resolver,
             request,
+            Some(&shard_manager),
         )
         .await
     });
@@ -766,6 +930,11 @@ fn print_completed(request: &PurgeRequest, report: &PurgeReport) {
             "enumerated": report.vault.enumerated,
             "unaddressed": report.vault.unaddressed,
             "skipped_no_database": report.vault.skipped_no_database,
+        },
+        "memories": {
+            "erased": report.memories.erased,
+            "remaining": report.memories.remaining,
+            "erase_scope": report.memories.erase_scope.as_str(),
         },
         "not_erased": not_erased,
     });

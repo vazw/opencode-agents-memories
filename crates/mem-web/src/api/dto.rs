@@ -389,7 +389,9 @@ pub fn not_erased_map(vault_erased: Option<bool>) -> Vec<NotErasedEntryDto> {
         NotErasedEntryDto {
             tier: "memories-shard",
             erased: "no",
-            reason: "no per-session provenance; Phase 4",
+            // The same string lives in `mem_bridge::purge::NOT_ERASED` (no
+            // `mem-bridge` edge here, so it is duplicated byte-for-byte).
+            reason: "a session purge erases every memories-shard row linked to this session, for every agent (a capture summary row carries no agent id); a sweep does not erase this tier, and rows not linked to this session survive: other sessions' rows, folder-owned markdown rows, and consolidation-derived rows that carry neither a session_id nor a metadata sessionID",
         },
         NotErasedEntryDto {
             tier: "milestones-recap",

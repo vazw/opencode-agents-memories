@@ -31,6 +31,7 @@ pub mod prompts;
 pub mod ready;
 pub mod reaping;
 pub mod schema_migrations;
+pub mod session_erase_sql;
 pub mod shard_facts;
 pub mod shard_inventory;
 pub mod shard_manager;

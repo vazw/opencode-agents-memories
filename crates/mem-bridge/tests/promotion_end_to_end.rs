@@ -834,6 +834,7 @@ async fn test_purge_after_the_full_pipeline_erases_the_session_and_its_facts() {
         None,
         &resolver(),
         &e2e.purge_request("session-e2e", E2E_AGENT),
+        None,
     )
     .await
     .expect("purge");
@@ -925,6 +926,7 @@ async fn test_purged_milestone_summary_is_only_restorable_by_explicit_recapture(
         None,
         &resolver(),
         &e2e.purge_request("session-a", E2E_AGENT),
+        None,
     )
     .await
     .expect("purge a");
@@ -1009,6 +1011,7 @@ async fn test_capture_after_a_purge_resurrects_and_a_second_purge_erases_again()
         None,
         &resolver(),
         &e2e.purge_request("session-r", E2E_AGENT),
+        None,
     )
     .await
     .expect("first purge");
@@ -1041,6 +1044,7 @@ async fn test_capture_after_a_purge_resurrects_and_a_second_purge_erases_again()
         None,
         &resolver(),
         &e2e.purge_request("session-r", E2E_AGENT),
+        None,
     )
     .await
     .expect("second purge");

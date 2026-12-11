@@ -72,6 +72,16 @@ pub struct SweepOutcome {
     pub deleted_ids: Vec<String>,
 }
 
+/// The counts of one session-scoped tier-1 erase (issue 188).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoriesEraseCounts {
+    /// Rows the DELETE removed, summed over the scope's shards.
+    pub erased: u64,
+    /// Rows the identical predicate still matches after the delete, summed
+    /// over the scope's shards. Non-zero means the erase failed.
+    pub remaining: u64,
+}
+
 /// Later-wave seam (W1.3 search fan-out, inventory, migrations).
 pub trait ShardRegistry: Send + Sync {
     fn get_all_shards<'a>(
@@ -767,6 +777,109 @@ impl ShardManager {
         Ok(copies)
     }
 
+    /// Deletes every tier-1 row linked to `session_id` in the shards of
+    /// `(scope, scope_hash)` — both session linkages, every shard, agent-blind
+    /// (issue 188).
+    ///
+    /// The predicate is [`crate::session_erase_sql::DELETE_MEMORIES_BY_SESSION`]
+    /// (column arm OR the exact metadata `sessionID` arm), so a capture summary
+    /// and a consolidation-derived row are erased alike, while a markdown
+    /// folder row whose path merely contains the id survives. Each shard is
+    /// migrated first (`ensure_shard_schema`): a v1 shard has no `session_id`
+    /// column.
+    ///
+    /// The caller MUST hold the turso operation lock for the whole call: the
+    /// capture writer owns the same lock across its resolve/check/stamp/write/
+    /// adopt span, so no tier-1 session row can be inserted mid-erase. Any
+    /// shard error aborts with `Err` (the caller reports failure, never
+    /// `erased`). `remaining` is the predicate re-count AFTER the delete; a
+    /// non-zero value is a failed erase, never a success.
+    ///
+    /// Loop invariant: before iteration *i*, every visited shard has been
+    /// migrated, has had the predicate deleted, its committed count adopted,
+    /// and its post-delete match counted for zero; `erased`/`remaining` sum the
+    /// visited shards. Termination: `get_all_shards` is finite and each
+    /// iteration consumes exactly one entry.
+    pub async fn delete_memories_by_session(
+        &self,
+        scope: Scope,
+        scope_hash: &str,
+        session_id: &str,
+    ) -> Result<MemoriesEraseCounts, StoreError> {
+        assert_safe_scope_hash(scope_hash)?;
+        let mut shards = self.get_all_shards(scope, Some(scope_hash)).await?;
+        // DESC by shard_index: deterministic, newest first — the same order the
+        // scope-wide delete takes.
+        shards.sort_by_key(|shard| std::cmp::Reverse(shard.shard_index));
+
+        let like = crate::session_erase_sql::metadata_session_like(session_id);
+        let mut counts = MemoriesEraseCounts::default();
+        for info in shards {
+            let unreadable = |message: String| StoreError::ScopeShardUnreadable {
+                scope: scope.as_str(),
+                scope_hash: scope_hash.to_string(),
+                shard_index: u64::from(info.shard_index),
+                db_path: info.db_path.clone(),
+                id: session_id.to_string(),
+                message: message.into(),
+            };
+
+            // Stat BEFORE opening: `open_shard` CREATES a missing database
+            // file, so opening first would resurrect a dead shard.
+            if let Err(error) = std::fs::metadata(&info.db_path) {
+                return Err(unreadable(format!(
+                    "shard file is missing or unreadable ({error})"
+                )));
+            }
+
+            let db = self
+                .open_shard(&info.db_path)
+                .await
+                .map_err(|error| unreadable(error.message()))?;
+
+            // Migrate BEFORE the predicate: a v1 shard has no `session_id`.
+            self.ensure_shard_schema(db.as_ref(), self.config.embedding_dimensions)
+                .await?;
+
+            // DELETE and the statement-measured count share ONE transaction,
+            // so the registry adopts the shard's own committed value.
+            let results = db
+                .batch(
+                    vec![
+                        Statement::new(
+                            crate::session_erase_sql::DELETE_MEMORIES_BY_SESSION,
+                            vec![
+                                Value::Text(session_id.to_string()),
+                                Value::Text(like.clone()),
+                            ],
+                        ),
+                        crate::shard_facts::sync_count_statement(),
+                    ],
+                    BatchMode::Write,
+                )
+                .await?;
+            if let Some(result) = results.first() {
+                counts.erased += result.changes;
+            }
+            self.adopt_stored_count(db.as_ref(), info.id).await?;
+
+            // The predicate re-count AFTER the delete, against the same plan.
+            let row = query_one(
+                db.as_ref(),
+                crate::session_erase_sql::COUNT_MEMORIES_BY_SESSION,
+                vec![
+                    Value::Text(session_id.to_string()),
+                    Value::Text(like.clone()),
+                ],
+            )
+            .await?;
+            counts.remaining +=
+                u64::try_from(row.and_then(|row| row.i64("count")).unwrap_or(0).max(0))
+                    .unwrap_or(0);
+        }
+        Ok(counts)
+    }
+
     /// Upstream `createShard`: init the shard FILE first (orphan-row guard):
     /// get_connection + init_shard_db, then INSERT; unique violation yields
     /// a re-fetch of the existing row (idempotent dedup).
@@ -1325,6 +1438,25 @@ impl ShardManager {
             });
         }
         self.resolve_write_shard(scope, scope_hash).await
+    }
+
+    /// Acquire the cross-process tier-1 write barrier for this manager's root.
+    ///
+    /// The returned lock IS the barrier: the caller MUST hold it across its
+    /// whole write span. The acquire is fail-fast (`create_new`), never
+    /// blocking, so it cannot deadlock behind the scope write lock the caller
+    /// holds. An own-pid live lock is a `MigrationLocked` like any other —
+    /// this process can have two `ShardManager`s over one root, and the file
+    /// belongs to whichever acquired first.
+    pub fn acquire_tier1_write_barrier(
+        &self,
+        operation: &str,
+    ) -> Result<crate::operation_lock::TursoOperationLock, StoreError> {
+        crate::operation_lock::acquire_turso_operation_lock(
+            &self.storage_path,
+            Arc::clone(&self.probe),
+            operation,
+        )
     }
 
     /// The write-shard resolution behind [`get_write_shard`](Self::get_write_shard).

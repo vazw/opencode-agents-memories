@@ -25,10 +25,12 @@
 //!
 //! # What it deliberately does not erase
 //!
-//! The legacy tier-1 `memories` shard (upstream-golden SQL, deduplicated
-//! across sessions with no per-session provenance) and the merged milestone
-//! recap with its embedding. Every purge report names both (`not_erased`,
-//! built by the orchestration layer).
+//! The legacy tier-1 `memories` shard — this crate's purge never touches it.
+//! The orchestration layer's `memories` leg (issue 188) erases every shard row
+//! linked to the session, agent-blind, for session-linked rows. This crate
+//! also leaves the merged milestone recap and its embedding. Every purge
+//! report names both survivors (`not_erased`, built by the orchestration
+//! layer).
 //!
 //! # Ordering and convergence
 //!

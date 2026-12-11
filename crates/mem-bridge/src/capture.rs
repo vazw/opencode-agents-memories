@@ -139,8 +139,9 @@ pub enum Tier1WriteOutcome {
 /// bounded inbox attempt — the caller distinguishes it structurally (A1).
 #[derive(Debug, Clone)]
 pub enum CaptureWriterError {
-    /// A live operation lock is held by ANOTHER process, or a shard of the
-    /// scope could not be read; retry later without consuming an attempt.
+    /// A live operation lock is held by THIS process or another (this call
+    /// does not own the barrier), or a shard of the scope could not be read;
+    /// retry later without consuming an attempt.
     Deferred(mem_store::error::StoreError),
     /// A real failure that consumed the attempt.
     Failed(mem_store::error::StoreError),
@@ -164,13 +165,18 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// The operation-lock label the tier-1 capture writer holds for its write span.
+pub const CAPTURE_OPERATION: &str = "tier-1-capture";
+
 /// The tier-1 write under the per-scope write lock.
 ///
-/// Resolution order (A1): `get_write_shard` refuses ANY live lock; on
-/// `MigrationLocked` whose pid is OUR OWN process' pid — the engine's own
-/// `Consolidator::run` holding `.turso-operation.lock` — retry with
-/// `get_write_shard_allowing_own_lock` (own tolerated, foreign refused).
-/// A foreign live pid is a DEFER: no write, no attempt consumed.
+/// Order (issue 188): embed first → acquire the OWNED cross-process barrier
+/// (fail-fast, never blocking) → resolve the write shard with
+/// `get_write_shard_allowing_own_lock` (own pid, because this call owns the
+/// lock) → existence check / prompt stamp / `db.batch` / `adopt_stored_count`
+/// → release. A live lock held by THIS process OR another makes the capture
+/// `Deferred`: no write, no attempt consumed. There is no proceed branch — no
+/// path writes without the returned handle in scope.
 ///
 /// The row id is deterministic; an existing id means REPLAY (the id is looked
 /// up across EVERY shard of the scope — active and retired — and the row it
@@ -191,38 +197,11 @@ pub async fn write_capture_summary(
         .with_scope_write_lock(Scope::Project, &scope_hash.clone(), move || {
             Box::pin(async move {
                 let body = async move {
-                    let info = match deps
-                        .shards
-                        .get_write_shard(Scope::Project, &scope_hash)
-                        .await
-                    {
-                        Ok(info) => info,
-                        Err(mem_store::error::StoreError::MigrationLocked { pid, .. })
-                            if pid == std::process::id() =>
-                        {
-                            // Our own consolidation's lock: the own-tolerant path.
-                            deps.shards
-                                .get_write_shard_allowing_own_lock(Scope::Project, &scope_hash)
-                                .await
-                                .map_err(capture_writer_error)
-                                .map_err(|error| match error {
-                                    CaptureWriterError::Failed(inner) => republish(inner),
-                                    other => other,
-                                })?
-                        }
-                        Err(error @ mem_store::error::StoreError::MigrationLocked { .. }) => {
-                            return Err(CaptureWriterError::Deferred(error));
-                        }
-                        Err(error) => return Err(CaptureWriterError::Failed(error)),
-                    };
-                    let db = deps
-                        .shards
-                        .open_shard(&info.db_path)
-                        .await
-                        .map_err(CaptureWriterError::Failed)?;
-
-                    // Embeddings FIRST: nothing is written unless both succeed
-                    // (document vector; optional tags vector).
+                    // Embeddings FIRST: nothing is written and no barrier is
+                    // taken unless both succeed (document vector; optional tags
+                    // vector). A purge may acquire the operation lock while the
+                    // model call is in flight — the accepted trade; a capture
+                    // that loses the race defers and the inbox retries it.
                     let vector = deps
                         .embedder
                         .embed(&content_for_embedding(&input.summary, &input.tags))
@@ -249,6 +228,35 @@ pub async fn write_capture_summary(
                     // Announce the first truncated input this process sees.
                     let _ = crate::truncation_report::REPORTER
                         .report_first(deps.embedder.as_ref(), "capture");
+
+                    // The owned barrier, held across resolve/check/stamp/write/
+                    // adopt. Both live-lock shapes are DEFERRALS: an own-pid
+                    // lock belongs to another writer (this process may hold two
+                    // managers over one root) and a foreign one is exactly what
+                    // the lock is for. Early returns release via `Drop`.
+                    let barrier = match deps.shards.acquire_tier1_write_barrier(CAPTURE_OPERATION)
+                    {
+                        Ok(lock) => lock,
+                        Err(error @ mem_store::error::StoreError::MigrationLocked { .. }) => {
+                            return Err(CaptureWriterError::Deferred(error));
+                        }
+                        Err(error @ mem_store::error::StoreError::Io {
+                            kind: Some(std::io::ErrorKind::AlreadyExists),
+                            ..
+                        }) => return Err(CaptureWriterError::Deferred(error)),
+                        Err(error) => return Err(CaptureWriterError::Failed(error)),
+                    };
+
+                    let info = deps
+                        .shards
+                        .get_write_shard_allowing_own_lock(Scope::Project, &scope_hash)
+                        .await
+                        .map_err(CaptureWriterError::Failed)?;
+                    let db = deps
+                        .shards
+                        .open_shard(&info.db_path)
+                        .await
+                        .map_err(CaptureWriterError::Failed)?;
 
                     // Existence check ACROSS every shard of the scope: the
                     // deterministic id may live in a retired shard, so a
@@ -345,6 +353,10 @@ pub async fn write_capture_summary(
                         .await
                         .map_err(CaptureWriterError::Failed)?;
 
+                    // The barrier's release point is explicit: everything the
+                    // erase leg could race is behind us.
+                    drop(barrier);
+
                     Ok(Tier1WriteOutcome::Written)
                 };
                 let outcome: Result<Tier1WriteOutcome, CaptureWriterError> = body.await;
@@ -422,32 +434,6 @@ fn log_tier1_deferred(entry: &InboxEntry, reason: &'static str) {
             "reason": reason,
         }),
     );
-}
-
-/// Classifies a store error on the write leg: a live lock (any pid) is a
-/// deferral; everything else failed and consumed the attempt.
-fn capture_writer_error(error: mem_store::error::StoreError) -> CaptureWriterError {
-    match error {
-        mem_store::error::StoreError::MigrationLocked { .. } => {
-            CaptureWriterError::Deferred(mem_store::error::StoreError::MigrationLocked {
-                pid: 0,
-                operation: None,
-            })
-        }
-        other => CaptureWriterError::Failed(other),
-    }
-}
-
-fn republish(error: mem_store::error::StoreError) -> CaptureWriterError {
-    match error {
-        mem_store::error::StoreError::MigrationLocked { pid, operation } => {
-            CaptureWriterError::Deferred(mem_store::error::StoreError::MigrationLocked {
-                pid,
-                operation,
-            })
-        }
-        other => CaptureWriterError::Failed(other),
-    }
 }
 
 // ---------------------------------------------------------------------------

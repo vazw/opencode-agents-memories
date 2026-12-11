@@ -92,9 +92,16 @@ async fn test_vault_purge_erases_the_session_ref() {
     let b_one = put(&vault, SCOPE, "b1", OTHER_REF).await;
     let manual = put(&vault, SCOPE, "m1", "manual:opaque").await;
 
-    let report = purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect("the purge erases the session ref");
+    let report = purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect("the purge erases the session ref");
 
     assert_eq!(report.vault_leg, VaultLeg::Ran);
     assert_eq!(report.vault.addressed.len(), 1);
@@ -121,14 +128,28 @@ async fn test_vault_purge_on_a_second_run_reports_zero_without_refusing() {
     let vault = vault_store(&dir);
     let hash = put(&vault, SCOPE, "once", REF).await;
 
-    let first = purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect("first purge");
+    let first = purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect("first purge");
     assert_eq!(first.vault.addressed[0].erased, 1);
 
-    let second = purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect("a second purge on zero rows is not a refusal");
+    let second = purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect("a second purge on zero rows is not a refusal");
     let counts = &second.vault.addressed[0];
     assert_eq!((counts.matched, counts.erased, counts.remaining), (0, 0, 0));
     assert!(vault.get(SCOPE, &hash).await.expect("get").is_none());
@@ -145,9 +166,16 @@ async fn test_vault_purge_leaves_the_ciphertext_key_and_marker_on_disk() {
     let vault = vault_store(&dir);
     put(&vault, SCOPE, "ciphertext content", REF).await;
 
-    purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect("purge");
+    purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect("purge");
 
     assert!(
         vault.db_path(SCOPE).expect("db path").is_file(),
@@ -171,9 +199,16 @@ async fn test_vault_purge_leaves_a_manual_row_behind() {
     let session = put(&vault, SCOPE, "session row", REF).await;
     let manual = put(&vault, SCOPE, "manual row", "manual:opaque").await;
 
-    purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect("purge");
+    purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect("purge");
 
     assert!(vault.get(SCOPE, &session).await.expect("get").is_none());
     assert!(
@@ -194,9 +229,16 @@ async fn test_vault_purge_derives_the_scope_and_reports_a_present_scope_it_did_n
     let derived = put(&vault, SCOPE, "derived row", REF).await;
     let other = put(&vault, OTHER_SCOPE, "other row", REF).await;
 
-    let report = purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect("purge");
+    let report = purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect("purge");
 
     assert_eq!(report.vault.addressed.len(), 1, "only the derived scope");
     assert_eq!(report.vault.addressed[0].scope, SCOPE);
@@ -231,6 +273,7 @@ async fn test_vault_purge_erases_a_named_override_scope_in_addition_to_the_deriv
         Some(&vault),
         &resolver(),
         &request(vec![OTHER_SCOPE.to_string()]),
+        None,
     )
     .await
     .expect("purge");
@@ -260,6 +303,7 @@ async fn test_vault_purge_refuses_an_invalid_override_before_any_lock() {
         Some(&vault),
         &resolver(),
         &request(vec!["not-a-hash".to_string()]),
+        None,
     )
     .await
     .expect_err("an invalid override is a refusal");
@@ -280,6 +324,7 @@ async fn test_vault_purge_refuses_an_override_that_does_not_resolve() {
         Some(&vault),
         &resolver(),
         &request(vec![OTHER_SCOPE.to_string()]),
+        None,
     )
     .await
     .expect_err("an override with no database is a refusal");
@@ -314,6 +359,7 @@ async fn test_vault_purge_refuses_an_override_with_no_key_material() {
         Some(&vault),
         &resolver(),
         &request(vec![OTHER_SCOPE.to_string()]),
+        None,
     )
     .await
     .expect_err("an override with no key file is a refusal");
@@ -338,9 +384,16 @@ async fn test_vault_purge_refuses_a_vault_store_rooted_elsewhere() {
     let vault = vault_store(&vault_dir);
     put(&vault, SCOPE, "row in the other root", REF).await;
 
-    let error = purge_session(&store, None, Some(&vault), &resolver(), &request(vec![]))
-        .await
-        .expect_err("a vault store rooted elsewhere is refused");
+    let error = purge_session(
+        &store,
+        None,
+        Some(&vault),
+        &resolver(),
+        &request(vec![]),
+        None,
+    )
+    .await
+    .expect_err("a vault store rooted elsewhere is refused");
 
     assert!(matches!(error, PurgeError::Failed(_)), "{error:?}");
     assert!(
@@ -363,7 +416,7 @@ async fn test_vault_purge_refuses_a_present_scope_when_no_store_is_supplied() {
     let vault = vault_store(&dir);
     put(&vault, SCOPE, "row", REF).await;
 
-    let error = purge_session(&store, None, None, &resolver(), &request(vec![]))
+    let error = purge_session(&store, None, None, &resolver(), &request(vec![]), None)
         .await
         .expect_err("a present scope with no store is refused");
 
@@ -394,6 +447,7 @@ async fn test_vault_leg_runs_after_the_episodic_leg() {
         Some(&vault),
         &resolver(),
         &request(vec![]),
+        None,
         &|leg| events.lock().expect("events").push(leg),
     )
     .await

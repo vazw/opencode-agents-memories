@@ -6,10 +6,11 @@
 //! `get_memories_by_session_id` finds the row; a replay of the same
 //! `capture_id` leaves exactly one row.
 //!
-//! A1: a tier-1 write resolved while THIS process holds the consolidation
-//! operation lock must succeed through
-//! `get_write_shard → own-pid retry → get_write_shard_allowing_own_lock`
-//! (own tolerated, foreign refused).
+//! A1 (issue 188): a tier-1 write resolved while THIS process OR ANOTHER
+//! holds the operation lock DEFERS — the writer owns the cross-process barrier
+//! or it does not write (no write, no attempt consumed). The promotion leg is
+//! unaffected because it calls `get_write_shard_allowing_own_lock` directly
+//! (`crates/mem-episodic/src/promotion.rs:355-370`).
 
 mod common;
 use std::fs;
@@ -190,12 +191,13 @@ async fn test_capture_tier1_row_has_session_id_metadata_query_and_replay_is_idem
     assert_eq!(hits.len(), 1, "exactly one row after replay");
 }
 
-/// A1: the tier-1 write succeeds while the operation lock file records THIS
-/// process as the holder (the engine's own consolidation window); a
-/// FOREIGN live pid is refused and reported as a deferral (never a
+/// A1 (issue 188): the tier-1 write DEFERS while the operation lock file
+/// records THIS process as the holder — this process may hold two managers
+/// over one root, and the barrier belongs to whichever acquired first — and
+/// leaves no shard behind. A FOREIGN live pid is a deferral too (never a
 /// consumed attempt).
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
-async fn test_capture_tier1_write_tolerates_own_consolidation_lock() {
+async fn test_capture_tier1_write_defers_on_own_and_foreign_lock() {
     let (dir, shards, repo) = fixture("own-lock").await;
     use std::collections::BTreeMap;
     let env_name: BTreeMap<String, String> = [("PATH", std::env::var("PATH").unwrap_or_default())]
@@ -215,7 +217,8 @@ async fn test_capture_tier1_write_tolerates_own_consolidation_lock() {
     };
 
     // The engine's own consolidation holds the lock for its whole run —
-    // the exact same file `Consolidator::run` owns.
+    // the exact same file `Consolidator::run` owns. An own-pid lock is not a
+    // lock: this write does not own the barrier, so it defers.
     let lock = mem_store::operation_lock::acquire_turso_operation_lock(
         dir.path(),
         Arc::new(OwnedAndForeignProbe {
@@ -230,9 +233,17 @@ async fn test_capture_tier1_write_tolerates_own_consolidation_lock() {
         &scope,
         &input("019a0000-0000-7f00-8000-000000000043", "sess-2"),
     )
-    .await
-    .expect("the own-lock window must not fail the write");
-    assert_eq!(outcome, Tier1WriteOutcome::Written);
+    .await;
+    match outcome {
+        Err(mem_bridge::capture::CaptureWriterError::Deferred { .. }) => {}
+        other => panic!("an own-pid live lock must defer, never write or fail: {other:?}"),
+    }
+    assert!(
+        !dir.path()
+            .join(mem_store::operation_lock::METADATA_DB_NAME)
+            .exists(),
+        "a deferred capture creates no shard and no metadata.db"
+    );
     lock.release();
 
     // A FOREIGN live pid (pid=999999 reported alive by the fake probe) is
