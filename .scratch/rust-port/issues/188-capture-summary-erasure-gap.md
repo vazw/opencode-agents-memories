@@ -54,6 +54,7 @@ Record: `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md` (blueprint
 - (iv) one session, many agents: not observable — two capture ids in one session give two rows with identical metadata keys and no agent discriminator.
 - (v) dedupe duplicates: no duplicate possible — the deterministic id is looked up across every shard; same scope + session replays, otherwise a structured collision failure.
 - AC 3 (`markdownRelPath` survivors): no explicit exclusion needed — folder rows are written `session_id: None` with exactly `{markdownRelPath, markdownContentHash, source}`; the exact `%"sessionID":"…"%` pattern does not match a path containing the session id (a naive substring LIKE would).
+- Issue 189 fixed the encryption migrator (`09ab4c1`): the current-DDL branch now preserves `session_id` and `user_version`, so the migrator no longer blocks the erase leg; the (iii) measurements above stand as recorded at `7fade1c`.
 
 Priced-step corrections:
 - Bullet 1 omits migrate-on-touch: the erase leg MUST call `ensure_shard_schema` per shard before the predicate.

@@ -558,7 +558,7 @@ for that change.
 
 ## Found, not changed
 
-- `crates/mem-store/src/encryption_migrator.rs:151-165` omits `session_id` and
+- Fixed by issue 189 — see the Addendum. `crates/mem-store/src/encryption_migrator.rs:151-165` omits `session_id` and
   `source_prompt_created_at` from its INSERT column lists while `copy_source_into_staged` copies
   the source DDL verbatim. On an upstream-DDL source the v2 backfill repairs the result; on a
   current-DDL source it does not — the file keeps the column all-NULL and `ensure_shard_schema`
@@ -567,3 +567,16 @@ for that change.
 - `src/shard_consolidation.rs:1202-1207` is a fourth in-tree INSERT constant not named in the
   blueprint's list; it copies `session_id` and is value-preserving.
 - The predicate's plan is `MULTI-INDEX OR`, not the pre-registered `SCAN memories`.
+
+## Addendum — issue 189 fixed (2026-12-11, 09ab4c1)
+
+The (iii) executed output and every verdict above stand as measured at the recorded checkout; this
+section adds no measurement and rewrites nothing. `crates/mem-store/src/encryption_migrator.rs` now
+copies `PRAGMA user_version` from the source shard to the staged file and binds `session_id` /
+`source_prompt_created_at` from the source's own columns when its DDL carries them (probed with
+`PRAGMA table_info(memories)`), so the staged file keeps the source's schema, values and stamp. The
+current-DDL branch no longer blocks erasure; both contract tests in
+`crates/mem-store/tests/encryption_migrator_session_id.rs` pass
+(`cargo test -p mem-store --test encryption_migrator_session_id` — 2 passed), including the upstream
+16-column source that still gets its `session_id` from the v2 metadata backfill. Recorded by issue
+189 (`.scratch/rust-port/issues/189-encryption-migrator-drops-session-id.md`).
