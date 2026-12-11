@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use crate::config::StoreConfig;
 use crate::connection::ConnectionManager;
-use crate::db::{ConnectFactory, ConnectOptions, DbHandle, EncryptionOptions, Row, Value};
+use crate::db::{
+    ConnectFactory, ConnectOptions, DbHandle, EncryptionOptions, Row, Value, query_one,
+};
 use crate::error::StoreError;
 use crate::platform::Platform;
 use crate::ready::ReadyStep;
@@ -136,29 +138,6 @@ const INDEX_LIST_SQL: &str = "SELECT sql FROM sqlite_master \
       AND name NOT LIKE 'sqlite_%' \
       AND name NOT LIKE '__turso_internal_%'";
 
-/// Upstream `memories` read (vectors are extracted to JSON text so the
-/// staged DB can re-encode them with `vector32`). No `session_id` — the
-/// ready-gate schema migration backfills it later, exactly like upstream.
-const MEMORIES_SELECT_SQL: &str = "SELECT \
-    id, content, \
-    vector_extract(vector) AS vector, \
-    CASE WHEN tags_vector IS NOT NULL THEN vector_extract(tags_vector) ELSE NULL END AS tags_vector, \
-    container_tag, tags, type, created_at, updated_at, metadata, \
-    display_name, user_name, user_email, project_path, project_name, git_repo_url, is_pinned \
-    FROM memories";
-
-/// Upstream `memories` insert for rows without a tags vector.
-const MEMORIES_INSERT_WITHOUT_TAGS_SQL: &str = "INSERT OR REPLACE INTO memories (\
-    id, content, vector, tags_vector, container_tag, tags, type, created_at, updated_at, \
-    metadata, display_name, user_name, user_email, project_path, project_name, git_repo_url, is_pinned \
-    ) VALUES (?, ?, vector32(?), NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
-/// Upstream `memories` insert for rows carrying a tags vector.
-const MEMORIES_INSERT_WITH_TAGS_SQL: &str = "INSERT OR REPLACE INTO memories (\
-    id, content, vector, tags_vector, container_tag, tags, type, created_at, updated_at, \
-    metadata, display_name, user_name, user_email, project_path, project_name, git_repo_url, is_pinned \
-    ) VALUES (?, ?, vector32(?), vector32(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
 fn value_or_null(row: &Row, column: &str) -> Value {
     row.get(column).cloned().unwrap_or(Value::Null)
 }
@@ -197,20 +176,70 @@ async fn copy_memories(
     source: &dyn crate::db::Db,
     staged: &dyn crate::db::Db,
 ) -> Result<(), StoreError> {
-    let rows = source.query(MEMORIES_SELECT_SQL, Vec::new()).await?;
+    // The staged DDL is the source DDL verbatim, so the optional columns are a
+    // property of the source. They are the only two a current-build shard has
+    // beyond the upstream 16: v2 `session_id`, v4 `source_prompt_created_at`.
+    let info = source
+        .query("PRAGMA table_info(memories)", Vec::new())
+        .await?;
+    let has_session_id = info
+        .iter()
+        .any(|row| row.text("name").as_deref() == Some("session_id"));
+    let has_source_prompt = info
+        .iter()
+        .any(|row| row.text("name").as_deref() == Some("source_prompt_created_at"));
+    let mut extra_columns = String::new();
+    let mut extra_placeholders = String::new();
+    if has_session_id {
+        extra_columns.push_str(", session_id");
+        extra_placeholders.push_str(", ?");
+    }
+    if has_source_prompt {
+        extra_columns.push_str(", source_prompt_created_at");
+        extra_placeholders.push_str(", ?");
+    }
+
+    // Vectors are extracted to JSON text so the staged DB can re-encode them
+    // with `vector32`.
+    let select_sql = format!(
+        "SELECT id, content, vector_extract(vector) AS vector, \
+         CASE WHEN tags_vector IS NOT NULL THEN vector_extract(tags_vector) ELSE NULL END AS tags_vector, \
+         container_tag, tags, type, created_at, updated_at, metadata, \
+         display_name, user_name, user_email, project_path, project_name, git_repo_url, is_pinned{extra_columns} \
+         FROM memories"
+    );
+    let insert_without_tags = format!(
+        "INSERT OR REPLACE INTO memories (id, content, vector, tags_vector, container_tag, tags, type, created_at, updated_at, \
+         metadata, display_name, user_name, user_email, project_path, project_name, git_repo_url, is_pinned{extra_columns}) \
+         VALUES (?, ?, vector32(?), NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_placeholders})"
+    );
+    let insert_with_tags = format!(
+        "INSERT OR REPLACE INTO memories (id, content, vector, tags_vector, container_tag, tags, type, created_at, updated_at, \
+         metadata, display_name, user_name, user_email, project_path, project_name, git_repo_url, is_pinned{extra_columns}) \
+         VALUES (?, ?, vector32(?), vector32(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_placeholders})"
+    );
+
+    let rows = source.query(&select_sql, Vec::new()).await?;
     for row in rows {
-        if row.is_null("tags_vector") {
-            staged
-                .execute(MEMORIES_INSERT_WITHOUT_TAGS_SQL, memory_params(&row))
-                .await?;
-        } else {
-            let mut params = memory_params(&row);
+        let with_tags = !row.is_null("tags_vector");
+        let mut params = memory_params(&row);
+        if with_tags {
             // `tags_vector` follows `vector` in the upstream column list.
             params.insert(3, Value::Text(row.text("tags_vector").unwrap_or_default()));
-            staged
-                .execute(MEMORIES_INSERT_WITH_TAGS_SQL, params)
-                .await?;
         }
+        // Appended after the tags insert, so the base indices do not move.
+        if has_session_id {
+            params.push(value_or_null(&row, "session_id"));
+        }
+        if has_source_prompt {
+            params.push(value_or_null(&row, "source_prompt_created_at"));
+        }
+        let sql = if with_tags {
+            &insert_with_tags
+        } else {
+            &insert_without_tags
+        };
+        staged.execute(sql, params).await?;
     }
     Ok(())
 }
@@ -295,6 +324,20 @@ async fn copy_source_into_staged(source: &DbHandle, staged: &DbHandle) -> Result
             let _ = staged.execute(&sql, Vec::new()).await;
         }
     }
+
+    // The staged file carries the source's schema as its DDL, so it must carry
+    // the source's version stamp too: a staged 0 makes the ready gate re-run
+    // v1..v4 against a fully-migrated schema. Set last, so a partially copied
+    // file never claims a version its schema does not have. Not clamped: a
+    // source newer than this build keeps refusing with `SchemaNewerThanBuild`
+    // instead of being silently re-migrated.
+    let version = query_one(source.as_ref(), crate::sql::PRAGMA_USER_VERSION, Vec::new())
+        .await?
+        .and_then(|row| row.i64("user_version"))
+        .unwrap_or(0);
+    staged
+        .execute(&crate::sql::set_user_version_sql(version), Vec::new())
+        .await?;
     Ok(())
 }
 
