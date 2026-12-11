@@ -436,9 +436,7 @@ async fn test_supports_dry_run_without_mutating_shards() {
 
 #[tokio::test]
 async fn test_refuses_still_linked_source_unless_explicitly_allowed() {
-    let live = std::env::temp_dir().join("mem-pm-live-0xa5");
-    let _ = std::fs::remove_dir_all(&live);
-    std::fs::create_dir_all(&live).expect("linked dir");
+    let live = common::temp_dir("pm-live");
     let rig = rig("pm-linked").await;
     seed_shard(&rig, OLD_HASH, 0, 1, Some(&live)).await;
 
@@ -978,9 +976,7 @@ async fn test_r222_active_archive_rollback_refuses_the_first_open_by_name() {
 async fn test_same_hash_source_is_noop_success() {
     // The seed shard's stored project path exists on disk: a DIFFERENT hash
     // would be refused as linked, but the same-hash no-op returns first.
-    let live = std::env::temp_dir().join("mem-pm-same-0xa9");
-    let _ = std::fs::remove_dir_all(&live);
-    std::fs::create_dir_all(&live).expect("linked dir");
+    let live = common::temp_dir("pm-same");
     let tags: Arc<dyn mem_store::project_tags::ProjectTagSource> = {
         let mut map = std::collections::HashMap::new();
         map.insert(
@@ -1065,8 +1061,7 @@ async fn test_recovery_rejects_journal_paths_outside_storage() {
     let config = common::store_config("pm-escape");
     let (config, connections, shards) = common::real_components(config).await;
     let storage = config.storage_path.clone();
-    let outside_dir = std::env::temp_dir().join("mem-pm-escape-0xaa");
-    std::fs::create_dir_all(&outside_dir).expect("outside dir");
+    let outside_dir = common::temp_dir("pm-escape");
     let outside = outside_dir.join("hostile.db");
     std::fs::write(&outside, b"untouched").expect("outside file");
 
@@ -1506,4 +1501,11 @@ async fn test_recovery_rejects_deep_traversal_journal_paths() {
         "journal kept for diagnostics"
     );
     let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+// --- fixture-dir uniqueness (issue 191) ---
+
+#[test]
+fn test_temp_dir_is_unique_per_call() {
+    assert_ne!(common::temp_dir("pm-probe"), common::temp_dir("pm-probe"));
 }
