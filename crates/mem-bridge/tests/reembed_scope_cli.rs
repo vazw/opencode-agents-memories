@@ -125,10 +125,10 @@ fn read_request(stream: &mut TcpStream) -> String {
 // The binary + the seeded root
 // ---------------------------------------------------------------------------
 
-fn resolve_binary_path(current_exe: &Path, target_dir: Option<&OsStr>) -> PathBuf {
+fn resolve_binary_path(current_exe: &Path, target_dir: Option<&Path>) -> PathBuf {
     let name = format!("opencode-agents-memory{}", std::env::consts::EXE_SUFFIX);
     if let Some(target_dir) = target_dir {
-        return Path::new(target_dir).join("debug").join(name);
+        return target_dir.join("debug").join(name);
     }
     let profile_dir = current_exe.parent().map(|parent| {
         if parent.file_name() == Some(OsStr::new("deps")) {
@@ -143,14 +143,49 @@ fn resolve_binary_path(current_exe: &Path, target_dir: Option<&OsStr>) -> PathBu
     }
 }
 
+// Sibling copy: purge_cli.rs:1504-1534. Move to tests/common/ if a third file needs it.
+
+/// The repository root: `<repo>/crates/mem-bridge/../..`.
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root is 2 levels above the crate manifest")
+        .to_path_buf()
+}
+
+/// A relative `CARGO_TARGET_DIR` resolves against `ws` — where the child
+/// builds — never against the test binary's cwd (`crates/mem-bridge`).
+/// `Path::join` already leaves an absolute value untouched, so no
+/// `is_absolute` branch is needed.
+fn resolve_target_dir(target_dir: Option<&OsStr>, ws: &Path) -> Option<PathBuf> {
+    target_dir.map(|dir| ws.join(dir))
+}
+
+/// The nested build must name the same absolute target dir the test then
+/// reads the binary from, or the two disagree whenever the caller's value
+/// is relative. Resolution happens HERE, so a pass-through cannot compile
+/// into a pass.
+fn build_cmd(ws: &Path, target_dir_env: Option<&OsStr>) -> Command {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(ws)
+        .args(["build", "-q", "-p", "opencode-agents-memory"]);
+    if let Some(target_dir) = resolve_target_dir(target_dir_env, ws) {
+        cmd.env("CARGO_TARGET_DIR", target_dir);
+    }
+    cmd
+}
+
 fn binary_path() -> PathBuf {
     use std::sync::OnceLock;
     static BUILT: OnceLock<()> = OnceLock::new();
+    let ws_root = workspace_root();
+    let target_dir_env = std::env::var_os("CARGO_TARGET_DIR");
+    let target_dir = resolve_target_dir(target_dir_env.as_deref(), &ws_root);
     let exe = std::env::current_exe().expect("current exe");
-    let binary = resolve_binary_path(&exe, std::env::var_os("CARGO_TARGET_DIR").as_deref());
+    let binary = resolve_binary_path(&exe, target_dir.as_deref());
     BUILT.get_or_init(|| {
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "opencode-agents-memory"])
+        let status = build_cmd(&ws_root, target_dir_env.as_deref())
             .status()
             .expect("build the root binary");
         assert!(status.success(), "cargo build failed");
@@ -161,6 +196,58 @@ fn binary_path() -> PathBuf {
         binary.display()
     );
     binary
+}
+
+// ---------------------------------------------------------------------------
+// The nested build: one resolver feeds both the child's env and the path
+// the test reads (issue 190)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_build_cmd_pins_workspace_root_and_absolutises_relative_target_dir() {
+    let ws = Path::new("/workspace");
+    let cmd = build_cmd(ws, Some(OsStr::new(".tmp/scratch/target-r3")));
+    assert_eq!(
+        cmd.get_current_dir(),
+        Some(ws),
+        "the child builds at the root"
+    );
+    let env: Vec<_> = cmd
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(|v| v.to_owned())))
+        .filter(|(key, _)| key == "CARGO_TARGET_DIR")
+        .collect();
+    assert_eq!(env.len(), 1, "exactly one CARGO_TARGET_DIR entry: {env:?}");
+    assert_eq!(
+        env[0].1.as_deref(),
+        Some(OsStr::new("/workspace/.tmp/scratch/target-r3")),
+        "the child sees the absolutised value, never the raw one"
+    );
+}
+
+#[test]
+fn test_resolve_target_dir_joins_relative_and_preserves_absolute() {
+    let ws = Path::new("/workspace");
+    assert_eq!(
+        resolve_target_dir(Some(OsStr::new(".tmp/scratch/target-r3")), ws),
+        Some(PathBuf::from("/workspace/.tmp/scratch/target-r3"))
+    );
+    assert_eq!(
+        resolve_target_dir(Some(OsStr::new("/opt/target")), ws),
+        Some(PathBuf::from("/opt/target")),
+        "an absolute value is not re-rooted"
+    );
+    assert_eq!(resolve_target_dir(None, ws), None);
+}
+
+#[test]
+fn test_build_cmd_sets_no_target_dir_when_the_env_is_unset() {
+    let cmd = build_cmd(Path::new("/workspace"), None);
+    assert!(
+        !cmd.get_envs()
+            .any(|(key, value)| key == OsStr::new("CARGO_TARGET_DIR") && value.is_some()),
+        "unset must not write a CARGO_TARGET_DIR value"
+    );
 }
 
 fn scratch_home(label: &str) -> TestDir {
