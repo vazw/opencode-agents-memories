@@ -1,6 +1,6 @@
 # 189 — encryption migrator drops `session_id` and blocks migrate-on-touch
 
-Status: done — 2026-12-11 — commits 09ab4c1, and the docs commit that lands this record; acceptance and evidence under ## Comments.
+Status: done — 2026-12-11 — commits 09ab4c1, 92b61a2; acceptance and evidence under ## Comments.
 Filed: 2026-12-10 by the issue-188 measurement wave (blueprint `20261210-1904-measure-188-erase-r5`,
 review-2), from the executed defect in `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md`
 (iii).
@@ -68,4 +68,6 @@ commit; the attribute's reason names this issue.
   - Step 4 gate — the `if has_session_id` gate dropped so extras are always appended: the
     upstream-DDL test REDs `Parse error: no such column: session_id`.
 - **Evidence** — `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md`, section `## Addendum
-  — issue 189 fixed (2026-12-11, 09ab4c1)`; issue 188's `## Measured` carries one pointer line.
+  — issue 189 fixed (2026-12-11, 09ab4c1)`; issue 188's `## Measured` carries one pointer line. The
+  docs commit is `92b61a2` (addendum + pointers + this digest); the follow-up
+  `docs(issues): record issue 189 close-out shas` commit only records the shas.
