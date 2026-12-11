@@ -1,6 +1,6 @@
 # 188 — A capture summary survives the purge of the session it derives from
 
-Status: ready-for-agent — 2026-12-10 — fully specified and ready for an AFK agent; the work opens with measurement. Close the gap by erasing capture summaries on `purge_session` through a new `Arc<ShardManager>` parameter on `crates/mem-bridge/src/purge.rs` (5→6 args, plus 6→7 on `purge_session_observed`), carrying a `MemoriesPurgeReport`-style per-run count into `purge.completed`, and updating the 33 call sites in four files.
+Status: ready-for-agent — 2026-12-10 — **measurement landed** (`7fade1c`; `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md`; see `## Measured` below), so the wiring work is unblocked and priced. Close the gap by erasing capture summaries on `purge_session` through a new `Arc<ShardManager>` parameter on `crates/mem-bridge/src/purge.rs` (5→6 args, plus 6→7 on `purge_session_observed`), carrying a `MemoriesPurgeReport`-style per-run count into `purge.completed`, and updating the 33 call sites in four files. Two corrections from the measurement are part of the work: migrate-on-touch (`ensure_shard_schema`) per shard before the predicate, and the band-3 follow-up (chunked delete or a partial `session_id` index) that blocks nothing here. Issue 189 (encryption migrator) stands ahead of this one.
 Filed: 2026-12-10 by the capture-ownership ruling wave (blueprint `20261210-0751-capture-ownership-ruling-r4`), spawned from issue 186's ruling that a tier-1 capture summary is derived session data.
 
 ## The gap
