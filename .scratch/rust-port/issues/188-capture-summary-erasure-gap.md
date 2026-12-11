@@ -1,6 +1,6 @@
 # 188 — A capture summary survives the purge of the session it derives from
 
-Status: ready-for-agent — 2026-12-10 — **measurement landed** (`7fade1c`; `docs/evidence/capture-summary-erase-20261210/MEASUREMENT.md`; see `## Measured` below), so the wiring work is unblocked and priced. Close the gap by erasing capture summaries on `purge_session` through a new `Arc<ShardManager>` parameter on `crates/mem-bridge/src/purge.rs` (5→6 args, plus 6→7 on `purge_session_observed`), carrying a `MemoriesPurgeReport`-style per-run count into `purge.completed`, and updating the 33 call sites in four files. Two corrections from the measurement are part of the work: migrate-on-touch (`ensure_shard_schema`) per shard before the predicate, and the band-3 follow-up (chunked delete or a partial `session_id` index) that blocks nothing here. Issue 189 (encryption migrator) stands ahead of this one.
+Status: done — 2026-12-11 — **shipped** (`c1c33e8`): the tier-1 `memories` erase leg, the capture-writer barrier, `MemoriesPurgeReport`, and the corrected reason. See `## Comments`.
 Filed: 2026-12-10 by the capture-ownership ruling wave (blueprint `20261210-0751-capture-ownership-ruling-r4`), spawned from issue 186's ruling that a tier-1 capture summary is derived session data.
 
 ## The gap
@@ -34,11 +34,11 @@ Issue 186's ruling makes the row derived session data, not a user-owned memory w
 
 ## Acceptance criteria
 
-- [ ] `cargo test -p mem-bridge --test purge_cli -- --exact memories_report_names_erase_scope_and_count` passes (`test result: ok. 1 passed`): the test reads the emitted `purge.completed` JSON on a fixture of two agent summaries in one purged session plus one summary in another session, asserting `memories.erased == 2`, `memories.erase_scope == "session"`, and `memories.erased == 0` after a second call.
-- [ ] `cargo test -p mem-bridge --test purge_cli -- --exact memories_other_session_summary_survives` passes: the summary in the other session survives the purge.
-- [ ] `cargo test -p mem-bridge --test purge_cli -- --exact memories_folder_owned_rows_survive` passes: rows carrying `metadata.markdownRelPath` survive.
-- [ ] A test named `not_erased_memories_reason_names_session_scope` asserts the `memories-shard` reason contains neither `per-session provenance` nor `Phase 4` — so the cosmetic reword that keeps the false clause and appends the scope reds — and that it names the session-wide scope by matching both `session` and `agent`; run with `cargo test -p mem-bridge --test purge_cli -- --exact not_erased_memories_reason_names_session_scope`.
-- [ ] `cargo test -p mem-bridge --no-run` exits `0` after the wiring change, so every one of the 33 call sites compiles.
+- [x] `cargo test -p mem-bridge --test purge_cli -- --exact memories_report_names_erase_scope_and_count` passes (`test result: ok. 1 passed`): the test reads the emitted `purge.completed` JSON on a fixture of two agent summaries in one purged session plus one summary in another session, asserting `memories.erased == 2`, `memories.erase_scope == "session"`, and `memories.erased == 0` after a second call.
+- [x] `cargo test -p mem-bridge --test purge_cli -- --exact memories_other_session_summary_survives` passes: the summary in the other session survives the purge.
+- [x] `cargo test -p mem-bridge --test purge_cli -- --exact memories_folder_owned_rows_survive` passes: rows carrying `metadata.markdownRelPath` survive.
+- [x] A test named `not_erased_memories_reason_names_session_scope` asserts the `memories-shard` reason contains neither `per-session provenance` nor `Phase 4` — so the cosmetic reword that keeps the false clause and appends the scope reds — and that it names the session-wide scope by matching both `session` and `agent`; run with `cargo test -p mem-bridge --test purge_cli -- --exact not_erased_memories_reason_names_session_scope`.
+- [x] `cargo test -p mem-bridge --no-run` exits `0` after the wiring change, so every one of the 33 call sites compiles.
 
 ## Not claimed
 
@@ -60,3 +60,38 @@ Priced-step corrections:
 - Bullet 1 omits migrate-on-touch: the erase leg MUST call `ensure_shard_schema` per shard before the predicate.
 - Bullet 4's reason must NOT claim pre-v2 survival, but it MUST keep a survival clause: consolidation of a v1 source writes NULL `session_id` rows into a v4 shard (measured) — the `OR` fallback is required for those rows. The encryption migrator is a separate defect: it leaves NULL rows behind a failing migrate-on-touch and blocks erasure (measured, issue 189); it is not a reason to keep the fallback.
 - Follow-up (band 3, blocks nothing in the wiring wave): a chunked delete or a partial index on `session_id` for scopes at four rotations at the cap (705.283 ms at 200,000 rows).
+
+## Comments
+
+**2026-12-11 — shipped (`c1c33e8`, blueprint `20261211-1032-issue188-erase-wiring-r4`).**
+
+- `purge_session` (and `purge_session_observed`) take a new `shards: Option<&ShardManager>` and run
+  a `memories` leg between the episodic and vault legs. Re-derived from the tree: 33 call sites in
+  4 files (12 + 12 + 4 + 1 at `purge_session`; 3 + 1 at `purge_session_observed`), all passing `None`
+  in tests.
+- The leg erases by the RAW `request.session_id` (the capture writer stores it verbatim), agent-blind,
+  through `ShardManager::delete_memories_by_session`: per shard `ensure_shard_schema` first, then
+  `session_id = ? OR (session_id IS NULL AND metadata LIKE ?)` with the exact
+  `%"sessionID":"<id>"%` pattern, then `sync_count_statement` in the same batch.
+  `remaining` is the predicate re-count AFTER the delete; non-zero fails the leg (exit 74).
+- **Behaviour change:** a capture during a consolidation or another capture now `Deferred`s to the
+  durable inbox. The writer takes the cross-process operation lock (owned, not wrapped) across its
+  resolve/check/stamp/write/adopt span, after the embed — `MigrationLocked` and
+  `Io(AlreadyExists)` both map to `Deferred`. It no longer writes under another operation's lock.
+- Two store-seam tests exist because the mutation rule needs a fixture for each: migrate-on-touch
+  (`delete_memories_by_session_migrates_a_v1_shard_first`) and the raw-NULL `OR` arm
+  (`delete_memories_by_session_erases_every_shard_and_both_arms`, rows in active and retired shards).
+  Six mutants were executed and observed RED, each reverted with `git diff` empty.
+- New reason string (byte-identical in `mem_bridge::purge::NOT_ERASED[0]` and
+  `crates/mem-web/src/api/dto.rs`, which has no `mem-bridge` edge): "a session purge erases every
+  memories-shard row linked to this session, for every agent (a capture summary row carries no agent
+  id); a sweep does not erase this tier, and rows not linked to this session survive: other sessions'
+  rows, folder-owned markdown rows, and consolidation-derived rows that carry neither a session_id
+  nor a metadata sessionID".
+- AC 1 deviation: `memories_report_names_erase_scope_and_count` reads the returned
+  `MemoriesPurgeReport` in-process rather than the stdout JSON; the JSON shape is pinned by
+  `not_erased_memories_reason_names_session_scope`. Same assertions (`erased` 2, `erase_scope`
+  `session`, second call 0).
+- Found, not changed: the band-3 erase cost (705.283 ms at 200,000 rows) is unoptimised; the
+  `mem-web` reason string is a duplicated literal; `metadata.db` presence still decides whether the
+  leg runs, so a root whose capture tier never wrote has nothing to erase.

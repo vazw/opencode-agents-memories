@@ -580,3 +580,11 @@ current-DDL branch no longer blocks erasure; both contract tests in
 (`cargo test -p mem-store --test encryption_migrator_session_id` — 2 passed), including the upstream
 16-column source that still gets its `session_id` from the v2 metadata backfill. Recorded by issue
 189 (`.scratch/rust-port/issues/189-encryption-migrator-drops-session-id.md`).
+
+## Addendum — issue 188 shipped the erase leg (2026-12-11, c1c33e8)
+
+The planned `DELETE_MEMORIES_BY_SESSION` / `COUNT_MEMORIES_BY_SESSION` pair is now shipped
+(`crates/mem-store/src/session_erase_sql.rs`) with `ShardManager::delete_memories_by_session`, and
+`purge_session` runs it as its `memories` leg (blueprint `20261211-1032-issue188-erase-wiring-r4`).
+Every figure above stands; the "planned constant" bullet is superseded — a constant with no caller
+is a plan, and the leg is what this wave priced.

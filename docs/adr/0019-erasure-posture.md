@@ -263,6 +263,11 @@ direction the audit filed twice); leaving the vault out (`mem-vault/src/lib.rs:4
 "no longer complete or true" without it); a tri-state on every tier (it would print `Unknown` where
 the answer is a known `No`).
 
+**2026-12-11 (issue 188):** the `Phase 4` reason was a declaration, not a measurement; the wave
+replaced it and shipped the `memories` leg that erases every shard row linked to the session,
+agent-blind. `memories-shard` stays `No` because session-linked erasure is not whole-tier erasure —
+the rows not linked to the session survive, and the reason names them.
+
 **D-19-10 — The inventory table is normative: an artefact class not in the table is not in the promise.**
 
 Any new writer adds its row before it ships. `.bak` reaping happens under the exclusive root only.
