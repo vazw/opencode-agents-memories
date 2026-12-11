@@ -1,6 +1,6 @@
 # 190 — `reembed_scope_cli` leaks a build tree into `crates/mem-bridge/.tmp`
 
-Status: ready-for-agent — 2026-12-10 — a test-isolation defect, not a measurement result. Filed from
+Status: done — 2026-12-12 — f407a55 — a test-isolation defect, not a measurement result. Filed from
 the issue-188 measurement wave (blueprint `20261210-1904-measure-188-erase-r5`, review-3
 non-blocking 4), which hit it and worked around it by using an absolute `CARGO_TARGET_DIR`.
 Filed: 2026-12-10.
@@ -64,3 +64,12 @@ allocated blocks (3.8 GiB), `cargo clean` sums file lengths (4.3 GiB over 11,252
 Until this is fixed, every workspace run should pass an **absolute** `CARGO_TARGET_DIR`
 (`CARGO_TARGET_DIR="$PWD/.tmp/scratch/target-x"`), and the precheck should also watch
 `crates/mem-bridge/.tmp`.
+
+## Comments
+
+- 2026-12-12 — closed by `f407a55` (`test(mem-bridge): build the root binary at the workspace root (issue 190)`).
+- Fix: one pure resolver, `resolve_target_dir(Option<&OsStr>, &Path)`, absolutises the inherited value against `workspace_root()`; `build_cmd(ws, raw)` hands that resolved `PathBuf` to the child's `CARGO_TARGET_DIR`, and `resolve_binary_path(current_exe, Option<&Path>)` builds the expected path from the same value — so the child's target dir and the binary the test reads cannot disagree. `.current_dir(ws)` stays on the `Command`.
+- Acceptance, MEASURED (`.tmp/progress/190-leak.log`): pre-state `test ! -e crates/mem-bridge/.tmp` → `PRE-CLEAN`; then `CARGO_TARGET_DIR=.tmp/scratch/target-r3 cargo test --offline -p mem-bridge --test reembed_scope_cli` under `bash -o pipefail` → `test result: ok. 5 passed; 0 failed` (64.38 s); then `test ! -e crates/mem-bridge/.tmp` → `NO-LEAK`.
+- Pre-fix reference at `d8c8407`: same command `2 passed` and `crates/mem-bridge/.tmp/scratch/target-r3/` created (3.9 GiB).
+- Wave gate, MEASURED: `cargo fmt --all --check` silent; both clippy gates exit 0; `cargo test --offline --workspace` exit 0 — 371 suite results, all `0 failed`, 3024 passed; `test ! -e crates/mem-bridge/.tmp` after the run.
+- No production code, no `Cargo.toml`/`Cargo.lock` change.
