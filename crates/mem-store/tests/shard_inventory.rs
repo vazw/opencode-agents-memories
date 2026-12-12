@@ -185,9 +185,7 @@ async fn test_lists_orphaned_shards_when_stored_project_path_is_gone() {
 
 #[tokio::test]
 async fn test_resolves_migration_source_by_stored_project_path_and_by_from_hash() {
-    let live = std::env::temp_dir().join("mem-inv-live-0x92-new");
-    let _ = std::fs::remove_dir_all(&live);
-    std::fs::create_dir_all(&live).expect("live dir");
+    let live = common::temp_dir("inv-live");
     let rig = rig(
         "inv-resolve",
         vec![(PathBuf::new(), &current_tag(CUR_HASH), None)],
