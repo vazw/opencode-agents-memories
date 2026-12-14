@@ -84,9 +84,9 @@ default database is plaintext — `database_encryption_enabled: false` (`schema.
 
 The vault is per scope at `{root}/vault/{scope_hash}/vault.db`, encrypted, and its erasure operation
 is key-generation destruction (W8c), which is whole-database by construction (ADR-0012 D-14,
-`docs/adr/0012-vault-key-custody.md:525-560`). A row delete there removes ciphertext; that is not the
-same operation as a plaintext scrub, and the crate says so itself: without a named vault tier the
-purge report "is **no longer** complete or true" (`mem-vault/src/lib.rs:46`).
+`docs/adr/0012-vault-key-custody.md:553`). A row delete there removes ciphertext; that is not the
+same operation as a plaintext scrub, and the crate says so itself: the purge report answers
+`erased: "No"` for this tier until W8c destroys a key generation (`mem-vault/src/lib.rs:45-53`).
 
 ### G6 — The tool writes full copies of its own databases
 

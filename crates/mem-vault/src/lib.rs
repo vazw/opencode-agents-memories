@@ -33,7 +33,7 @@
 //!   `content_hash` (so ids are not stable across a rekey) and the marker is
 //!   the single commit point.
 //! - **D-9** — rekey ships in **W8c**, after W8b's purge leg (the amended D-9
-//!   heading, `docs/adr/0012-vault-key-custody.md:388`); this crate ships no
+//!   heading, `docs/adr/0012-vault-key-custody.md:404`); this crate ships no
 //!   rotation API and nothing here may be read as a second rotation design.
 //! - **D-11** — the purge erasure path shipped in **W8b** (D-13 … D-16) at
 //!   `8c1ca36`. W8a shipped the writer without it; W8b shipped the leg
