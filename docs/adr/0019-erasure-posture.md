@@ -262,7 +262,9 @@ note below.)*
 
 **Rejected:** a boolean present/absent (a failed open reads as "nothing there" — the fail-open
 direction the audit filed twice); leaving the vault out (`mem-vault/src/lib.rs:46` says the report is
-"no longer complete or true" without it); a tri-state on every tier (it would print `Unknown` where
+"no longer complete or true" without it) (Retired 2026-12-14 — the citation is ADR-0012's,
+`docs/adr/0012-vault-key-custody.md:482-483` (D-11); the crate now answers `erased: "No"`. See
+the 2026-12-14 (issue 193) note below.); a tri-state on every tier (it would print `Unknown` where
 the answer is a known `No`).
 
 **2026-12-11 (issue 188):** the `Phase 4` reason was a declaration, not a measurement; the wave
@@ -281,6 +283,14 @@ that has the vault tier answer `Unknown` for a while, and the Security instructi
 `Unknown`, never absence". All four are history: `Erased::Unknown` keeps its variant, has no producer at HEAD,
 and no failed-open path reports it — erase errors map to `PurgeError::Failed`. The 2026-12-11 `memories` note is
 unchanged.
+
+**2026-12-14 (issue 193):** both `mem-vault/src/lib.rs:46` citations — Context (`:21`) and D-19-9's
+Rejected paragraph (`:264`) — rest on a sentence the W8b/verbatim work rewrote out of the crate doc.
+The crate now asserts the stronger posture: the tier is named explicitly and answers `erased: "No"`,
+with `Yes` unreachable until W8c. The quoted phrase, "no longer complete or true", is ADR-0012's
+(`docs/adr/0012-vault-key-custody.md:482-483`, D-11), not the crate doc's. Neither the Context sentence
+nor the decision text above is rewritten; the `:264` citation is re-pointed to ADR-0012 and bracketed,
+and the `:21` pointer records the W6 state, not the crate's current answer.
 
 **D-19-10 — The inventory table is normative: an artefact class not in the table is not in the promise.**
 
