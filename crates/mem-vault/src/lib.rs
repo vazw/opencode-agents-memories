@@ -35,10 +35,10 @@
 //! - **D-9** — rekey ships in **W8c**, after W8b's purge leg (the amended D-9
 //!   heading, `docs/adr/0012-vault-key-custody.md:388`); this crate ships no
 //!   rotation API and nothing here may be read as a second rotation design.
-//! - **D-11** — the purge erasure path ships in **W8b** (D-13 … D-16). W8a
-//!   shipped the writer without it; W8b ships the leg (`VaultStore::erase`,
-//!   the scope plan and the catalogue), so the gap is closed and only W8c's
-//!   key-generation destruction remains.
+//! - **D-11** — the purge erasure path shipped in **W8b** (D-13 … D-16) at
+//!   `8c1ca36`. W8a shipped the writer without it; W8b shipped the leg
+//!   (`VaultStore::erase`, the scope plan and the catalogue), so the gap is
+//!   closed and only W8c's key-generation destruction remains.
 //!
 //! # Purge
 //!

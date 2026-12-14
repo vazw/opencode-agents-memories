@@ -257,6 +257,8 @@ contradicting "knowledge is independent"); silence (the audit's `rewrite-keeps-d
 **D-19-9 — The vault tier is a per-request tri-state in `NOT_ERASED`; `Unknown` is scoped to it.**
 
 `NOT_ERASED` grows to two tiers, `memories-shard` and `vault`, each carrying `erased: Yes | No | Unknown`. `memories-shard` is **`No` today**; the existing reason string names **`Phase 4` as the condition** under which that could change — a declaration, not a measurement. `vault` is **`Unknown`** until W8b ships the purge leg, and `Unknown` **on any failed open, never `No`**; `Yes` and `No` become reachable only when the leg can establish them, and what `Yes` is worth changes at W8c (key-generation destruction). No other tier ever answers `Unknown`.
+*(Amended 2026-12-14: the vault leg shipped; three tiers, and `vault` is `mem-verbatim` answering `No` — see the
+note below.)*
 
 **Rejected:** a boolean present/absent (a failed open reads as "nothing there" — the fail-open
 direction the audit filed twice); leaving the vault out (`mem-vault/src/lib.rs:46` says the report is
@@ -267,6 +269,18 @@ the answer is a known `No`).
 replaced it and shipped the `memories` leg that erases every shard row linked to the session,
 agent-blind. `memories-shard` stays `No` because session-linked erasure is not whole-tier erasure —
 the rows not linked to the session survive, and the reason names them.
+
+**2026-12-14 (issue 181):** the vault leg shipped at `8c1ca36`, and the vault entry is now `mem-verbatim` —
+renamed from `vault` by `24e4903`, presentation only — answering `No`. `NOT_ERASED` carries three tiers,
+`memories-shard`, `milestones-recap` and `mem-verbatim`; the third's reason names D-14's two residuals
+(page/WAL ciphertext until a checkpoint; key-holder recovery) and D-16's `manual:` class. `Yes` stays
+unreachable until W8c destroys a key generation, so what `Yes` is worth is still W8c's. This note also retires
+the four `Unknown` claims the decision above and its appendices still carry: D-19-9's heading "`Unknown` is
+scoped to it", the F2 amendment's "`Unknown` is scoped to the vault tier by D-19-9", the Consequences bullet
+that has the vault tier answer `Unknown` for a while, and the Security instruction "A failed vault open answers
+`Unknown`, never absence". All four are history: `Erased::Unknown` keeps its variant, has no producer at HEAD,
+and no failed-open path reports it — erase errors map to `PurgeError::Failed`. The 2026-12-11 `memories` note is
+unchanged.
 
 **D-19-10 — The inventory table is normative: an artefact class not in the table is not in the promise.**
 
@@ -417,7 +431,7 @@ signals; only the byte-0 query is.
 
 - **Never promise physical erasure.** The default is plaintext (`schema.rs:612`) and `secure_delete` is unimplemented (`turso_capabilities.rs:1243-1259`); any sentence that reads as "the bytes are gone" is the defect the audit was written about.
 - **Do not lift ADR-0012 D-14 onto a plaintext database.** D-14 works because the vault is ciphertext; `user-prompts.db` is not, which is why clause 1 says the bytes leave only at a sweep and D-19-6 excludes the vault for the opposite reason.
-- **Do not let `NOT_ERASED` fail open.** A failed vault open answers `Unknown`, never absence; a boolean present/absent is the fail-open direction the audit filed twice (blockers 2 and 11). Equally, do not over-correct: `memories-shard` is a known no, and printing `Unknown` there would be a new lie.
+- **Do not let `NOT_ERASED` fail open.** A failed vault open answers `Unknown`, never absence; a boolean present/absent is the fail-open direction the audit filed twice (blockers 2 and 11). Equally, do not over-correct: `memories-shard` is a known no, and printing `Unknown` there would be a new lie. (Retired 2026-12-14 — no producer at HEAD; see D-19-9's 2026-12-14 note.)
 - **`-tshm` is a file, not a signal.** The byte-0 shared lock is the legacy-liveness oracle; presence, size, header and magic are never signals (`delete_guard.rs:33-35`, `sqlite_files.rs:164-166`). A guard that reads them refuses every open forever after a crash.
 - **Crossed DTO names.** `DeletedMemoryDto.deleted_prompt` and `DeletedPromptDto.deleted_memory` are both real; cite both and say which route owns which, or a reader will "fix" the wrong struct.
 - **The stale-line trap.** The audit's line numbers have drifted with W2 and W3: `schema_migrations.rs:421` is now `:525`, and the design's `schema.rs:602` is now `:612`. Re-derive, never inherit.

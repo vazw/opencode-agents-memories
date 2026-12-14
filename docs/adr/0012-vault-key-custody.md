@@ -418,6 +418,18 @@ that cost is recorded: it was accepted so that the erasure promise's verificatio
 not wait on the rekey's crash-safety work. This is a constraint on those waves, not a
 deferral of the design: the design is D-7/D-8.
 
+**2026-12-14 (issue 181):** W8b shipped at `8c1ca36` (2026-12-08 06:46Z, 17 files, +1590/−152): D-11's leg with
+D-13 … D-16 landed, and `purge.completed` names the tier and answers `No`. The future-tense sentences in this
+ADR — D-11's "W8b's leg is (i)" and "Until it lands", D-13's "which W8b ships", D-18's "W8b ships the purge leg
+and no lock", and the Consequences bullet "Until W8b lands" — are history and are left as written; this note is
+their only correction. On the no-deployment rule above: its two conjuncts have split. W8b's half is satisfied (a
+vault that can be erased now exists in the tree); W8c's is not (no rekey, no `recover_rekey`, no shared lock, so a
+leaked key's only remediation is still deleting data). The rule is therefore not yet satisfied: W8b's half is,
+W8c's is not. Whether and when to deploy is the owner's call; this note records the state and does not make that
+call. D-18's named residual stands until W8c: a feeder `put` landing after the read-back can resurrect a ref.
+D-14's residuals also stand: ciphertext pages and the WAL may retain data until a checkpoint, and a key holder can
+recover it until a key generation is destroyed.
+
 ### D-10 — A lost or corrupt key is unrecoverable, and is never regenerated
 
 Over **existing** encrypted data, a missing key is `KeyMissingForExistingData` and a
