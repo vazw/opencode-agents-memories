@@ -1,8 +1,8 @@
 # 180 — the salve absorbs the native arm's invalid items and never consults the external arm
 
-Status: **needs-info** — waiting on the measurement named under "What would settle it": the per-round drop
-rate over a day of ticks. Filed 2026-12-01 while closing issue 179's R1 (see `179-…` §"R1 closed"). Not
-scheduled as work: the mechanism is proven, the price of every candidate fix is not.
+Status: **ready-for-human** — measurement recorded 2026-12-15 in
+`docs/evidence/issue-180-drop-rate-20261215/MEASUREMENT.md`; owner to choose between policy B and
+policy C.
 
 ## Symptom
 
@@ -26,7 +26,16 @@ It never reaches either fallback site. The round merges the surviving items and 
 Before W1 the same reply raised `ProfileError::Payload` and the external arm ran. The salve bought per-item
 resilience and, on this path, traded away the arm that produces valid items.
 
+*(2026-12-15: `:419` and `:443` are the only two call sites at HEAD `f357f84`. A future policy-B fix would
+add a third `external_complete` call in the `Ok` arm of the `parse_analysis` match; this note exists so
+the two-site count is read as pre-fix state. No code changes in this wave.)*
+
 ## Evidence (MEASURED 2026-12-01)
+
+*(Superseded 2026-12-15 for counts: the tracked 2026-12-15 measurement covers 2026-12-01..2026-12-14 and
+finds 19 `profile.learning_items_dropped` events across 83 `profile.learning_tick` events with
+`completed > 0`; the two 2026-12-01 events below are a dated subset. See `## Comments` and
+`docs/evidence/issue-180-drop-rate-20261215/MEASUREMENT.md`.)*
 
 Source: every retained learner log (`~/.opencode-mem/opencode-mem.log` plus `opencode-mem-YYYY-MM-DD.log`
 rotations), copied read-only into `.tmp/scratch/` and grepped; the live directory was not touched.
@@ -102,5 +111,41 @@ Pinnable with a fake gateway, no live model:
 
 ## Limits
 
+*(Superseded 2026-12-15: the per-tick drop-rate measurement exists — 19 drop events / 83
+`profile.learning_tick` events with `completed > 0` over 2026-12-01..2026-12-14 — and policies A, B and C
+are priced in `## Comments` and `docs/evidence/issue-180-drop-rate-20261215/MEASUREMENT.md`. The n=2
+limits below describe only the 2026-12-01 mechanism evidence.)*
+
 n=2 rounds, one native model, one hour. Enough to prove the mechanism; not enough to price a 2× latency
 change or to characterise the model's error rate.
+
+## Comments
+
+**2026-12-15 (issue 180):** Measurement landed (tracked record:
+`docs/evidence/issue-180-drop-rate-20261215/MEASUREMENT.md`; read-only over
+`~/.opencode-mem/opencode-mem*.log*`, window 2026-12-01..2026-12-14). No code change.
+
+| Quantity | Value |
+| --- | --- |
+| `profile.learning_items_dropped` events | 19 |
+| `profile.learning_tick` events with `completed > 0` | 83 (sum of `completed` = 85) |
+| drop-carrying tick events | 19 / 83 = 22.89% |
+| drop-carrying completed rounds (normalised) | 19 / 85 = 22.35% |
+| accepted / dropped items across the 19 drop-carrying rounds | 228 accepted, 50 dropped (278 observed) |
+| dropped share of items observed in those 19 rounds | 50 / 278 = 17.99% |
+
+`profile.learning_tick` carries no accepted-item count, so the overall item-loss rate across all 83 tick
+events is unlogged; 17.99% applies only to the 19 drop-carrying rounds and must not be extrapolated onto
+every round.
+
+| # | trigger | measured firing | cost |
+| --- | --- | --- | --- |
+| A | `accepted == 0 && !dropped.is_empty()` | 0 / 19 drop events; 0 / 83 tick events | one external call only on an all-dropped round; zero observed cost |
+| B | `dropped.len() > accepted` | 5 / 19 drop events; 5 / 83 tick events = 6.02% | one +154–220 s call on those 5 ticks: +9.3–13.3 s mean per tick event (or 5 / 85 = 5.88% of completed rounds, +9.1–12.9 s mean per completed round; 770–1100 s over the window; worst case within the 390 s bound in issue 179 Q9) |
+| C | none (keep the salve) | n/a | zero extra latency; 50 dropped items across the 19 drop-carrying rounds remain lost |
+
+B's five trigger rows are `(8,9) (2,3) (6,7) (3,5) (2,3)` (27 dropped, 21 accepted); the other 14
+drop-carrying rounds (23 dropped items) remain silent losses under B. A is observationally identical to
+C on this window and its trigger is strictly inside B's. The record prices A/B/C; B vs C is the owner's
+ruling. The 154–220 s external-arm cost is from `## Candidate policies` at `f357f84` lines 71–72
+(measured 2026-11-30); issue 179 line 108 records it too.
