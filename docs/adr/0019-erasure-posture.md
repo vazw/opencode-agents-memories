@@ -3,7 +3,7 @@
 - **Status:** Accepted (owner acceptance, 2026-10-29)
 - **Date:** 2026-10-29
 - **Builds on:** `docs/adr/0012-vault-key-custody.md` (D-14: a purge is a logical deletion, and the vault's guarantee is key destruction, not a sweep); `docs/adr/0018-shard-facts-source-of-truth.md` (the shard owns its facts, and an authoritative count is a stored one); `docs/adr/0021-schema-version-discipline.md` (a file the sweep opens must be safe to open at its version); `docs/adr/0010-sound-memory-context-preservation.md` (raw context is destroyed only by an explicit, owner-initiated purge); `docs/adr/0007-bridge-strategy.md` (the bridge is the one place the episodic and profile stores are joined).
-- **Supersedes:** the routed "separate status endpoint" default for the delete surface (`.scratch/rust-port/issues/43-database-base-hardening.md:111-114`), reversed in D-19-2.
+- **Supersedes:** the routed "separate status endpoint" default for the delete surface (`.scratch/rust-port/issues/43-database-base-hardening.md:169`), reversed in D-19-2.
 - **Evidence:** `docs/evidence/opsec-w6-design-2026-10-25/REPORT.md` (the inventory at `:234-257`, the blockers at `:306-343`) and `FINDINGS-DETAIL.md` (`w6/erase/disclosure-unreachable` at `:13-68`, `w6/erase/view-clause-contradicts` at `:163-171`, `w6/milestone/rewrite-keeps-derived-text` at `:472-530`, `w6/milestone/rewrite-needs-sweep` at `:530-575`, `w6/purge/report-omits-vault` at `:636-690`); `NEEDS-VALIDATION.md:12-38` for `w6/erase/sweep-liveness`. Blockers 6–11 are closed here; blocker 12 moves to ADR-0025.
 - **Wave:** issue 43 W6 — text only. Nothing in the hand-off is shipped except the two rows that say so.
 - **Blueprint:** `bp-20261029-0034-adr0019-erasure-posture-r8` (sha256 `c92e3271f835`, `SYS-APPROVED 2026-10-29`).
@@ -15,11 +15,11 @@ The delete surface ships one boolean per route, and the two field names are cros
 `memories.rs:569`), and `DeletedPromptDto` carries `deleted_memory` for `DELETE /api/prompts/{id}`
 (`dto.rs:301-303`, `prompts.rs:44`). Neither route says anything about erasure, and the prompt
 delete's erasure report is currently discarded at the port boundary (`prompt.rs:387` →
-`store_adapter.rs:658-663`). The purge report's residual vocabulary is a one-element constant,
-`NOT_ERASED: [NotErasedTier; 1]` (`purge.rs:114-117`), whose only reason is "no per-session
-provenance; Phase 4" (`:116`) — so a purge report cannot name the vault even when the purged session
-marked content for it (`mem-vault/src/lib.rs:46`). `EpisodicPurgeReport` carries `milestones`, the
-count of rows the purge deleted (`purge.rs:99`), and no `milestones_rewritten` exists anywhere.
+`store_adapter.rs:658-663`). At W6 the purge report's residual vocabulary was a one-element constant,
+`NOT_ERASED`, carrying a single reason about per-session provenance — so a purge report could not
+name the vault even when the purged session marked content for it; the crate citation
+`mem-vault/src/lib.rs:46` records the W6 state. `EpisodicPurgeReport` then carried `milestones`, the
+count of rows the purge deleted, and no `milestones_rewritten` field exists anywhere.
 
 The security gate on the W6 design is REJECTED with two high findings, and six of the twelve
 blockers are the erasure text's half (`REPORT.md:306-343`). Blockers 6–11 are what this ADR closes;
@@ -29,13 +29,13 @@ the delete DTOs are frozen at one boolean while the common outcome of a delete i
 the API satisfies "never an unqualified deleted" and the product does not
 (`FINDINGS-DETAIL.md:13-68`).
 
-The owner ruled five questions on 2026-10-29 (`.scratch/rust-port/issues/43-database-base-hardening.md:170-195`);
+The owner ruled five questions on 2026-10-29 (`.scratch/rust-port/issues/43-database-base-hardening.md:228-249`);
 those rulings are the authority here, and this ADR may not soften or re-litigate them. (1) "Delete
-surface = additive field" — `erasure: EraseState` on both DTOs, always present (`:172`) → D-19-2,
-D-19-3 and D-19-11. (2) "No queue; a manual lever" — `--mode=sweep` (`:177`) → D-19-4 and D-19-5.
-(3) "Milestone arithmetic is historical" (`:180`) → D-19-7 and D-19-8. (4) "Vault tier = per-request
-tri-state" (`:183`) → D-19-9. (5) "The three-clause promise adopted", with two `surviving_derived`
-counters (`:186`) → D-19-1, D-19-6 and D-19-10.
+surface = additive field" — `erasure: EraseState` on both DTOs, always present (`:230`) → D-19-2,
+D-19-3 and D-19-11. (2) "No queue; a manual lever" — `--mode=sweep` (`:235`) → D-19-4 and D-19-5.
+(3) "Milestone arithmetic is historical" (`:238`) → D-19-7 and D-19-8. (4) "Vault tier = per-request
+tri-state" (`:241`) → D-19-9. (5) "The three-clause promise adopted", with two `surviving_derived`
+counters (`:244`) → D-19-1, D-19-6 and D-19-10.
 
 ## Grounds
 
@@ -291,6 +291,15 @@ with `Yes` unreachable until W8c. The quoted phrase, "no longer complete or true
 (`docs/adr/0012-vault-key-custody.md:482-483`, D-11), not the crate doc's. Neither the Context sentence
 nor the decision text above is rewritten; the `:264` citation is re-pointed to ADR-0012 and bracketed,
 and the `:21` pointer records the W6 state, not the crate's current answer.
+
+**2026-12-15 (issue 195):** four pointer clusters drifted after W6. In place: `Supersedes:` (`:6`) now
+names `43-database-base-hardening.md:169`, and the five rulings (`:32-38`) now name
+`43-database-base-hardening.md:228-249` (bullets at 230, 235, 238, 241 and 244); the Context at
+`:19-22` is restated as W6 history. D-19-2 (`:149`) keeps `43-database-base-hardening.md:111-114` as
+history — the bullet is at `43-database-base-hardening.md:169`. D-19-3 (`:161`) names `EpisodicPurgeReport.milestones` (`purge.rs:99`),
+renamed `milestones_scrubbed` by issue 32 (`crates/mem-episodic/src/purge.rs:113`), counting scrubbed
+contributors, never deletions. `NOT_ERASED` is `[NotErasedTier; 3]` at `crates/mem-bridge/src/purge.rs:281-297`;
+the old `Phase 4` reason is gone.
 
 **D-19-10 — The inventory table is normative: an artefact class not in the table is not in the promise.**
 
