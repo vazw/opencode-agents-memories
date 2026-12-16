@@ -433,7 +433,28 @@ impl LearningRound {
             Err(error) => return Err(error.into()),
         };
         let analysis = match parse_analysis(&raw) {
-            Ok(analysis) => analysis,
+            Ok(analysis) => {
+                // Issue 180 policy B: a native reply whose dropped items
+                // outnumber its accepted items gets one external attempt. The
+                // parsed external reply replaces the whole native analysis; an
+                // unparseable or provider-failed external reply keeps the
+                // native salvage, and a storage fault propagates.
+                if from_native
+                    && self.gateway.external_configured()
+                    && drops_outweigh_accepted(&analysis)
+                {
+                    match self.gateway.external_complete(&context).await {
+                        Ok(raw) => match parse_analysis(&raw) {
+                            Ok(external) => external,
+                            Err(_) => analysis,
+                        },
+                        Err(error @ AnalysisError::Storage(_)) => return Err(error.into()),
+                        Err(_) => analysis,
+                    }
+                } else {
+                    analysis
+                }
+            }
             Err(error) => {
                 // Only the NATIVE arm's payload-validation fault is
                 // fallback-eligible (a JSON-decode fault stays `json`, and an
@@ -463,9 +484,7 @@ impl LearningRound {
         // Computed before the drop-event branch and before the merge moves
         // `updates`: always the validated reply's survivors (external reply's
         // on the fallback path, matching the event).
-        let accepted = updates.preferences.as_ref().map_or(0, Vec::len)
-            + updates.patterns.as_ref().map_or(0, Vec::len)
-            + updates.workflows.as_ref().map_or(0, Vec::len);
+        let accepted = accepted_count(&updates);
         let dropped_count = dropped.len();
 
         // The salve is observable without ever carrying model text: the event
@@ -626,6 +645,18 @@ impl LearningRound {
 fn parse_analysis(raw: &str) -> Result<ValidatedAnalysis, ProfileError> {
     let value: serde_json::Value = serde_json::from_str(raw)?;
     crate::validation::validate_analysis_value(&value)
+}
+
+/// The validated reply's survivor count across the three merged sections.
+fn accepted_count(updates: &ProfileUpdates) -> usize {
+    updates.preferences.as_ref().map_or(0, Vec::len)
+        + updates.patterns.as_ref().map_or(0, Vec::len)
+        + updates.workflows.as_ref().map_or(0, Vec::len)
+}
+
+/// Issue 180 policy B's strict trigger: drops outnumber accepted items.
+fn drops_outweigh_accepted(analysis: &ValidatedAnalysis) -> bool {
+    analysis.dropped.len() > accepted_count(&analysis.updates)
 }
 
 /// Appends ` · N skipped` when the round refused items, so the changelog row

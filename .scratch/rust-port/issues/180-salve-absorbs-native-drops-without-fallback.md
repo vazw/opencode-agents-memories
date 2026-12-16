@@ -1,8 +1,6 @@
 # 180 — the salve absorbs the native arm's invalid items and never consults the external arm
 
-Status: **ready-for-human** — measurement recorded 2026-12-15 in
-`docs/evidence/issue-180-drop-rate-20261215/MEASUREMENT.md`; owner to choose between policy B and
-policy C.
+Status: **done** — 2026-12-16 — policy B landed (trigger `dropped.len() > accepted`); see ## Wave record.
 
 ## Symptom
 
@@ -96,12 +94,15 @@ Pinnable with a fake gateway, no live model:
 
 1. A native reply with one invalid item and a configured external arm produces `external_calls == 1` (under
    the chosen policy), and the merged result is the external arm's.
+   *(2026-12-16, policy B: the trigger is `dropped.len() > accepted`; a single invalid item with no accepted items (`accepted 0, dropped 1`) triggers, while one invalid item among accepted items triggers only when drops outnumber accepted.)*
 2. A native reply with zero drops produces `external_calls == 0` — the salve must not cost a call when
    nothing was lost.
 3. An external arm that is also invalid must not lose the items the native arm had accepted: the salve
    still applies, and the round still completes rather than failing.
+   *(2026-12-16, policy B: an invalid or transport-failed external reply keeps native's salved analysis and completes; `AnalysisError::Storage` propagates.)*
 4. The `profile.learning_items_dropped` event is still emitted, with the accepted/dropped counts of whichever
    reply is merged.
+   *(2026-12-16, policy B: the event is emitted iff the merged reply has drops, with the merged reply's accepted/dropped counts — an external zero-drop reply emits no event.)*
 
 ## Not in scope
 
@@ -155,3 +156,70 @@ implemented; the Status line stays `ready-for-human`. Instrumentation landed as 
 (`.scratch/rust-port/issues/196-learning-tick-item-counts.md`): `profile.learning_tick` now carries
 integer `accepted` and `dropped` counts on every logged tick, so the overall item-loss rate across
 all completed ticks is readable from `profile.learning_tick` once issue 196 has landed.
+
+**2026-12-16 (owner ruling — policy B):** This ruling supersedes the earlier 2026-12-16 owner ruling
+`"Neither yet — gather more data first."` (at HEAD 5c978b6, :153-157) after issue 196 landed and
+made the accepted/dropped tick counts readable; the earlier comment is left untouched. Owner chose
+policy B ("go on B"; no fuller quote exists).
+
+Policy B landed in `crates/mem-profile/src/learning_service.rs`: the trigger sits in the `Ok` arm of
+the `match parse_analysis(&raw)` at HEAD 5c978b6 `:436` and evaluates `from_native &&
+self.gateway.external_configured() && drops_outweigh_accepted(&analysis)`. The threshold is strict:
+`dropped.len() > accepted`, where `accepted` is `accepted_count(&ProfileUpdates)` (the sum of the
+three sections' lengths, the same helper the event uses). The `from_native` guard prevents a second
+external call after a native transport fallback; the `external_configured` guard preserves the
+no-provider rule. When the trigger fires, one external call is made: a parsed external reply
+replaces the whole native `ValidatedAnalysis`; an invalid payload (`ProfileError::Payload`/`Json`) or
+a provider transport fault keeps the native salved analysis and the round still completes; and
+`AnalysisError::Storage` propagates as `ProfileError::Save`. Criterion reconciliations: criterion 1's
+"one invalid item" is accepted 0 / dropped 1 (triggers), while one invalid item among accepted items
+triggers only when drops outnumber accepted; criterion 3 is the invalid/transport-fault keep-native
+rule plus Storage propagation; criterion 4's "still emitted" means emitted iff the merged reply has
+drops, with the merged reply's counts (an external zero-drop reply emits no event). The ten pinned
+test names in `crates/mem-profile/tests/learning_native_payload_fallback.rs`:
+`test_policy_b_triggers_external_on_single_invalid_native_item`,
+`test_policy_b_triggers_when_drops_outnumber_accepted`,
+`test_policy_b_boundary_equal_drops_and_accepted_does_not_fall_back`,
+`test_policy_b_zero_drops_makes_no_external_call`,
+`test_policy_b_invalid_external_payload_keeps_native_salvaged_items`,
+`test_policy_b_external_transport_fault_keeps_native_salvaged_items`,
+`test_policy_b_event_and_outcome_use_merged_external_counts`,
+`test_policy_b_unconfigured_external_keeps_native_without_call`,
+`test_policy_b_after_native_transport_fallback_does_not_call_external_twice`,
+`test_policy_b_external_storage_fault_propagates_without_merge`.
+
+## Wave record
+
+Closed 2026-12-16 by blueprint `20261216-1400-issue180-policy-b-r4` (`blueprint_sha256`
+`22cc12698eda`).
+
+Landed: `accepted_count(&ProfileUpdates)` and `drops_outweigh_accepted(&ValidatedAnalysis)` helpers in
+`crates/mem-profile/src/learning_service.rs`, the policy-B trigger in the `Ok` arm of the
+`parse_analysis` match (`from_native && external_configured() && drops_outweigh_accepted`), and the
+inline accepted sum replaced by `accepted_count(&updates)`.
+
+RED→GREEN: before the change `cargo test -p mem-profile --test learning_native_payload_fallback`
+compiled and ran 16 tests with 10 passed, 6 failed — the six failing tests were
+`test_policy_b_triggers_external_on_single_invalid_native_item` (`external_calls` 0, outcome
+`{ accepted: 0, dropped: 1 }`), `test_policy_b_triggers_when_drops_outnumber_accepted`
+(`external_calls` 0, outcome `{ accepted: 1, dropped: 2 }`),
+`test_policy_b_invalid_external_payload_keeps_native_salvaged_items` (`external_calls` 0),
+`test_policy_b_external_transport_fault_keeps_native_salvaged_items` (`external_calls` 0),
+`test_policy_b_event_and_outcome_use_merged_external_counts` (native counts `{ accepted: 1, dropped: 3 }`)
+and `test_policy_b_external_storage_fault_propagates_without_merge` (`Ok(Completed)` with native
+counts instead of `Err`). After the change the same binary passes 16/16. The ten policy-B tests:
+`test_policy_b_triggers_external_on_single_invalid_native_item`,
+`test_policy_b_triggers_when_drops_outnumber_accepted`,
+`test_policy_b_boundary_equal_drops_and_accepted_does_not_fall_back`,
+`test_policy_b_zero_drops_makes_no_external_call`,
+`test_policy_b_invalid_external_payload_keeps_native_salvaged_items`,
+`test_policy_b_external_transport_fault_keeps_native_salvaged_items`,
+`test_policy_b_event_and_outcome_use_merged_external_counts`,
+`test_policy_b_unconfigured_external_keeps_native_without_call`,
+`test_policy_b_after_native_transport_fallback_does_not_call_external_twice`,
+`test_policy_b_external_storage_fault_propagates_without_merge`.
+
+Regression results: `cargo test -p mem-profile --test user_profile_learning_confidence` 7 passed;
+`cargo test -p mem-bridge --test profile_salvage` 9 passed; `cargo test -p mem-bridge --test
+profile_learning_wiring` 24 passed; `cargo test --workspace` 371 suites, 3039 passed, 0 failed,
+36 ignored — same suite count and ignored as clean HEAD, passed increased by exactly 10.

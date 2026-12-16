@@ -8,18 +8,21 @@
 //! that is not an array, or a null top-level member — where the reply as a
 //! whole is unusable. Only such a `Payload` fault may fall back (never `Json`,
 //! never an external raw).
+//!
+//! Issue 180 policy B: a parseable native reply whose dropped items outnumber
+//! its accepted items (`dropped.len() > accepted`) triggers one external call.
 
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mem_profile::ProfileError;
 use mem_profile::learning_lock::{LearningLock, LearningLockOptions};
 use mem_profile::learning_service::{
     AnalysisContext, AnalysisError, AnalysisGateway, LearningOutcome, LearningRound, ProfileWriter,
-    PromptLedger,
+    PromptLedger, RoundEventSink,
 };
 use mem_profile::profile_store::{Profile, ProfileData, ProfileUpdates};
 use mem_profile::prompt::UserPrompt;
@@ -110,6 +113,24 @@ const MEASURED_INCOMPLETE_REPLY: &str = r#"{
 /// A schema-valid external reply (one fully specified preference).
 const VALID_REPLY: &str = r#"{"preferences":[{"category":"style","description":"Prefers concise answers","confidence":0.5,"evidence":["please keep it short"]}],"patterns":[],"workflows":[]}"#;
 
+/// One native preference that the salve drops (`confidence` out of range).
+const SINGLE_INVALID_PREF_REPLY: &str = r#"{"preferences":[{"category":"style","description":"invalid confidence","confidence":1.5,"evidence":["e"]}],"patterns":[],"workflows":[]}"#;
+
+/// One valid external preference, distinct from every native description.
+const EXTERNAL_VALID_PREF: &str = r#"{"preferences":[{"category":"style","description":"external preference wins","confidence":0.5,"evidence":["e"]}],"patterns":[],"workflows":[]}"#;
+
+/// Native accepted 1 preference, dropped 2 (`dropped > accepted` triggers).
+const NATIVE_ONE_ACCEPTED_TWO_DROPPED: &str = r#"{"preferences":[{"category":"style","description":"native preference survives","confidence":0.5,"evidence":["e"]},{"category":"style","description":"invalid confidence","confidence":1.5,"evidence":["e"]},{"category":"style","description":"scalar evidence","confidence":0.5,"evidence":"e"}],"patterns":[],"workflows":[]}"#;
+
+/// Native accepted 1 preference + 1 workflow, dropped 2 (equality boundary).
+const BOUNDARY_NATIVE: &str = r#"{"preferences":[{"category":"style","description":"native preference wins","confidence":0.5,"evidence":["e"]},{"category":"style","description":"invalid confidence","confidence":1.5,"evidence":["e"]},{"category":"style","description":"scalar evidence","confidence":0.5,"evidence":"e"}],"patterns":[],"workflows":[{"description":"native workflow wins","steps":["check tests first"]}]}"#;
+
+/// Native accepted 1 preference, dropped 3 (`dropped > accepted` triggers).
+const MERGED_COUNTS_NATIVE: &str = r#"{"preferences":[{"category":"style","description":"native preference survives","confidence":0.5,"evidence":["e"]},{"category":"style","description":"invalid confidence","confidence":1.5,"evidence":["e"]},{"category":"style","description":"scalar evidence","confidence":0.5,"evidence":"e"},{"category":"style","description":"empty evidence","confidence":0.5,"evidence":[]}],"patterns":[],"workflows":[]}"#;
+
+/// External accepted 2 (1 preference + 1 pattern), dropped 1.
+const MERGED_COUNTS_EXTERNAL: &str = r#"{"preferences":[{"category":"style","description":"external preference wins","confidence":0.5,"evidence":["e"]},{"category":"style","description":"invalid confidence","confidence":1.5,"evidence":["e"]}],"patterns":[{"category":"explicit","description":"external pattern wins"}],"workflows":[]}"#;
+
 const PROMPTS: usize = 10;
 
 struct TempDir(PathBuf);
@@ -182,8 +203,10 @@ impl PromptLedger for SpyLedger {
     }
 }
 
-/// One existing profile, updated in place.
-struct SpyProfiles;
+/// One existing profile, updated in place; records every merged update set.
+struct SpyProfiles {
+    merged: Arc<Mutex<Vec<ProfileUpdates>>>,
+}
 
 impl ProfileWriter for SpyProfiles {
     fn get_active_profile<'a>(
@@ -211,9 +234,13 @@ impl ProfileWriter for SpyProfiles {
     fn merge_profile_data<'a>(
         &'a self,
         existing: &'a ProfileData,
-        _updates: &'a ProfileUpdates,
+        updates: &'a ProfileUpdates,
         _profile_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ProfileData, ProfileError>> {
+        self.merged
+            .lock()
+            .expect("merged lock")
+            .push(updates.clone());
         Box::pin(async move { Ok(existing.clone()) })
     }
 
@@ -245,6 +272,7 @@ impl ProfileWriter for SpyProfiles {
 enum Reply {
     Ok(String),
     Provider(String),
+    Storage(String),
 }
 
 impl Reply {
@@ -252,6 +280,7 @@ impl Reply {
         match self {
             Reply::Ok(raw) => Ok(raw.clone()),
             Reply::Provider(message) => Err(AnalysisError::Provider(message.clone())),
+            Reply::Storage(message) => Err(AnalysisError::Storage(message.clone())),
         }
     }
 }
@@ -296,10 +325,47 @@ impl AnalysisGateway for SpyGateway {
     }
 }
 
+/// Records every event the round emits with its JSON detail.
+#[derive(Default)]
+struct RecordingSink {
+    events: Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+impl RecordingSink {
+    fn count(&self, name: &str) -> usize {
+        self.events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|(event, _)| event == name)
+            .count()
+    }
+
+    fn detail(&self, name: &str) -> Option<serde_json::Value> {
+        self.events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .find(|(event, _)| event == name)
+            .map(|(_, detail)| detail.clone())
+    }
+}
+
+impl RoundEventSink for RecordingSink {
+    fn emit(&self, event: &str, detail: serde_json::Value) {
+        self.events
+            .lock()
+            .expect("events lock")
+            .push((event.to_string(), detail));
+    }
+}
+
 struct Observed {
     pending: Arc<AtomicI64>,
     marks: Arc<AtomicUsize>,
     gateway: Arc<SpyGateway>,
+    merged: Arc<Mutex<Vec<ProfileUpdates>>>,
+    sink: Arc<RecordingSink>,
 }
 
 async fn run(
@@ -317,6 +383,8 @@ async fn run(
         native_calls: AtomicUsize::new(0),
         external_calls: AtomicUsize::new(0),
     });
+    let merged = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::new(RecordingSink::default());
     let lock = Arc::new(LearningLock::new(LearningLockOptions::new(
         dir.path().to_path_buf(),
         common::store_config(dir.path().to_path_buf()),
@@ -327,18 +395,35 @@ async fn run(
             marks: marks.clone(),
             prompts: prompts(),
         }),
-        Arc::new(SpyProfiles),
+        Arc::new(SpyProfiles {
+            merged: merged.clone(),
+        }),
         gateway.clone(),
         lock,
         Arc::new(|| true),
         PROMPTS as i64,
-    );
+    )
+    .with_event_sink(sink.clone());
     let observed = Observed {
         pending,
         marks,
         gateway,
+        merged,
+        sink,
     };
     (round.run(0, "test@example.com").await, observed)
+}
+
+/// The validator's own view of a fixture's accepted updates.
+fn validated_updates(raw: &str) -> ProfileUpdates {
+    let value: serde_json::Value = serde_json::from_str(raw).expect("fixture is JSON");
+    validate_analysis_value(&value)
+        .expect("fixture is salvaged")
+        .updates
+}
+
+fn merged_updates(observed: &Observed) -> Vec<ProfileUpdates> {
+    observed.merged.lock().expect("merged lock").clone()
 }
 
 /// A structural fault: the section is present but not an array.
@@ -388,7 +473,7 @@ async fn test_native_schema_incomplete_payload_salvages_and_marks_the_batch() {
     assert_eq!(
         observed.gateway.external_calls(),
         0,
-        "a salvaged reply never reaches the external provider"
+        "the measured reply (accepted 10, dropped 8) is below the policy-B trigger, so it never reaches the external provider"
     );
 }
 
@@ -481,4 +566,318 @@ fn test_payload_and_store_faults_carry_distinct_tokens() {
         message: "x".into(),
     });
     assert_eq!(store.failure_reason(), "store");
+}
+
+#[tokio::test]
+async fn test_policy_b_triggers_external_on_single_invalid_native_item() {
+    let dir = TempDir::new("policy-b-single-invalid");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(SINGLE_INVALID_PREF_REPLY.to_string()),
+        Reply::Ok(EXTERNAL_VALID_PREF.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 1,
+            dropped: 0,
+        }
+    );
+    assert_eq!(observed.gateway.native_calls(), 1);
+    assert_eq!(observed.gateway.external_calls(), 1);
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(EXTERNAL_VALID_PREF)]
+    );
+    assert_eq!(
+        observed.sink.count("profile.learning_items_dropped"),
+        0,
+        "the zero-drop external reply replaces the native refusal"
+    );
+    assert_eq!(observed.marks.load(Ordering::Acquire), 1);
+    assert_eq!(observed.pending.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn test_policy_b_triggers_when_drops_outnumber_accepted() {
+    let dir = TempDir::new("policy-b-drops-outnumber");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(NATIVE_ONE_ACCEPTED_TWO_DROPPED.to_string()),
+        Reply::Ok(EXTERNAL_VALID_PREF.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 1,
+            dropped: 0,
+        }
+    );
+    assert_eq!(observed.gateway.external_calls(), 1);
+    let merged = merged_updates(&observed);
+    assert_eq!(merged, vec![validated_updates(EXTERNAL_VALID_PREF)]);
+    let pref_text = format!("{:?}", merged[0].preferences);
+    assert!(pref_text.contains("external preference wins"));
+    assert!(!pref_text.contains("native preference survives"));
+}
+
+#[tokio::test]
+async fn test_policy_b_boundary_equal_drops_and_accepted_does_not_fall_back() {
+    let dir = TempDir::new("policy-b-boundary");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(BOUNDARY_NATIVE.to_string()),
+        Reply::Ok(EXTERNAL_VALID_PREF.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 2,
+            dropped: 2,
+        }
+    );
+    assert_eq!(
+        observed.gateway.external_calls(),
+        0,
+        "equality is not strictly greater, so no external call"
+    );
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(BOUNDARY_NATIVE)]
+    );
+    let detail = observed
+        .sink
+        .detail("profile.learning_items_dropped")
+        .expect("the native drops emit one event");
+    assert_eq!(detail["accepted"].as_u64(), Some(2));
+    assert_eq!(
+        detail["dropped"].as_array().expect("dropped array").len(),
+        2
+    );
+    assert_eq!(observed.sink.count("profile.learning_items_dropped"), 1);
+}
+
+#[tokio::test]
+async fn test_policy_b_zero_drops_makes_no_external_call() {
+    let dir = TempDir::new("policy-b-zero-drops");
+    let (outcome, observed) = run(
+        &dir,
+        valid(),
+        Reply::Ok(EXTERNAL_VALID_PREF.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 1,
+            dropped: 0,
+        }
+    );
+    assert_eq!(observed.gateway.external_calls(), 0);
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(VALID_REPLY)]
+    );
+    assert_eq!(observed.sink.count("profile.learning_items_dropped"), 0);
+}
+
+#[tokio::test]
+async fn test_policy_b_invalid_external_payload_keeps_native_salvaged_items() {
+    let dir = TempDir::new("policy-b-invalid-external");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(NATIVE_ONE_ACCEPTED_TWO_DROPPED.to_string()),
+        structural(),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes with the native salvage"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 1,
+            dropped: 2,
+        }
+    );
+    assert_eq!(observed.gateway.external_calls(), 1);
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(NATIVE_ONE_ACCEPTED_TWO_DROPPED)]
+    );
+    let detail = observed
+        .sink
+        .detail("profile.learning_items_dropped")
+        .expect("native drops still emit an event");
+    assert_eq!(detail["accepted"].as_u64(), Some(1));
+    assert_eq!(
+        detail["dropped"].as_array().expect("dropped array").len(),
+        2
+    );
+    assert_eq!(observed.pending.load(Ordering::Acquire), 0);
+    assert_eq!(observed.marks.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn test_policy_b_external_transport_fault_keeps_native_salvaged_items() {
+    let dir = TempDir::new("policy-b-external-transport");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(NATIVE_ONE_ACCEPTED_TWO_DROPPED.to_string()),
+        Reply::Provider("timeout".to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("a provider fault on the external arm keeps the native salvage"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 1,
+            dropped: 2,
+        }
+    );
+    assert_eq!(observed.gateway.external_calls(), 1);
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(NATIVE_ONE_ACCEPTED_TWO_DROPPED)]
+    );
+    let detail = observed
+        .sink
+        .detail("profile.learning_items_dropped")
+        .expect("native drops still emit an event");
+    assert_eq!(detail["accepted"].as_u64(), Some(1));
+    assert_eq!(
+        detail["dropped"].as_array().expect("dropped array").len(),
+        2
+    );
+    assert_eq!(observed.marks.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn test_policy_b_event_and_outcome_use_merged_external_counts() {
+    let dir = TempDir::new("policy-b-merged-counts");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(MERGED_COUNTS_NATIVE.to_string()),
+        Reply::Ok(MERGED_COUNTS_EXTERNAL.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 2,
+            dropped: 1,
+        }
+    );
+    assert_eq!(observed.gateway.external_calls(), 1);
+    let merged = merged_updates(&observed);
+    assert_eq!(merged, vec![validated_updates(MERGED_COUNTS_EXTERNAL)]);
+    let pref_text = format!("{:?}", merged[0].preferences);
+    assert!(pref_text.contains("external preference wins"));
+    assert!(!pref_text.contains("native preference survives"));
+    let pattern_text = format!("{:?}", merged[0].patterns);
+    assert!(pattern_text.contains("external pattern wins"));
+    assert_eq!(observed.sink.count("profile.learning_items_dropped"), 1);
+    let detail = observed
+        .sink
+        .detail("profile.learning_items_dropped")
+        .expect("the merged external drops emit an event");
+    assert_eq!(detail["accepted"].as_u64(), Some(2));
+    assert_eq!(
+        detail["dropped"].as_array().expect("dropped array").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_policy_b_unconfigured_external_keeps_native_without_call() {
+    let dir = TempDir::new("policy-b-unconfigured");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(SINGLE_INVALID_PREF_REPLY.to_string()),
+        Reply::Ok(EXTERNAL_VALID_PREF.to_string()),
+        false,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes without an external provider"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 0,
+            dropped: 1,
+        }
+    );
+    assert_eq!(observed.gateway.external_calls(), 0);
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(SINGLE_INVALID_PREF_REPLY)]
+    );
+    let detail = observed
+        .sink
+        .detail("profile.learning_items_dropped")
+        .expect("native drops emit an event");
+    assert_eq!(detail["accepted"].as_u64(), Some(0));
+    assert_eq!(
+        detail["dropped"].as_array().expect("dropped array").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_policy_b_after_native_transport_fallback_does_not_call_external_twice() {
+    let dir = TempDir::new("policy-b-at-most-once");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Provider("native transport fault".to_string()),
+        Reply::Ok(SINGLE_INVALID_PREF_REPLY.to_string()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("the round completes"),
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 0,
+            dropped: 1,
+        }
+    );
+    assert_eq!(observed.gateway.native_calls(), 1);
+    assert_eq!(observed.gateway.external_calls(), 1);
+    assert_eq!(
+        merged_updates(&observed),
+        vec![validated_updates(SINGLE_INVALID_PREF_REPLY)]
+    );
+}
+
+#[tokio::test]
+async fn test_policy_b_external_storage_fault_propagates_without_merge() {
+    let dir = TempDir::new("policy-b-storage-fault");
+    let (outcome, observed) = run(
+        &dir,
+        Reply::Ok(NATIVE_ONE_ACCEPTED_TWO_DROPPED.to_string()),
+        Reply::Storage("disk fault".to_string()),
+        true,
+    )
+    .await;
+    let error = outcome.expect_err("a storage fault propagates");
+    assert_eq!(error.failure_reason(), "save");
+    assert_eq!(observed.gateway.external_calls(), 1);
+    assert!(
+        merged_updates(&observed).is_empty(),
+        "no merge happens when the external arm hits a storage fault"
+    );
+    assert_eq!(observed.marks.load(Ordering::Acquire), 0);
+    assert_eq!(observed.pending.load(Ordering::Acquire), PROMPTS as i64);
 }
