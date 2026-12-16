@@ -205,7 +205,9 @@ async fn run_round(
     assert_eq!(
         outcome,
         LearningOutcome::Completed {
-            prompts: PROMPTS.len()
+            prompts: PROMPTS.len(),
+            accepted: 0,
+            dropped: 0,
         }
     );
     let native = native_context

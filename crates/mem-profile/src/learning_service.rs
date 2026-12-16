@@ -186,7 +186,13 @@ impl RoundEventSink for NoopEventSink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LearningOutcome {
     /// The profile was created or updated and the batch was marked.
-    Completed { prompts: usize },
+    /// `accepted` and `dropped` are the round's item counts (the survivors
+    /// merged and the `(field, rule)` refusals), computed before the merge.
+    Completed {
+        prompts: usize,
+        accepted: usize,
+        dropped: usize,
+    },
     /// Another process (or a lost CAS race) holds the lock.
     Contention,
     /// A same-process re-entry bounced off the in-process flag.
@@ -454,6 +460,13 @@ impl LearningRound {
             }
         };
         let ValidatedAnalysis { updates, dropped } = analysis;
+        // Computed before the drop-event branch and before the merge moves
+        // `updates`: always the validated reply's survivors (external reply's
+        // on the fallback path, matching the event).
+        let accepted = updates.preferences.as_ref().map_or(0, Vec::len)
+            + updates.patterns.as_ref().map_or(0, Vec::len)
+            + updates.workflows.as_ref().map_or(0, Vec::len);
+        let dropped_count = dropped.len();
 
         // The salve is observable without ever carrying model text: the event
         // names the newest selected prompt's session and the stable
@@ -461,9 +474,6 @@ impl LearningRound {
         // successful round (it must mark, or the same prompts are reselected
         // forever), so the event is emitted before the merge, on every path.
         if !dropped.is_empty() {
-            let accepted = updates.preferences.as_ref().map_or(0, Vec::len)
-                + updates.patterns.as_ref().map_or(0, Vec::len)
-                + updates.workflows.as_ref().map_or(0, Vec::len);
             self.events.emit(
                 "profile.learning_items_dropped",
                 serde_json::json!({
@@ -599,6 +609,8 @@ impl LearningRound {
 
         Ok(LearningOutcome::Completed {
             prompts: prompts.len(),
+            accepted,
+            dropped: dropped_count,
         })
     }
 }

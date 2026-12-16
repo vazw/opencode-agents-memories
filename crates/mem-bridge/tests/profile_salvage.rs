@@ -13,6 +13,9 @@
 //! - `test_learning_items_dropped_event_names_the_newest_session`
 //! - `test_changelog_gets_one_skipped_suffix`
 //! - `test_zero_dropped_emits_no_event`
+//! - `test_completed_outcome_reports_valid_and_dropped_item_counts`
+//! - `test_completed_outcome_reports_accepted_when_nothing_dropped`
+//! - `test_completed_outcome_counts_come_from_the_fallback_reply`
 
 mod common;
 
@@ -307,7 +310,14 @@ async fn test_round_salvages_the_measured_native_reply_and_marks() {
         .run(10)
         .await
         .expect("a salvaged reply is a successful round");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 10 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 10,
+            accepted: 10,
+            dropped: 8,
+        }
+    );
     assert_eq!(harness.gateway.native_calls(), 1);
     assert_eq!(
         harness.gateway.external_calls(),
@@ -362,7 +372,14 @@ async fn test_dropped_proposal_preserves_the_stored_item_content_and_count() {
         .await;
 
     let outcome = harness.run(1).await.expect("the round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 1,
+        }
+    );
 
     let stored = harness.load_profile().await;
     assert_eq!(
@@ -406,7 +423,14 @@ async fn test_learning_items_dropped_event_carries_fields_only() {
         .await;
 
     let outcome = harness.run(1).await.expect("the round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 0,
+            dropped: 1,
+        }
+    );
 
     let detail = harness
         .sink
@@ -455,7 +479,14 @@ async fn test_learning_items_dropped_event_names_the_newest_session() {
     pin_created_at(&harness.prompts, &second_saved, 1_000).await;
 
     let outcome = harness.run(2).await.expect("the round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 2 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 2,
+            accepted: 0,
+            dropped: 1,
+        }
+    );
 
     let detail = harness
         .sink
@@ -477,7 +508,14 @@ async fn test_changelog_gets_one_skipped_suffix() {
         .await;
 
     let outcome = harness.run(1).await.expect("the round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 1,
+        }
+    );
 
     let profile = harness
         .store
@@ -503,7 +541,14 @@ async fn test_changelog_gets_one_skipped_suffix() {
         .save_prompt("session-1", "message-1", "please fix the parser")
         .await;
     let outcome = clean.run(1).await.expect("the clean round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 0,
+        }
+    );
     let profile = clean
         .store
         .get_active_profile(USER)
@@ -530,10 +575,81 @@ async fn test_zero_dropped_emits_no_event() {
         .await;
 
     let outcome = harness.run(1).await.expect("the round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 0,
+        }
+    );
     assert_eq!(
         harness.sink.count("profile.learning_items_dropped"),
         0,
         "a fully accepted reply emits no drop event"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_completed_outcome_reports_valid_and_dropped_item_counts() {
+    let mixed_reply = r#"{"preferences":[{"category":"style","description":"Prefers concise answers","confidence":0.5,"evidence":["please keep it short"]},{"category":"style","description":"Keeps replies short","confidence":2.0,"evidence":["please keep it short"]}],"patterns":[],"workflows":[]}"#;
+    let harness = Harness::new("salve-mixed-counts", mixed_reply, mixed_reply).await;
+    harness
+        .save_prompt("session-1", "message-1", "please fix the parser")
+        .await;
+
+    let outcome = harness.run(1).await.expect("the round completes");
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 1,
+        },
+        "one valid preference is accepted and the out-of-range one dropped"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_completed_outcome_reports_accepted_when_nothing_dropped() {
+    let harness = Harness::new("salve-clean-counts", VALID_REPLY, VALID_REPLY).await;
+    harness
+        .save_prompt("session-1", "message-1", "please fix the parser")
+        .await;
+
+    let outcome = harness.run(1).await.expect("the round completes");
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 0,
+        },
+        "a clean round still reports its accepted item count"
+    );
+}
+
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_completed_outcome_counts_come_from_the_fallback_reply() {
+    let native_fault = r#"{"preferences":null,"patterns":[],"workflows":[]}"#;
+    let harness = Harness::new("salve-fallback-counts", native_fault, VALID_REPLY).await;
+    harness
+        .save_prompt("session-1", "message-1", "please fix the parser")
+        .await;
+
+    let outcome = harness.run(1).await.expect("the fallback round completes");
+    assert_eq!(
+        harness.gateway.external_calls(),
+        1,
+        "the native payload fault triggers the external fallback"
+    );
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 1,
+            dropped: 0,
+        },
+        "counts come from the external reply that replaced the native fault"
     );
 }

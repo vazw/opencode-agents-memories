@@ -71,6 +71,10 @@ pub struct LearningTick {
     pub due: usize,
     /// Rounds that reached `Completed`.
     pub completed: usize,
+    /// Items the completed rounds accepted (merged); failed rounds add 0.
+    pub accepted: usize,
+    /// Items the completed rounds refused (the salve's drops); failed rounds add 0.
+    pub dropped: usize,
     /// Rounds that returned a typed error.
     pub failed: usize,
     /// Every round's outcome, in drive order (tests inspect this).
@@ -278,8 +282,15 @@ impl ProfileLearning {
             }
             match self.round.run(now, user_id).await {
                 Ok(outcome) => {
-                    if matches!(outcome, LearningOutcome::Completed { .. }) {
+                    // Issue 196: only completed rounds carry item counts; sums
+                    // across identities (`+=`), never an overwrite.
+                    if let LearningOutcome::Completed {
+                        accepted, dropped, ..
+                    } = &outcome
+                    {
                         tick.completed += 1;
+                        tick.accepted += *accepted;
+                        tick.dropped += *dropped;
                     }
                     tick.outcomes.push(outcome);
                 }

@@ -1587,6 +1587,8 @@ pub fn spawn_profile_learning_tick(
                     "due": tick.due,
                     "completed": tick.completed,
                     "failed": tick.failed,
+                    "accepted": tick.accepted,
+                    "dropped": tick.dropped,
                 })),
             );
         }

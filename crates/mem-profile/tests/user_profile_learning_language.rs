@@ -221,7 +221,9 @@ async fn run_round(
     assert_eq!(
         outcome,
         LearningOutcome::Completed {
-            prompts: prompt_texts.len()
+            prompts: prompt_texts.len(),
+            accepted: 0,
+            dropped: 0,
         }
     );
     let captured = contexts.lock().expect("context lock");

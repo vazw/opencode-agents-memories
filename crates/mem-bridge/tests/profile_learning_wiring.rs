@@ -36,11 +36,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use mem_bridge::capture::CaptureParams;
 use mem_bridge::composition::build_composed_runtime;
+use mem_bridge::engine::{Engine, EngineConfig, spawn_profile_learning_tick};
 use mem_bridge::identity::UNKNOWN_USER_ID;
 use mem_bridge::profile_learning::{
     ProfileLearning, RecordOutcome, build_learning_gateway, build_profile_learning,
@@ -209,6 +211,12 @@ enum Failure {
     /// A native reply whose `preferences` member is null (one structural
     /// sentence naming the member).
     NullMember,
+    /// Per-identity mixed counts: `counts-alpha prompt` answers 2 valid
+    /// patterns + 1 refused preference, `counts-beta prompt` answers 1 valid
+    /// pattern + 2 refused preferences.
+    MixedCounts,
+    /// Two valid patterns and one out-of-range preference.
+    TwoPatternsOneInvalid,
 }
 
 /// A gateway that counts native calls and optionally parks inside one.
@@ -306,6 +314,26 @@ impl SpyGateway {
         })
     }
 
+    fn mixed_counts() -> Arc<Self> {
+        Arc::new(Self {
+            native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
+            failure: Failure::MixedCounts,
+            entered: None,
+            release: None,
+        })
+    }
+
+    fn two_patterns_one_invalid() -> Arc<Self> {
+        Arc::new(Self {
+            native_calls: AtomicUsize::new(0),
+            canary_calls: AtomicUsize::new(0),
+            failure: Failure::TwoPatternsOneInvalid,
+            entered: None,
+            release: None,
+        })
+    }
+
     fn calls(&self) -> usize {
         self.native_calls.load(Ordering::Acquire)
     }
@@ -358,6 +386,49 @@ fn null_member_reply() -> String {
     .to_string()
 }
 
+/// Reply-text canary: the tick log may never carry the model's item text.
+const CANARY_ITEM: &str = "CANARY-REPLY-ITEM-196";
+
+/// A reply with `patterns` valid patterns and `dropped` out-of-range
+/// preferences (`confidence: 2.0`), each description carrying the canary.
+fn counted_reply(patterns: usize, dropped: usize) -> String {
+    let patterns: Vec<serde_json::Value> = (0..patterns)
+        .map(|index| {
+            json!({
+                "category": "explicit",
+                "description": format!("{CANARY_ITEM} valid pattern {index} kept"),
+            })
+        })
+        .collect();
+    let preferences: Vec<serde_json::Value> = (0..dropped)
+        .map(|index| {
+            json!({
+                "category": "style",
+                "description": format!("{CANARY_ITEM} refused preference {index}"),
+                "confidence": 2.0,
+                "evidence": ["synthetic evidence"],
+            })
+        })
+        .collect();
+    json!({
+        "preferences": preferences,
+        "patterns": patterns,
+        "workflows": [],
+    })
+    .to_string()
+}
+
+/// Per-identity mixed counts (`Failure::MixedCounts`); any other batch is a
+/// fixed synthetic fixture failure, never a default.
+fn mixed_counts_reply(prompts: &[UserPrompt]) -> Result<String, AnalysisError> {
+    let (accepted, dropped) = match prompts {
+        [only] if only.content == "counts-alpha prompt" => (2, 1),
+        [only] if only.content == "counts-beta prompt" => (1, 2),
+        _ => return Err(AnalysisError::Provider("unexpected batch".to_string())),
+    };
+    Ok(counted_reply(accepted, dropped))
+}
+
 impl AnalysisGateway for SpyGateway {
     fn native_complete<'a>(
         &'a self,
@@ -387,6 +458,8 @@ impl AnalysisGateway for SpyGateway {
                 Failure::SchemaIncomplete => Ok(schema_incomplete_reply()),
                 Failure::NullMember => Ok(null_member_reply()),
                 Failure::PromptMarker => marker_reply(&context.prompts),
+                Failure::MixedCounts => mixed_counts_reply(&context.prompts),
+                Failure::TwoPatternsOneInvalid => Ok(counted_reply(2, 1)),
                 Failure::None => {
                     Ok(r#"{"preferences":[],"patterns":[],"workflows":[]}"#.to_string())
                 }
@@ -1875,7 +1948,7 @@ async fn test_two_identities_one_tick_each_round_absorbs_only_its_identity() {
     assert_eq!(
         tick.outcomes
             .iter()
-            .filter(|o| matches!(o, LearningOutcome::Completed { prompts: 1 }))
+            .filter(|o| matches!(o, LearningOutcome::Completed { prompts: 1, .. }))
             .count(),
         2,
         "two Completed outcomes"
@@ -1976,4 +2049,124 @@ async fn test_run_due_never_runs_a_round_for_the_unknown_identity() {
         1,
         "the unknown row stays pending"
     );
+}
+
+/// Issue 196: a tick's accepted/dropped counts sum across its completed
+/// rounds (alpha 2 accepted / 1 dropped, beta 1 accepted / 2 dropped ⇒ 3/3).
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_run_due_tick_sums_accepted_and_dropped_over_completed_rounds() {
+    let dir = common::TestDir::new("profile-learning-tick-counts");
+    let sink = Arc::new(SpySink::default());
+    let gateway = SpyGateway::mixed_counts();
+    let (learning, prompts, _writer) = build_learner(dir.path(), sink, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-a",
+            "message-a",
+            "/a",
+            "counts-alpha prompt",
+            Some("a@example.com"),
+        )
+        .await
+        .expect("seed identity a");
+    prompts
+        .save_prompt(
+            "session-b",
+            "message-b",
+            "/b",
+            "counts-beta prompt",
+            Some("b@example.com"),
+        )
+        .await
+        .expect("seed identity b");
+    assert!(learning.arm("session-a", 0));
+    assert!(learning.arm("session-b", 0));
+
+    let tick = learning.run_due(10_000, &NEVER_SHUTDOWN).await;
+    assert_eq!(tick.due, 2, "both arms are due");
+    assert_eq!(tick.completed, 2, "both rounds completed");
+    assert_eq!(tick.failed, 0);
+    assert_eq!(
+        tick.accepted, 3,
+        "alpha's 2 accepted and beta's 1 accepted sum across the tick"
+    );
+    assert_eq!(
+        tick.dropped, 3,
+        "alpha's 1 dropped and beta's 2 dropped sum across the tick"
+    );
+}
+
+/// Issue 196: the spawned tick logs the tick's accepted/dropped counts and
+/// never the model's item text.
+#[mem_store::tokio::test(crate = "mem_store::tokio")]
+async fn test_learning_tick_log_carries_accepted_and_dropped_counts() {
+    let _ = sink();
+    let dir = common::TestDir::new("profile-learning-tick-log-counts");
+    let spy = Arc::new(SpySink::default());
+    let gateway = SpyGateway::two_patterns_one_invalid();
+    let (learning, prompts, _writer) = build_learner(dir.path(), spy, gateway.clone(), 1);
+    prompts
+        .save_prompt(
+            "session-1",
+            "message-1",
+            "/workspace",
+            "one prompt for the tick log",
+            Some("counts@example.com"),
+        )
+        .await
+        .expect("seed the armed prompt");
+    assert!(learning.arm("session-1", 0));
+
+    // The engine's tick task, not a direct `run_due` call, is what logs.
+    let engine = Engine::new(EngineConfig::default());
+    let control = "learning-tick-log-counts-control-196";
+    mem_core::logging::log(control, None);
+    spawn_profile_learning_tick(&engine, learning.clone());
+
+    let deadline = Instant::now() + HANG_GUARD;
+    let detail = loop {
+        let text = sink_text();
+        if let Some((_, after)) = text.split_once(control)
+            && let Some((_, payload)) = after.split_once("profile.learning_tick: ")
+        {
+            let line = payload.lines().next().unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) {
+                break parsed;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the tick log line never landed within the hang guard"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    assert_eq!(detail["due"], 1);
+    assert_eq!(detail["completed"], 1);
+    assert_eq!(detail["failed"], 0);
+    assert_eq!(detail["accepted"], 2, "two valid patterns accepted");
+    assert_eq!(detail["dropped"], 1, "one out-of-range preference dropped");
+
+    let after_control = sink_text()
+        .split_once(control)
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_default();
+    assert!(
+        after_control.contains("profile.learning_tick: "),
+        "the positive control line and the tick line are in the same file"
+    );
+    assert!(
+        !after_control.contains(CANARY_ITEM),
+        "no reply model text reaches the log file"
+    );
+
+    engine.shutdown_flag().store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    while engine.live_tasks().load(Ordering::SeqCst) != 0 {
+        assert!(
+            started.elapsed() < HANG_GUARD,
+            "the tracked tick task exits after the shutdown flag"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

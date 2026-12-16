@@ -193,7 +193,11 @@ async fn test_select_and_mark_are_scoped_to_one_identity() {
 
     assert_eq!(
         outcome,
-        LearningOutcome::Completed { prompts: 1 },
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 0,
+            dropped: 0,
+        },
         "the round analyzes exactly one prompt: its own identity's"
     );
     assert_eq!(

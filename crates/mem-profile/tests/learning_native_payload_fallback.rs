@@ -366,7 +366,14 @@ async fn test_native_schema_incomplete_payload_salvages_and_marks_the_batch() {
             observed.marks.load(Ordering::Acquire)
         ),
     };
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: PROMPTS });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: PROMPTS,
+            accepted: 10,
+            dropped: 8,
+        }
+    );
     assert_eq!(
         observed.pending.load(Ordering::Acquire),
         0,

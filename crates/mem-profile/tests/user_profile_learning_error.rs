@@ -346,7 +346,14 @@ async fn test_provider_error_releases_lock_and_flag_for_retry() {
         .run(0, "test@example.com")
         .await
         .expect("the retry completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
     assert_eq!(marks.load(Ordering::Acquire), 1);
 }
 
@@ -412,7 +419,14 @@ async fn test_provider_error_keeps_real_prompts_unmarked_in_db() {
         .run(0, "test@example.com")
         .await
         .expect("the retry completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
     assert_eq!(
         manager
             .count_unanalyzed_for_user_learning("test@example.com")

@@ -149,3 +149,9 @@ drop-carrying rounds (23 dropped items) remain silent losses under B. A is obser
 C on this window and its trigger is strictly inside B's. The record prices A/B/C; B vs C is the owner's
 ruling. The 154–220 s external-arm cost is from `## Candidate policies` at `f357f84` lines 71–72
 (measured 2026-11-30); issue 179 line 108 records it too.
+
+**2026-12-16 (owner ruling):** "Neither yet — gather more data first." No policy B or C is
+implemented; the Status line stays `ready-for-human`. Instrumentation landed as issue 196
+(`.scratch/rust-port/issues/196-learning-tick-item-counts.md`): `profile.learning_tick` now carries
+integer `accepted` and `dropped` counts on every logged tick, so the overall item-loss rate across
+all completed ticks is readable from `profile.learning_tick` once issue 196 has landed.

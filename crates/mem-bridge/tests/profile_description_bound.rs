@@ -240,8 +240,12 @@ impl Harness {
     }
 }
 
-fn completed(prompts: usize) -> LearningOutcome {
-    LearningOutcome::Completed { prompts }
+fn completed(prompts: usize, accepted: usize, dropped: usize) -> LearningOutcome {
+    LearningOutcome::Completed {
+        prompts,
+        accepted,
+        dropped,
+    }
 }
 
 #[mem_store::tokio::test(crate = "mem_store::tokio")]
@@ -257,7 +261,11 @@ async fn test_the_learning_prompt_never_embeds_an_over_bound_description() {
     .await;
 
     let outcome = harness.run().await.expect("the round completes");
-    assert_eq!(outcome, completed(1), "the round completes on bounded text");
+    assert_eq!(
+        outcome,
+        completed(1, 1, 0),
+        "the round completes on bounded text"
+    );
 
     let prompt = harness.gateway.last_prompt();
     assert!(
@@ -288,7 +296,7 @@ async fn test_a_multibyte_workflow_description_is_bounded_in_the_prompt() {
         .run()
         .await
         .expect("the prompt builds without panicking");
-    assert_eq!(outcome, completed(1));
+    assert_eq!(outcome, completed(1, 1, 0));
 
     let prompt = harness.gateway.last_prompt();
     let lines = existing_workflows(&prompt);
@@ -315,7 +323,11 @@ async fn test_a_round_over_the_live_shape_completes_and_heals_the_stored_row() {
     .await;
 
     let outcome = harness.run().await.expect("the round completes");
-    assert_eq!(outcome, completed(1), "the echoed row is bounded and valid");
+    assert_eq!(
+        outcome,
+        completed(1, 1, 0),
+        "the echoed row is bounded and valid"
+    );
     assert_eq!(harness.gateway.calls(), 1, "one native analysis per round");
     assert!(
         harness
@@ -361,7 +373,7 @@ async fn test_every_description_over_bound_leaves_no_unbounded_section() {
     .await;
 
     let outcome = harness.run().await.expect("the round completes");
-    assert_eq!(outcome, completed(1));
+    assert_eq!(outcome, completed(1, 1, 0));
 
     let prompt = harness.gateway.last_prompt();
     let lines = existing_workflows(&prompt);
@@ -395,7 +407,7 @@ async fn test_a_profile_of_short_items_still_builds_a_prompt() {
     .await;
 
     let outcome = harness.run().await.expect("the round completes");
-    assert_eq!(outcome, completed(1));
+    assert_eq!(outcome, completed(1, 0, 1));
 
     let prompt = harness.gateway.last_prompt();
     assert_eq!(

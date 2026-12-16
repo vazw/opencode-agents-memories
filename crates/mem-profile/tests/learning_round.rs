@@ -206,7 +206,9 @@ async fn run_round(
     assert_eq!(
         outcome,
         LearningOutcome::Completed {
-            prompts: contents.len()
+            prompts: contents.len(),
+            accepted: 0,
+            dropped: 0,
         }
     );
     let captured = contexts.lock().expect("context lock");
@@ -352,5 +354,12 @@ async fn test_round_run_selects_and_marks_only_the_given_identity() {
         1,
         "identity b untouched"
     );
-    assert_eq!(outcome, Outcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            prompts: 1,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
 }

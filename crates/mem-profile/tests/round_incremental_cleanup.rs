@@ -288,7 +288,14 @@ async fn test_round_triggers_incremental_cleanup_when_the_interval_boundary_is_c
         .await
         .expect("round completes");
 
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
     let calls = calls.lock().expect("call log");
     assert_eq!(calls.len(), 1, "95 + 5 crosses the 100-prompt boundary");
     assert_eq!(calls[0].previous_prompt_count, 95);
@@ -338,7 +345,14 @@ async fn test_round_skips_incremental_cleanup_when_the_interval_is_not_crossed()
         .await
         .expect("round completes");
 
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
     assert!(
         calls.lock().expect("call log").is_empty(),
         "100 + 5 stays inside the same 100-prompt interval"
@@ -373,7 +387,14 @@ async fn test_round_skips_incremental_cleanup_when_disabled() {
         .await
         .expect("round completes");
 
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
     assert!(
         calls.lock().expect("call log").is_empty(),
         "the disabled gate wins even across a boundary"
@@ -425,7 +446,14 @@ async fn test_cleanup_failure_does_not_fail_the_round_and_prompts_stay_marked() 
         .await
         .expect("the round still completes");
 
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 5 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
     assert_eq!(calls.lock().expect("call log").len(), 1);
 
     assert_eq!(

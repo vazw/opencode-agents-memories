@@ -317,7 +317,11 @@ async fn test_round_salvages_an_out_of_range_confidence_and_marks_prompts() {
 
     assert_eq!(
         outcome,
-        mem_profile::learning_service::LearningOutcome::Completed { prompts: 5 },
+        mem_profile::learning_service::LearningOutcome::Completed {
+            prompts: 5,
+            accepted: 0,
+            dropped: 1,
+        },
         "the refused item does not fail the round"
     );
     assert_eq!(writes.load(Ordering::Acquire), 1, "one profile write");

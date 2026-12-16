@@ -475,7 +475,14 @@ async fn test_the_round_hands_the_merge_base_a_bounded_profile() {
     );
 
     let outcome = round.run(0, USER).await.expect("the round completes");
-    assert_eq!(outcome, LearningOutcome::Completed { prompts: 1 });
+    assert_eq!(
+        outcome,
+        LearningOutcome::Completed {
+            prompts: 1,
+            accepted: 0,
+            dropped: 0,
+        }
+    );
 
     let bases = writer.merge_bases.lock().expect("merge-base lock");
     assert_eq!(bases.len(), 1, "one merge for the round");
