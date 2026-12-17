@@ -22,6 +22,8 @@ use mem_store::shard_facts;
 use mem_store::shard_manager::{ShardInfo, ShardManager};
 use mem_store::vector::{self, MemoryInsert};
 
+mod common;
+
 const HASH: &str = "a1b2c3d4e5f6000a";
 const TAG: &str = "opencode_project_a1b2c3d4e5f6000a";
 
@@ -30,6 +32,7 @@ const TAG: &str = "opencode_project_a1b2c3d4e5f6000a";
 // ---------------------------------------------------------------------------
 
 fn temp_dir(prefix: &str) -> PathBuf {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())

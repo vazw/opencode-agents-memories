@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use mem_store::serde_json;
 
+mod common;
+
 /// The version line the packaged binary prints (E4; asserted, never re-pinned).
 const VERSION_LINE: &str = "opencode-agents-memory 0.1.0 (bridge 1.0.0)";
 
@@ -36,6 +38,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 fn temp_dir(prefix: &str) -> PathBuf {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

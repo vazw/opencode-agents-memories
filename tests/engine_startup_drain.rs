@@ -34,6 +34,8 @@ use mem_bridge::capture::CaptureParams;
 use mem_episodic::inbox::{CaptureInbox, InboxNewEntry};
 use mem_episodic::store::EpisodicStore;
 
+mod common;
+
 const HELLO_LINE: &str = r#"{"id":"hello-1","jsonrpc":"2.0","method":"hello","params":{"client":"opencode-mem-plugin","min_protocol":"1.0.0","protocol":"1.0.0"}}"#;
 
 /// The wrapper's own handshake deadline is 5 s; the handshake must not spend
@@ -49,6 +51,7 @@ const STARTUP_BOUND: Duration = Duration::from_secs(20);
 const EXIT_BOUND: Duration = Duration::from_secs(6);
 
 fn temp_dir(prefix: &str) -> PathBuf {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())

@@ -14,9 +14,12 @@ use mem_facts::store::{FactInput, FactSource, FactsStore};
 use mem_store::config::StoreConfig;
 use mem_store::db::query_one;
 
+mod common;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn store_config(label: &str) -> StoreConfig {
+    common::sweep_once();
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "mem-facts-w71-purge-{label}-{}-{counter}",

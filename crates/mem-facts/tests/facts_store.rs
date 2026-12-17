@@ -16,11 +16,14 @@ use mem_facts::store::{FactInput, FactSource, FactWrite, FactsStore};
 use mem_store::config::StoreConfig;
 use mem_store::db::{Value, query_one};
 
+mod common;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const DIMS: u32 = 8;
 
 fn store_config() -> StoreConfig {
+    common::sweep_once();
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir: PathBuf =
         std::env::temp_dir().join(format!("mem-facts-w71-{}-{counter}", std::process::id()));

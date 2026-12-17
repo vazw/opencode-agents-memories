@@ -1715,6 +1715,7 @@ impl FactStore for ProductionFacts {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1806,16 +1807,39 @@ mod tests {
     /// The file name the pins use for the fixture shard.
     const PIN_FILE_NAME: &str = "project_a1b2c3d4e5f67890_shard_0.db";
 
-    /// A unique temp storage root for one pin case.
-    fn pin_root(label: &str) -> PathBuf {
+    /// A unique temp storage root for one pin case; removes its tree on drop
+    /// (issue 197).
+    struct PinRoot(PathBuf);
+
+    impl Deref for PinRoot {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for PinRoot {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for PinRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pin_root(label: &str) -> PinRoot {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or_default();
-        std::env::temp_dir().join(format!(
+        PinRoot(std::env::temp_dir().join(format!(
             "mem-web-stat-guard-{label}-{nanos}-{}",
             std::process::id()
-        ))
+        )))
     }
 
     /// A [`ProductionMemory`] over a manager rooted at `root` (the guard never
@@ -1930,6 +1954,30 @@ mod tests {
             !db_path.exists(),
             "the guarded lane must not recreate the file it refused"
         );
+    }
+
+    /// Issue 197: the `PinRoot` drop guard removes the fixture tree even
+    /// without an explicit cleanup call. An independent test-side `Cleanup`
+    /// lives past the assertion so RED (bare `PathBuf`) or a `Drop`-removed
+    /// mutant still removes the tree on unwind instead of leaking it.
+    #[test]
+    fn pin_root_guard_removes_directory_on_drop() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup;
+        let path = {
+            let root = pin_root("guard-drop");
+            let root_path: &Path = &root;
+            _cleanup = Cleanup(root_path.to_path_buf());
+            std::fs::create_dir_all(root_path).expect("create pin root");
+            std::fs::write(root_path.join("file"), b"x").expect("write pin file");
+            root_path.to_path_buf()
+        };
+        assert!(!path.exists(), "pin_root guard removes the tree on drop");
     }
 
     /// The `ShardFileMissing` payload carries ONLY the file name: no errno

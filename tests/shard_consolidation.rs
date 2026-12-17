@@ -42,6 +42,28 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+/// Recursively makes the tree writable (dirs `0700`) and removes it. A plain
+/// `remove_dir_all` fails silently on the mode-0500/0400 fixture subtrees,
+/// leaking every named dir (issue 197).
+fn force_remove_dir_all(path: &Path) {
+    #[cfg(unix)]
+    fn make_writable(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                make_writable(&entry.path());
+            }
+        }
+    }
+    #[cfg(unix)]
+    make_writable(path);
+    let _ = std::fs::remove_dir_all(path);
+}
+
 /// Spawns the real engine binary in stdio mode against `root`, with the
 /// process-global file log redirected into the fixture parent (never the
 /// developer's real log).
@@ -153,7 +175,7 @@ fn test_reservation_checked_before_directory_creation() {
         "a foreign reservation is never unlinked"
     );
     assert_reservation_refusal_line(&stderr, "data", "engine");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // Case 2 (C2 fold) — a 0-byte reservation body is fail-closed Held:
     // presence alone bars startup, nothing auto-reclaims an unreadable body.
@@ -171,7 +193,7 @@ fn test_reservation_checked_before_directory_creation() {
         !root.exists(),
         "the 0-byte body still fences directory creation"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // Case 3 (C2 fold) — acquire writes the body at mode 0600 with the pinned
     // shape (maintenance operation, own pid/token, 16-byte base64 nonce, the
@@ -225,7 +247,7 @@ fn test_reservation_checked_before_directory_creation() {
         "the holder reads its own reservation as HeldBySelf"
     );
     drop(acquired);
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // Case 4 — the four CLI writer dispositions consult the same fence BEFORE
     // their first store open: a held reservation refuses `reap-shards` with 76
@@ -253,7 +275,7 @@ fn test_reservation_checked_before_directory_creation() {
     );
     assert!(!root.exists(), "the refused CLI writer creates nothing");
     assert_reservation_refusal_line(&stderr, "data", "reap-shards");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -760,7 +782,7 @@ fn test_plan_requires_exact_identity_set() {
         "the carried shard is staged byte-identically"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// A target with a `git-common:` canonical identity and no on-disk directory
@@ -830,7 +852,7 @@ fn test_missing_git_identity_never_falls_back() {
     let (code, _stdout, stderr) = run_dry_run(&root, &plan);
     assert_refusal(code, 72, &stderr, "consolidation.target_hash_mismatch");
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Rule B.4 as ruled 2026-11-12: plain component-boundary swap for every
@@ -910,7 +932,7 @@ fn test_special_opencode_target_and_boundary_mapping() {
         "path:/home/opencode/Code/Personal/Rust/thing"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// A supplied target hash that disagrees with its canonical string, a target
@@ -990,7 +1012,7 @@ fn test_identity_collision_refuses_before_write() {
         "the refused plan mutates nothing"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,7 +1134,7 @@ fn shape_accept_dry(case: &str, mutate: impl FnOnce(&Path, &Path)) {
         tree_digest(&root),
         "{case}: an accepted dry-run mutates nothing"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// The applied ACCEPT sibling of [`shape_case`]: the plan merges clean, and the
@@ -1148,7 +1170,7 @@ fn shape_accept_applied(
     let destination = staged_shard(&staged, &identity_hash(identity), 0);
     let destination_ids = ids(&read_rows(&destination));
     let destination_columns = shard_columns(&destination);
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
     (destination_ids, destination_columns)
 }
 
@@ -1177,7 +1199,7 @@ fn shape_case(case: &str, needle: &str, mutate: impl FnOnce(&Path, &Path)) {
         tree_digest(&root),
         "{case}: a refused plan mutates nothing"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Every unsupported shape and every newly-present tier refuses 65 with its
@@ -1843,7 +1865,7 @@ fn test_full_typed_raw_merge_preserves_history() {
     );
 
     assert_eq!(registry_rows(&staged, &target_hash), vec![(0, 4, 1)]);
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// An exact duplicate is compared AFTER association normalization: one
@@ -1924,7 +1946,7 @@ fn test_exact_duplicates_account_occurrences() {
     let merged = read_rows(&staged_shard(&staged, &target_hash, 0));
     assert_eq!(ids(&merged), vec!["dup"]);
     assert_eq!(registry_rows(&staged, &target_hash), vec![(0, 1, 1)]);
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Divergence under one ID aborts the WHOLE plan before any write: no
@@ -2024,7 +2046,7 @@ fn test_divergent_ids_abort_whole_plan() {
         run_consolidate(&root, &plan, false, Some(&fixture_custody(&parent)));
     assert_refusal(code, 71, &stderr, "consolidation.rows_divergent");
     assert_eq!(before, tree_digest(&root), "an aborted plan writes nothing");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 fn staged_root_opt(parent: &Path) -> Option<PathBuf> {
@@ -2123,7 +2145,7 @@ fn test_embedding_identity_mismatch_refuses() {
         tree_digest(&root),
         "the refused plan mutates nothing"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Capacity splits survivors across shards (2 + 1), only the highest shard is
@@ -2234,6 +2256,7 @@ fn test_capacity_and_registry_counts() {
         registry_rows(&staged, SOURCE_B).is_empty(),
         "a consolidated-away source has no registry row"
     );
+    force_remove_dir_all(&parent);
 
     // Capacity 0 refuses (an unusable setting, never a silent single shard).
     let parent = unique_temp_dir("merge-capacity-zero");
@@ -2258,7 +2281,7 @@ fn test_capacity_and_registry_counts() {
         run_consolidate(&root, &plan, false, Some(&fixture_custody(&parent)));
     assert_refusal(code, 64, &stderr, "consolidation.capacity_unusable");
     assert_eq!(before, tree_digest(&root), "the refusal writes nothing");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// A foreign reservation blocks apply before any write (F11: the refusal line
@@ -2313,7 +2336,7 @@ fn test_foreign_writer_and_reservation_block_startup() {
         tree_digest(&root),
         "the refused apply mutates nothing"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -2782,7 +2805,7 @@ fn test_auxiliary_persisted_closure() {
         assert_eq!(lines[0]["original"], outside);
         assert_eq!(lines[0]["carried"], staged_value);
         assert_eq!(lines[0]["rows"], 1);
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
     // Rev 13, branch (a) beside branch (c) IN THE SAME TABLE: a cell that equals
@@ -2863,7 +2886,7 @@ fn test_auxiliary_persisted_closure() {
                 .any(|line| line["original"] == "/home/vaz/Code/thing"),
             "branch (a) is a mapping rewrite, never a carry record: {lines:?}"
         );
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
     // §B.5 host-path rule for a `git-common:` group: the project directory is
@@ -2916,10 +2939,10 @@ fn test_auxiliary_persisted_closure() {
             "/home/opencode/Code/repo",
             "the remap target is the repo root, not the .git directory"
         );
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Two or more auxiliary rows collapsing onto ONE identity key with divergent
@@ -3046,7 +3069,7 @@ fn test_auxiliary_collision_aborts() {
         tree_digest(&root),
         "a resolved collision still mutates no S byte"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (2) a group whose ONLY rewrite trigger is the discard term: two
     // `agent_sessions` rows already holding the TARGET project_id
@@ -3184,7 +3207,7 @@ fn test_auxiliary_collision_aborts() {
 
     let (code, _stdout, stderr) = run_consolidate(&root, &plan, false, None);
     assert_refusal(code, 64, &stderr, "consolidation.custody_required");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (3) a non-`Integer` `created_at` in a divergent group refuses 71 BEFORE
     // any comparison, so NULL/NaN never reach an ordering (§C.5, gate-1 M5).
@@ -3240,7 +3263,7 @@ fn test_auxiliary_collision_aborts() {
         tree_digest(&root),
         "the refused plan writes nothing at all"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (4) a DIVERGENT LOSER that carries a TAGGED cell: the loser's
     // `(column, original)` emits NO carry line and the survivor's `rows` counts
@@ -3334,7 +3357,7 @@ fn test_auxiliary_collision_aborts() {
         divergent[0]["discarded"][0]["project_path"], "/home/opencode/Code/thing/sub",
         "the discarded row is recorded POST-remap, with its carried cell"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -3478,7 +3501,7 @@ fn test_reservation_release_requires_nonce_and_dead_pid() {
     assert_eq!(refusal.event, "consolidation.release_holder_alive");
     assert!(parent.join(RESERVATION_FILE).exists());
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 #[test]
@@ -3498,7 +3521,7 @@ fn test_release_phase_and_custody_refusals_carry_pinned_messages() {
     assert_eq!(refusal.event, "consolidation.release_phase_nonterminal");
     assert_eq!(refusal.message, "journal phase Installing is non-terminal");
     assert!(parent.join(RESERVATION_FILE).exists());
-    let _ = std::fs::remove_dir_all(parent.join("recovery"));
+    force_remove_dir_all(&parent.join("recovery"));
 
     // (6) no custody dir refuses with the N-1 message.
     let refusal = release_gated(&root, nonce).expect_err("no custody journal must refuse");
@@ -3517,7 +3540,7 @@ fn test_release_phase_and_custody_refusals_carry_pinned_messages() {
     assert_eq!(refusal.code, 77);
     assert_eq!(refusal.event, "consolidation.release_evidence_mismatch");
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// One hash-chained journal record, the same chain `verify_record_chain` reads.
@@ -3697,7 +3720,7 @@ fn test_release_verified_success_positive_control() {
         !t.parent.join(RESERVATION_FILE).exists(),
         "reservation unlinked"
     );
-    let _ = std::fs::remove_dir_all(&t.parent);
+    force_remove_dir_all(&t.parent);
 }
 
 /// The RolledBack (alpha) positive control: the original S inode, nothing retired.
@@ -3708,7 +3731,7 @@ fn test_release_rolledback_alpha_positive_control() {
     let t = terminal_window("rel-alpha-ok", "RolledBack");
     let result = release_gated(&t.root, t.nonce);
     assert!(result.is_ok(), "alpha success must release; {result:?}");
-    let _ = std::fs::remove_dir_all(&t.parent);
+    force_remove_dir_all(&t.parent);
 }
 
 /// Each EV check in the Verified branch has one negative fixture. The
@@ -3729,7 +3752,7 @@ fn assert_ev_refusal(t: &Terminal, needle: &str) {
         t.parent.join(RESERVATION_FILE).exists(),
         "refused release keeps the reservation"
     );
-    let _ = std::fs::remove_dir_all(&t.parent);
+    force_remove_dir_all(&t.parent);
 }
 
 /// EV-M: a custody dir that is not 0700 refuses before any evidence is read.
@@ -3853,7 +3876,7 @@ fn test_release_rolledback_zeta_positive_control() {
     std::fs::write(t.root.join("live.txt"), b"original S").expect("new S body");
     let result = release_gated(&t.root, t.nonce);
     assert!(result.is_ok(), "zeta success must release; {result:?}");
-    let _ = std::fs::remove_dir_all(&t.parent);
+    force_remove_dir_all(&t.parent);
 }
 
 /// RolledBack (zeta): S is no longer the original inode, but its manifest
@@ -3917,7 +3940,7 @@ fn test_recover_retakes_reservation_before_routing() {
         }),
         "a write-ahead Retaken record is journaled"
     );
-    let _ = std::fs::remove_dir_all(&t.parent);
+    force_remove_dir_all(&t.parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -4037,7 +4060,7 @@ fn test_bookkeeping_retaken_last_settles() {
         Some("Verified"),
         "settle appended Verified after the bookkeeping record"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Test 1b: `recover` routes across a trailing `Retaken` record. Fixture
@@ -4061,7 +4084,7 @@ fn test_bookkeeping_retaken_last_recovers() {
         Some("Verified"),
         "recover converged to Verified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Test 2: release proceeds across a trailing `Retaken`. Fixture
@@ -4090,7 +4113,7 @@ fn test_bookkeeping_retaken_after_verified_releases() {
         !t.parent.join(RESERVATION_FILE).exists(),
         "reservation unlinked"
     );
-    let _ = std::fs::remove_dir_all(&t.parent);
+    force_remove_dir_all(&t.parent);
 }
 
 /// Test 3 (§H.1 `StagedVerified` row): install proceeds across a trailing
@@ -4141,7 +4164,7 @@ fn test_bookkeeping_install_proceeds_after_retaken_staged() {
         staged_manifest,
         "S holds exactly the verified staged tree"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Test 4 (§H.1 `InstalledUnverified` row): rollback proceeds across a trailing
@@ -4170,7 +4193,7 @@ fn test_bookkeeping_rollback_proceeds_after_retaken_installed() {
         Some("RolledBack"),
         "the window is rolled back"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Test 5: a bookkeeping-only journal refuses 77 `journal has no phase record`
@@ -4243,7 +4266,7 @@ fn test_bookkeeping_only_journal_refuses_without_guessing() {
         !stderr.contains("different storage_root"),
         "the raw last line is never read as a phase; {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Test 8: re-apply over a retaken installed window refuses
@@ -4281,7 +4304,7 @@ fn test_bookkeeping_retaken_installed_window_refuses_reapply() {
         !repeat_err.contains("consolidation.source_set_mismatch"),
         "the installed-window guard fires before preflight; {repeat_err}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Test 9 (pins the deleted redundant write): recover converges
@@ -4349,7 +4372,7 @@ fn test_bookkeeping_recover_convergence_is_verifiable_and_releasable() {
             refusal.message
         );
     }
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 #[test]
@@ -4390,8 +4413,8 @@ fn test_reservation_abandoned_before_journal_recovers_as_rolledback() {
     write_reservation_body(&parent2, &root2, own, Some(reused), nonce);
     adopt_gated(&root2, nonce).expect("a pid-reused (token-refuted) holder is dead and adopts");
 
-    let _ = std::fs::remove_dir_all(&parent);
-    let _ = std::fs::remove_dir_all(&parent2);
+    force_remove_dir_all(&parent);
+    force_remove_dir_all(&parent2);
 }
 
 // ---------------------------------------------------------------------------
@@ -4544,10 +4567,10 @@ fn test_snapshot_precedes_native_recovery() {
             !custody.join("data").exists(),
             "no snapshot tree is derived when the premise fails"
         );
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Recursively copies a directory tree (test helper, no symlink follow).
@@ -4958,7 +4981,7 @@ fn test_install_crash_boundaries_recover() {
         Some(77),
         "a post-install source edit is refused; {tampered_err}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Runs `--mode=consolidate-staged-verify --custody <dir> --staged <dir>`: the
@@ -5132,7 +5155,7 @@ fn test_corrupt_journal_fails_closed() {
         }),
         "archive-aside creates consolidation-corrupt-<UTC>-<nonce>"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (2) escaping path: a valid single record whose storage_root lies outside
     // the root family. Never followed; nothing outside is touched.
@@ -5157,8 +5180,8 @@ fn test_corrupt_journal_fails_closed() {
         !outside.join("victim").exists(),
         "no outside write: victim not created"
     );
-    let _ = std::fs::remove_dir_all(&parent);
-    let _ = std::fs::remove_dir_all(&outside);
+    force_remove_dir_all(&parent);
+    force_remove_dir_all(&outside);
 
     // (3) stale baseline: a valid chain whose recorded baseline differs from
     // baseline.sha256 in the custody dir must refuse, never proceed.
@@ -5171,7 +5194,7 @@ fn test_corrupt_journal_fails_closed() {
         stderr.contains("stale baseline"),
         "refusal is the baseline check; {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (4) interior chain break: the second record's prev_hash does not equal
     // the first record's record_hash. Refuse 77 on the chain, archive aside.
@@ -5186,7 +5209,7 @@ fn test_corrupt_journal_fails_closed() {
         stderr.contains("prev_hash break"),
         "refusal is the chain check; {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -5424,7 +5447,7 @@ fn test_restore_is_whole_root_and_idempotent() {
         Some(77),
         "a rollback without a journal refuses; {refused_err}"
     );
-    let _ = std::fs::remove_dir_all(&no_journal_parent);
+    force_remove_dir_all(&no_journal_parent);
 
     // F-2c recovery: a crash between the two renames leaves the journal at
     // `RollingBack`, S retired and the restore tree holding the snapshot.
@@ -5487,8 +5510,8 @@ fn test_restore_is_whole_root_and_idempotent() {
         "recovery journals the completed restore"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
-    let _ = std::fs::remove_dir_all(&crash_parent);
+    force_remove_dir_all(&parent);
+    force_remove_dir_all(&crash_parent);
 }
 
 #[test]
@@ -5599,7 +5622,7 @@ fn test_verified_repeat_apply_is_noop() {
         chained_err.contains("prev_hash break"),
         "refusal is the chain check; {chained_err}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 #[test]
@@ -5648,7 +5671,7 @@ fn test_settlement_recomputes_final_artifacts() {
         Some(77),
         "a post-manifest source edit rejects; {edited_err}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // Subcase (vi) (§C.5a settlement leg, C42): the installed S holds one
     // dangling reference, so settlement refuses 77
@@ -5748,7 +5771,7 @@ fn test_settlement_recomputes_final_artifacts() {
         record["staged"].is_string() && record["storage_root"].is_string(),
         "(vi) the RollingBack record names staged and storage_root: {record}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -5824,7 +5847,7 @@ fn test_rehearsal_refuses_mis_aimed_storage_root() {
             .exists(),
         "no reservation is created beside the mis-aimed root"
     );
-    let _ = std::fs::remove_dir_all(&scratch);
+    force_remove_dir_all(&scratch);
 }
 
 // ---------------------------------------------------------------------------
@@ -5988,7 +6011,7 @@ fn test_repeat_apply_over_installed_window_refuses_window_not_applyable() {
         !verified_err.contains("consolidation.source_set_mismatch"),
         "the guard fires BEFORE preflight at Verified too; {verified_err}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// F3 (rehearsal finding, BLOCKING): every written shard's `shard_stats` equals
@@ -6079,7 +6102,7 @@ fn test_staged_shard_stats_are_measured_counts() {
         vec![(0, 2, 1)],
         "the fresh target's registry count matches its shard"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// A marker body the open guard reads as a DEAD holder: pid 999999 is not
@@ -6122,7 +6145,7 @@ fn test_apply_never_writes_the_live_wal_mode_marker() {
         !staged.join(".wal-mode").exists(),
         "the staged tree never carries a .wal-mode into its manifest"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // Subcase (ii): a root with NO marker gains none.
     let (parent, root, plan) = one_group_apply_fixture("apply-absent-marker");
@@ -6141,7 +6164,7 @@ fn test_apply_never_writes_the_live_wal_mode_marker() {
         !staged.join(".wal-mode").exists(),
         "the staged marker is dropped, never carried"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// F5 (rehearsal finding, reclassified): a writable open of the installed tree
@@ -6236,7 +6259,7 @@ fn test_writable_open_before_settlement_refuses() {
         marker_bytes,
         "the refusal leaves S's .wal-mode byte-identical"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// F6 (rehearsal finding, BLOCKING control gap): an install without a verified
@@ -6283,7 +6306,7 @@ fn test_install_requires_a_verified_custody_baseline() {
         "no install intent is recorded: {:?}",
         journal_phases(&custody)
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (2) A proper window installs and settles.
     let parent = unique_temp_dir("install-with-baseline");
@@ -6304,7 +6327,7 @@ fn test_install_requires_a_verified_custody_baseline() {
     );
     let (settled, settle_err) = run_custody_mode("consolidate-verify", &live, &custody);
     assert_eq!(settled, Some(0), "the window settles; {settle_err}");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // (3) A proper window restores from the baseline.
     let parent = unique_temp_dir("install-baseline-rollback");
@@ -6331,7 +6354,7 @@ fn test_install_requires_a_verified_custody_baseline() {
         before,
         "the pre-install tree is back byte-for-byte"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// A fixture's OWN refusal assertion: exit code plus event, LABELLED with the
@@ -6596,7 +6619,7 @@ fn test_reparent_check_eight() {
         Some(0),
         "subcase (iv): the correct tree installs; {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (i) changed cell to valid K, no line -> 72 ----
     let (parent, root, plan, custody) = reparent_fixture("reparent-i");
@@ -6642,7 +6665,7 @@ fn test_reparent_check_eight() {
     );
     assert_eq!(before, tree_digest(&root), "(i) S is byte-identical");
     assert_eq!(last_journal_record(&custody)["phase"], "StagedVerified");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (ii) a reparent line naming the unchanged child P -> 72 ----
     let (parent, root, plan, custody) = reparent_fixture("reparent-ii");
@@ -6675,7 +6698,7 @@ fn test_reparent_check_eight() {
         "StagedVerified",
         "(ii) journal stays StagedVerified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (iii) staged C = K2, line L->K2 -> 72 via clause (c) ----
     let (parent, root, plan, custody) = reparent_fixture("reparent-iii");
@@ -6716,7 +6739,7 @@ fn test_reparent_check_eight() {
         "StagedVerified",
         "(iii) journal stays StagedVerified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (v) staged C = K2, line L->K2, divergent kept rewritten to K2 ----
     let (parent, root, plan, custody) = reparent_fixture("reparent-v");
@@ -6769,7 +6792,7 @@ fn test_reparent_check_eight() {
         "StagedVerified",
         "(v) journal stays StagedVerified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (vi) a reparent line matching NO changed row -> 72 (stale line) ----
     //
@@ -6823,7 +6846,7 @@ fn test_reparent_check_eight() {
         "StagedVerified",
         "(vi) journal stays StagedVerified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (vii) a line's `rows` disagreeing with the diff -> 72 (C-3) ----
     //
@@ -6872,7 +6895,7 @@ fn test_reparent_check_eight() {
         "StagedVerified",
         "(vii) journal stays StagedVerified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (viii) a kept-only lie on a CORRECT tree -> 72 (clause (c)) ----
     //
@@ -6936,7 +6959,7 @@ fn test_reparent_check_eight() {
         "StagedVerified",
         "(viii) journal stays StagedVerified"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     // ---- (ix) pre-install dangling term -> 77 reparent_dangling_staged ----
     //
@@ -7012,7 +7035,7 @@ fn test_reparent_check_eight() {
         journal_phases(&custody)
     );
     assert!(staged.is_dir(), "(ix) the staged tree is left in place");
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 fn text_cell_opt(cells: &BTreeMap<String, Value>, name: &str) -> Option<String> {
@@ -7091,7 +7114,7 @@ fn test_apply_absent_refuses_window_not_held() {
         !custody.join("journal.json").exists(),
         "(a) no journal.json is written"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// (c) Held by a live foreign holder with the MATCHING nonce: the flagless
@@ -7125,7 +7148,7 @@ fn test_apply_matching_nonce_on_held_root_is_admitted() {
         !custody.join("journal.json").exists(),
         "(c) apply writes no install journal"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// The W step keeps `<parent>/recovery/` flocked for its whole run. A child
@@ -7173,7 +7196,7 @@ fn test_w_step_holds_recovery_flock_for_its_duration() {
     let errno = std::io::Error::last_os_error().raw_os_error();
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
     assert_eq!(rc, -1, "a running W step must hold recovery/ flocked");
     assert_eq!(errno, Some(libc::EWOULDBLOCK), "EWOULDBLOCK from the probe");
 }
@@ -7213,7 +7236,7 @@ fn test_apply_cannot_run_without_a_reservation() {
             !custody.join("journal.json").exists(),
             "(b)/(g2) no journal"
         );
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
     // (d) --dry-run with the right nonce on a Held root -> 76 (dry-run keeps the
@@ -7237,7 +7260,7 @@ fn test_apply_cannot_run_without_a_reservation() {
             Some(N1),
         );
         assert_eq!(code, Some(76), "(d) dry-run on Held refuses 76; {stderr}");
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
     // (e) + (f) every W mode, fully specified with its required absolute
@@ -7311,7 +7334,7 @@ fn test_apply_cannot_run_without_a_reservation() {
             !custody.join("journal.json").exists(),
             "(e/f) no journal written"
         );
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
     // (g) same-nonce W while <parent>/recovery/ is flocked -> 77 window_busy.
@@ -7336,7 +7359,7 @@ fn test_apply_cannot_run_without_a_reservation() {
         );
         assert!(!custody.join("journal.json").exists(), "(g) no journal");
         drop(recovery);
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 
     // (h) forbidden apply spellings on consolidate-shards -> 64.
@@ -7360,7 +7383,7 @@ fn test_apply_cannot_run_without_a_reservation() {
             "(h) {extra:?} refuses {expected}; {stderr}"
         );
         assert!(!custody.join("journal.json").exists(), "(h) no journal");
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 }
 
@@ -7427,7 +7450,7 @@ fn test_acquire_pins_lexical_storage_root_spelling() {
 
     let _ = holder.kill();
     let _ = holder.wait();
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 
     assert!(
         refused_is_foreign,
@@ -7557,7 +7580,7 @@ fn test_plan_requires_host_roots() {
         "the refusal names the missing key; stderr: {stderr}"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// A `format_version: 1` plan refuses `consolidation.plan_format_unsupported`
@@ -7600,7 +7623,7 @@ fn test_plan_v1_format_refused() {
     let (code, _stdout, stderr) = run_dry_run(&root, &plan);
     assert_refusal(code, 65, &stderr, "consolidation.plan_format_unsupported");
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Degenerate host-root pairs refuse 64 `consolidation.plan_invalid` naming
@@ -7697,7 +7720,7 @@ fn test_host_roots_degenerate_refused() {
             tree_digest(&root),
             "{case}: the refused dry-run mutates nothing"
         );
-        let _ = std::fs::remove_dir_all(&parent);
+        force_remove_dir_all(&parent);
     }
 }
 
@@ -7741,7 +7764,7 @@ fn test_swap_derivation_uses_plan_pair() {
         "the refused dry-run mutates nothing"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// The EXACT-root branch survives under a non-default pair: an identity that
@@ -7776,7 +7799,7 @@ fn test_exact_root_identity_under_plan_pair() {
     let (code, _stdout, stderr) = run_dry_run(&root, &plan);
     assert_refusal(code, 72, &stderr, "consolidation.target_identity_mismatch");
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// Rule B.4's component boundary under a NON-DEFAULT pair: a sibling root
@@ -7871,7 +7894,7 @@ fn test_component_boundary_under_plan_pair() {
         );
     }
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// The auxiliary carry is keyed on the PLAN's pair: a cell outside the closure
@@ -7948,7 +7971,7 @@ fn test_aux_carry_uses_plan_pair() {
     assert_eq!(lines[0]["carried"], "/srv/new/x");
     assert_eq!(lines[0]["rows"], 1);
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 /// The plan digest binds the host-root pair: two plans identical except their
@@ -7998,7 +8021,7 @@ fn test_plan_digest_binds_host_roots() {
         "the roots must ride the plan digest: {digest_one}"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -8127,5 +8150,50 @@ fn consolidating_a_v1_source_keeps_null_session_id_in_a_v4_shard() {
         version.1, 1,
         "the match comes from the OR arm: the column arm cannot see it"
     );
-    let _ = std::fs::remove_dir_all(&parent);
+    force_remove_dir_all(&parent);
+}
+
+/// Issue 197 — independent test-side cleanup guard (its own recursive chmod +
+/// remove, never calling the helper under test), so a RED/mutant panic still
+/// removes an undeletable read-only fixture instead of leaking it.
+#[cfg(unix)]
+struct Cleanup(PathBuf);
+#[cfg(unix)]
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        fn make_writable(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    make_writable(&entry.path());
+                }
+            }
+        }
+        make_writable(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Issue 197 — `force_remove_dir_all` chmods every directory in the subtree
+/// writable before removing, so nested mode-0500 dirs holding mode-0400 files
+/// (the consolidation fixture shape) are actually removed.
+#[cfg(unix)]
+#[test]
+fn test_force_remove_dir_all_removes_read_only_tree() {
+    let parent = unique_temp_dir("force-remove-readonly");
+    let cleanup = Cleanup(parent.clone());
+    let data = parent.join("recovery/consolidation-fixture/data");
+    std::fs::create_dir_all(&data).expect("create nested data dir");
+    std::fs::write(data.join("sentinel.txt"), b"x").expect("write sentinel");
+    set_mode(&data, 0o500);
+    set_mode(&data.join("sentinel.txt"), 0o400);
+    force_remove_dir_all(&parent);
+    let gone = !parent.exists();
+    drop(cleanup);
+    assert!(gone, "force_remove_dir_all removes the read-only tree");
 }

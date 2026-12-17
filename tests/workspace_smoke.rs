@@ -5,6 +5,8 @@
 
 use std::process::{Command, Stdio};
 
+mod common;
+
 fn run_mode(mode: &str) -> Result<(String, String, i32), String> {
     let output = Command::new(env!("CARGO_BIN_EXE_opencode-agents-memory"))
         .arg(mode)
@@ -50,6 +52,7 @@ fn test_binary_reports_version_string() {
 /// first it would exit 70 with a config error. Exit 78 with
 /// `mcp.mode_unavailable` is the proof the refusal precedes the config read.
 fn run_mcp_mode(mode: &str) -> (String, i32) {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.subsec_nanos())
@@ -105,6 +108,7 @@ fn test_binary_refuses_mcp_modes_before_loading_config() {
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(name: &str) -> std::path::PathBuf {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.subsec_nanos())

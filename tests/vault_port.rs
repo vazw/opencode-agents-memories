@@ -16,6 +16,8 @@ use mem_vault::{VaultEntry, VaultStore};
 use mem_web::api::ports::PortError;
 use opencode_agents_memory::vault_port::vault_port;
 
+mod common;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const SCOPE: &str = "0123456789abcdef";
@@ -24,6 +26,7 @@ const CIPHER: &str = "aes256gcm";
 const CAP: usize = 4 * 1024 * 1024;
 
 fn scratch_root(label: &str) -> PathBuf {
+    common::sweep_once();
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "vault-port-{label}-{}-{counter}",

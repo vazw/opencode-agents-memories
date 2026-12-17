@@ -23,10 +23,12 @@ pub mod real_store;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Once};
+use std::time::{Duration, SystemTime};
+
+use mem_store::platform::{ProcessProbe, SystemProcessProbe};
 
 use mem_web::WebServerSettings;
 use mem_web::api_auth::LocalTokenSource;
@@ -357,11 +359,83 @@ fn find_head_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
+// ---------------------------------------------------------------------------
+// One-time dead-pid sweep of our own temp namespace (issue 197, same shape as
+// mem-profile's issue-158 sweep)
+// ---------------------------------------------------------------------------
+
+/// Minimum age before the sweep may remove a dead owner's directory.
+const SWEEP_MIN_AGE: Duration = Duration::from_secs(900);
+
+/// One flat sweep of `std::env::temp_dir()` per calling test binary.
+static SWEPT: Once = Once::new();
+
+/// `Some(pid)` iff `name` is
+/// `opencode-mem-web-test-<label>-<pid>-<nanos>-<counter>` with a non-empty
+/// label and three numeric tail fields. Parsed from the **right**, so a
+/// label containing digits or hyphens cannot shift the pid.
+fn dead_pid_from_name(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("opencode-mem-web-test-")?;
+    let mut fields = rest.rsplit('-');
+    fields.next()?.parse::<u64>().ok()?; // counter
+    fields.next()?.parse::<u64>().ok()?; // nanos
+    let pid = fields.next()?.parse::<u32>().ok()?;
+    if fields.next()?.is_empty() {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Best-effort removal of over-age `opencode-mem-web-test-*` directories whose
+/// owning pid is gone. Never panics, never prints: every failure is a
+/// `continue`.
+fn sweep_dead_pid_dirs(base: &Path) {
+    let probe = SystemProcessProbe;
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = dead_pid_from_name(name) else {
+            continue;
+        };
+        if probe.is_alive(pid) {
+            continue; // never touch a live owner
+        }
+        let Ok(metadata) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue; // never follow a symlink
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let Ok(age) = SystemTime::now().duration_since(modified) else {
+            continue;
+        };
+        if age < SWEEP_MIN_AGE {
+            continue; // age rail
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Fires the sweep at most once per test binary.
+pub fn sweep_once() {
+    SWEPT.call_once(|| sweep_dead_pid_dirs(&std::env::temp_dir()));
+}
+
 /// Creates a fresh unique temp directory under `std::env::temp_dir()`.
 ///
 /// The name carries the label, the process id, a nanosecond stamp and a
 /// monotonic counter, so parallel test binaries never collide.
 pub fn temp_dir_unique(label: &str) -> PathBuf {
+    sweep_once();
     let id = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

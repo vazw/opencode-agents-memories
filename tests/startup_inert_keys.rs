@@ -9,7 +9,10 @@ use std::process::{Command, Stdio};
 
 use mem_store::serde_json::{self, Value};
 
+mod common;
+
 fn temp_dir(prefix: &str) -> PathBuf {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

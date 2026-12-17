@@ -38,6 +38,8 @@ use mem_store::platform::{Platform, SystemProcessProbe};
 use mem_store::serde_json::{self, Value};
 use mem_store::shard_manager::ShardManager;
 
+mod common;
+
 /// The configured API token.
 const TOKEN: &str = "roundtrip-token";
 
@@ -53,6 +55,7 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 /// A unique scratch directory under `std::env::temp_dir()`
 /// (TMPDIR-redirected into `.tmp/scratch` at the cargo invocation).
 fn scratch_dir(prefix: &str) -> PathBuf {
+    common::sweep_once();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
