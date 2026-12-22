@@ -1,6 +1,6 @@
 {
   "name": "opencode-mem",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode plugin that gives coding agents persistent memory using a local Rust engine with Turso/libSQL vector search",
   "type": "module",
   "main": "dist/plugin.js",
@@ -47,7 +47,9 @@
   "files": [
     "dist",
     "index.js",
-    "engine",
+    "engine/*/opencode-agents-memory",
+    "engine/*/web-ui/dist/**",
+    "!engine/*/web-ui/dist/.trunk-lock",
     "skills",
     "package.json"
   ]

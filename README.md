@@ -91,6 +91,12 @@ A project file carrying any of `embeddingApiUrl`, `embeddingApiKey`, `memoryProv
 global decision. `autoCleanupEnabled` and `autoCleanupRetentionDays` are accepted in a project file and
 ignored.
 
+### Auto-capture and profile-learning providers (two arms)
+
+- **Named host = native arm.** `opencodeProvider` / `opencodeModel` enable the native host arm for profile learning and auto-capture; a named host wins for auto-capture (ADR-0028), so the manual block is not evaluated for capture.
+- **Complete manual block beside a named host = external profile-learning fallback arm.** With `memoryProvider`, `memoryModel`, `memoryApiUrl` and `memoryApiKey` all set beside a named host, policy B (issue 180) consults the external arm when the native arm's dropped rounds outnumber its accepted ones (`dropped.len() > accepted`).
+- **Host unnamed = the manual block is the sole/native arm**, with no external fallback.
+
 ### Keys that parse but nothing reads
 
 Kept for upstream-config compatibility; none is broken, and setting one changes nothing. Verified per key by

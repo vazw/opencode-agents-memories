@@ -14,8 +14,9 @@
 // misspelled key resolves to nothing — silently. Nothing validates key names at
 // runtime: compare an edit against schema.rs.
 //
-// Not shown on purpose, because their PRESENCE (not their value) changes
-// behaviour: memoryProvider, memoryModel, memoryApiUrl, memoryApiKey,
+// Not set on purpose (sketched as comments only below where shown; the rest
+// are not shown), because their PRESENCE (not their value) changes behaviour:
+// memoryProvider, memoryModel, memoryApiUrl, memoryApiKey,
 // forceToolChoice, opencodeProvider, opencodeModel, opencodeVariant,
 // opencodeBaseUrl, embeddingApiUrl, embeddingApiKey, embeddingDimensions,
 // embeddingQueryPrefix, embeddingDocumentPrefix, embeddingMaxTokens,
@@ -128,5 +129,27 @@
   },
   "promotion": {
     "ttlFallbackDays": 7
-  }
+  },
+
+  // Two arms — provider selection for auto-capture and profile learning.
+  // Comments only: nothing below is active, because key PRESENCE changes
+  // behaviour (see the header). Placeholder values only.
+  //   * Named host = the native arm.
+  //   * Complete manual block beside a named host = the external
+  //     profile-learning fallback arm (policy B: consulted when the native
+  //     arm's dropped rounds outnumber accepted ones, `dropped.len() >
+  //     accepted`, issue 180).
+  //   * Host unnamed = the manual block is the sole/native arm, with no
+  //     external fallback.
+  //   * A named host wins for auto-capture (ADR-0028).
+  //
+  // // Native host arm:
+  // "opencodeProvider": "your-provider-name",
+  // "opencodeModel": "your-model",
+  //
+  // // External profile-learning fallback arm (complete manual block):
+  // "memoryProvider": "openai-chat",
+  // "memoryModel": "your-manual-model",
+  // "memoryApiUrl": "https://your-endpoint.example/v1",
+  // "memoryApiKey": "file:///path/to/your-key-file"
 }
