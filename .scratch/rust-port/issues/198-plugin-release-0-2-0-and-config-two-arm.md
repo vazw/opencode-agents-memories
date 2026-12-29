@@ -48,3 +48,5 @@ Residual ceilings: no npm publish (upstream owns the `opencode-mem` name; not lo
 binary linux-x64 only; engine `--version` remains `0.1.0`; live config effective only on next host
 restart; tarball local and uncommitted; backups and old web UI bundles remain on disk for rollback,
 excluded from the package only.
+
+2026-12-29: package renamed to @frozatquadtine/agents-memory at 0.2.1; v0.2.0 release retired; see 199.

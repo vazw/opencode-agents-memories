@@ -1952,7 +1952,9 @@ function shellStamped(name, input, sessionID, shells) {
 }
 
 // ── entry module (loader contract) ─────────────────────────────────────
-const id = pkg.name;
+// Internal plugin id is independent of the npm package name (@frozatquadtine/agents-memory);
+// it stays opencode-mem for host identity, RPC, logs and ~/.opencode-mem paths.
+const id = "opencode-mem";
 
 // The V2 host contract is a different entry (`{ id, setup }`), but upstream's
 // loader-contract test requires the installable entry to expose BOTH. The

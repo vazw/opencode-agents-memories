@@ -31,10 +31,10 @@ test("test_loader_server_is_function", async () => {
   assert.equal(typeof plugin.server, "function");
 });
 
-test("test_loader_id_matches_package_name", async () => {
+test("test_loader_id_is_stable_opencode_mem", async () => {
   const plugin = await loadPlugin();
   assert.ok(pkg.name && pkg.name.length > 0, "package.json must carry a name");
-  assert.equal(plugin.id, pkg.name);
+  assert.equal(plugin.id, "opencode-mem", "internal id is independent of the npm package name");
 });
 
 test("test_loader_exports_server", () => {
